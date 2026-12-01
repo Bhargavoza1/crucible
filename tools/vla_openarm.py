@@ -10,6 +10,11 @@ demo file (all files must be of one task).
     python tools/vla_openarm.py demos/openarm_stack.bin --out runs/st_vla.pt --onnx runs/st_vla.onnx
     python tools/vla_openarm.py demos/openarm_stack.bin --max_episodes 300 --epochs 1 --text words  # quick test
 
+    openarm_handover from the stack VLA's weights (same state, actions and cameras; the state
+    normalized from the handover demos):
+    python tools/vla_openarm.py demos/openarm_handover.bin --init runs/st5_d3_e7.pt --init_from_task \
+        --no_velocity --keep_epochs --epochs 20 --val_every 50 --out runs/ho_vla_st.pt --onnx runs/ho_vla_st.onnx
+
     python tools/vla_openarm.py demos/openarm_img.bin --out runs/oa_vla.pt --onnx runs/oa_vla.onnx
     python tools/vla_openarm.py demos/openarm_img.bin --max_episodes 300 --epochs 2 --text words   # quick test
     python tools/vla_openarm.py --load runs/oa_vla.pt --onnx runs/oa_vla.onnx                      # export only
@@ -297,6 +302,10 @@ def main():
     ap.add_argument("--out", default="oa_vla.pt")
     ap.add_argument("--load", default="")
     ap.add_argument("--init", default="", help="continue training this checkpoint (DAgger)")
+    ap.add_argument("--init_from_task", action="store_true",
+                    help="--init is another task's VLA with the same state, actions, cameras, chunk and text "
+                         "(openarm_stack -> openarm_handover): start from its weights, normalize the state "
+                         "from these demos")
     ap.add_argument("--onnx", default="")
     ap.add_argument("--no_velocity", action="store_true",
                     help="hide the joint velocities from the model (their std is set to 1e30)")
@@ -323,17 +332,24 @@ def main():
     T = TASKS[TASK]
     cams = [int(c) for c in (a.cameras or T["cameras"]).split(",")]
     init = torch.load(a.init, map_location="cpu", weights_only=False) if a.init else None
+    init_task = init.get("task", "openarm_pick_place") if init is not None else TASK
+    if a.init_from_task and init is None:
+        raise SystemExit("--init_from_task: give the model with --init")
     if init is not None and (init["chunk"] != a.chunk or init["text"] != a.text or init["cameras"] != cams
-                             or init.get("task", "openarm_pick_place") != TASK):
-        raise SystemExit("--init: that model has another task, chunk, text or cameras: use the same")
+                             or (init_task != TASK and not a.init_from_task)):
+        raise SystemExit("--init: that model has another task, chunk, text or cameras: use the same "
+                         "(another task: add --init_from_task)")
+    if init_task != TASK and (TASKS[init_task]["state"] != T["state"] or TASKS[init_task]["act"] != T["act"]):
+        raise SystemExit(f"--init_from_task: {init_task} has another state or action size than {TASK}")
+    fresh_norm = init is None or init_task != TASK  # another task's state: normalize from these demos
     if not train or not val_eps:
         raise SystemExit("no training or held-out episodes (too few episodes?)")
     val_eps = val_eps[:a.val_episodes]
     n_frames = sum(e["image_shape"][0] for e in train)
     all_state = np.concatenate([frames_of(e, a.chunk)[0] for e in train])
-    mean = all_state.mean(0) if init is None else init["mean"]
-    std = all_state.std(0) + 1e-6 if init is None else init["std"]
-    if init is None and a.no_velocity:  # joint velocities normalized to 0: the model never sees them
+    mean = all_state.mean(0) if fresh_norm else init["mean"]
+    std = all_state.std(0) + 1e-6 if fresh_norm else init["std"]
+    if fresh_norm and a.no_velocity:  # joint velocities normalized to 0: the model never sees them
         mean, std = mean.copy(), std.copy()
         v0, v1 = T["velocity"]
         mean[v0:v1], std[v0:v1] = 0.0, 1e30
@@ -355,7 +371,8 @@ def main():
         model.load_state_dict(init["model"])
         if text.words is not None and "words" in init:
             text.words.load_state_dict(init["words"])
-        print(f"vla_openarm: starting from {a.init}")
+        print(f"vla_openarm: starting from {a.init}" + (f" ({init_task}'s weights; the state normalized from "
+                                                          f"these demos)" if init_task != TASK else ""))
     model = model.to(a.device)
     params = list(model.parameters()) + (list(text.words.parameters()) if text.words is not None else [])
     print(f"vla_openarm: {sum(p.numel() for p in params) / 1e6:.2f} M parameters")
