@@ -87,7 +87,17 @@ void check_directional(const std::vector<Probe>& probes, const std::function<dou
         for (float x : g) gn += double(x) * x;
         gn = std::sqrt(gn);
         if (gn < 1e-6) {
-            ADD_FAILURE() << pr.name << ": gradient is zero";
+            // A zero gradient must be real: the loss does not move when the tensor
+            // does (the key bias: softmax ignores a shift shared by all keys).
+            std::vector<float> q = p;
+            std::mt19937_64 rng(5);
+            std::normal_distribution<float> nd(0.0f, 0.1f);
+            for (auto& x : q) x += nd(rng);
+            const double l0 = loss();
+            CUDA_CHECK(cudaMemcpy(pr.p, q.data(), pr.n * 4, cudaMemcpyHostToDevice));
+            const double l1 = loss();
+            CUDA_CHECK(cudaMemcpy(pr.p, p.data(), pr.n * 4, cudaMemcpyHostToDevice));
+            EXPECT_NEAR(l1, l0, 1e-4 * (1.0 + std::fabs(l0))) << pr.name << ": gradient 0, but the loss moves";
             continue;
         }
         const double h = std::min(0.05, std::max(1e-4, 0.02 / gn));
