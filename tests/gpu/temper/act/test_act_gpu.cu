@@ -100,19 +100,23 @@ void check_tensors(const std::vector<Tensor*>& p, const std::vector<Tensor*>& g,
             continue;
         }
         const double h = std::min(0.05, std::max(1e-4, 0.02 / gn));
-        auto at = [&](double sgn) {
+        auto at = [&](double step) {
             std::vector<float> q(p0.size());
-            for (size_t i = 0; i < q.size(); ++i) q[i] = float(p0[i] + sgn * h * gv[i] / gn);
+            for (size_t i = 0; i < q.size(); ++i) q[i] = float(p0[i] + step * gv[i] / gn);
             p[t]->upload(q);
             return loss();
         };
-        const double num = (at(1.0) - at(-1.0)) / (2.0 * h);
+        // central differences at h and h / 2, and Richardson's (4 D(h/2) - D(h)) / 3, which
+        // cancels their h^2 error (the curvature of softmax and LayerNorm)
+        const double d1 = (at(h) - at(-h)) / (2.0 * h), d2 = (at(0.5 * h) - at(-0.5 * h)) / h;
+        const double num = (4.0 * d2 - d1) / 3.0;
         p[t]->upload(p0);
-        EXPECT_NEAR(num, gn, 0.04 * gn + 3e-4) << what << " tensor " << t << " (" << p0.size() << " numbers, h " << h << ")";
+        EXPECT_NEAR(num, gn, 0.02 * gn + 3e-4) << what << " tensor " << t << " (" << p0.size() << " numbers, h " << h
+                                               << ", D(h) " << d1 << ", D(h/2) " << d2 << ")";
     }
 }
 
-// Every tensor += N(0, sd): away from torch's start (zero attention biases), where decoder
+// Every tensor += N(0, sd) (small: a big change makes the net very curved): away from torch's start (zero attention biases), where decoder
 // layer 0's first LayerNorm sees an all-zero input (variance 0: a huge, very curved
 // gradient that finite differences cannot follow).
 void jiggle(const std::vector<Tensor*>& p, float sd, uint64_t seed) {
@@ -138,7 +142,7 @@ TEST(Act, GradientMatchesFiniteDifferences) {
     std::vector<Tensor*> p, g, bp, bg;
     pol.params(p, g);
     pol.backbone_params(bp, bg);
-    jiggle(p, 0.1f, 77);
+    jiggle(p, 0.02f, 77);
     objective(pol, b, w);
     pol.backward(b.R.data(), w, nullptr);
     auto loss = [&]() { return objective(pol, b, w); };
