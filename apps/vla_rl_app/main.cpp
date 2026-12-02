@@ -22,7 +22,8 @@
 // hold the new episode's arms still: rl_app's rule), GAE (gamma --gamma 0.99 per step,
 // gamma^exec per decision; lambda --lambda 0.95), then --epochs (4) passes over shuffled
 // minibatches of --minibatch (1024) decisions: PPO's clipped loss (clip --clip 0.2) on
-// the chains' log-likelihood; the velocity net's Adam lr --lr (1e-5), the noise net's
+// the chains' log-likelihood; the velocity net's Adam lr --lr (3e-6: log pi is very
+// sensitive to it, sigma is small), the noise net's
 // --noise_lr (1e-4), the gradient norm clipped at --max_grad (0.5); a pass stops early
 // when the mean KL passes 1.5 --target_kl (0.02). The critic: its own Adam (--critic_lr
 // 3e-4), every pass. The first --critic_warmup (10) iterations train only the critic.
@@ -185,7 +186,7 @@ int main(int argc, char** argv) {
         const std::string out = cfg.get_string("out", stem + "_rl.vla");
         const int N = cfg.get_int("envs", 256), T = cfg.get_int("horizon", 16), iters = cfg.get_int("iters", 200);
         const int epochs = cfg.get_int("epochs", 4), Bm = cfg.get_int("minibatch", 1024);
-        const float lr = cfg.get_float("lr", 1e-5f), noise_lr = cfg.get_float("noise_lr", 1e-4f);
+        const float lr = cfg.get_float("lr", 3e-6f), noise_lr = cfg.get_float("noise_lr", 1e-4f);
         const float critic_lr = cfg.get_float("critic_lr", 3e-4f);
         const float gamma_step = cfg.get_float("gamma", 0.99f), lambda = cfg.get_float("lambda", 0.95f);
         const float clip_eps = cfg.get_float("clip", 0.2f), target_kl = cfg.get_float("target_kl", 0.02f);

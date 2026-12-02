@@ -2,9 +2,10 @@
 //   LogProbMatchesSample: the log-likelihood of sampled chains, recomputed by
 //       log_prob(), is the one sample() gave; sigma starts at sigma_init
 //   GradientMatchesFiniteDifferences: backward()'s gradients of sum_b coef_b log pi_b
-//       against central differences, for weights of the velocity net and the noise net
-//   AdamStepRaisesLogProb: one Adam step on coef = -1 (maximize log pi of the chains)
-//       raises their log-likelihood (the sign is right end to end)
+//       against central differences along each tensor's gradient (velocity net and
+//       noise net)
+//   GradientStepRaisesLogProb: a small gradient step on coef = -1 (maximize log pi of
+//       the chains) raises their log-likelihood (the sign is right end to end)
 #ifdef TEMPER_HAS_CUDNN
 #include <algorithm>
 #include <cmath>
@@ -15,7 +16,6 @@
 
 #include "forge/util/device_buffer.h"
 #include "gpu/temper/vla/random_vla.h"
-#include "temper/optim/adam.h"
 #include "temper/vla/reinflow.h"
 #include "temper/vla/vla_policy.h"
 
@@ -80,6 +80,10 @@ TEST(ReinFlowGpu, LogProbMatchesSample) {
 }
 
 TEST(ReinFlowGpu, GradientMatchesFiniteDifferences) {
+    // Per tensor, a directional derivative: move ALL its weights along its gradient g by
+    // +-h g / |g| and compare (f+ - f-) / 2h with |g|. Single weights are too weak a
+    // signal here: log pi of a chain is about 70, its float32 sum is good to about 1e-4,
+    // so a lone weight's change of 1e-3 cannot show a gradient of 0.02.
     Rig s;
     const std::vector<float> cf = {0.7f, -1.3f, 0.4f, 1.1f, -0.2f};
     forge::DeviceBuffer<float> dcf;
@@ -89,52 +93,60 @@ TEST(ReinFlowGpu, GradientMatchesFiniteDifferences) {
     s.rf->params(P, G);
     // vel net: Linear 0 (W, b), 2, 4, 6 -> P[0..7]; noise net: Linear 0, 2, 4 -> P[8..13]
     ASSERT_EQ(P.size(), size_t(14));
-    int checked = 0;
     double worst = 0;
-    for (size_t t : {size_t(0), size_t(1), size_t(6), size_t(7), size_t(8), size_t(12), size_t(13)}) {
+    for (size_t t = 0; t < P.size(); ++t) {
         const auto g = G[t]->download();
-        // the 3 largest gradients of this tensor (tiny ones are lost in float32 noise)
-        std::vector<size_t> idx(g.size());
-        for (size_t i = 0; i < idx.size(); ++i) idx[i] = i;
-        std::partial_sort(idx.begin(), idx.begin() + 3, idx.end(),
-                          [&](size_t a, size_t b) { return std::fabs(g[a]) > std::fabs(g[b]); });
-        for (int j = 0; j < 3; ++j) {
-            const size_t i = idx[size_t(j)];
-            auto w = P[t]->download();
-            const float w0 = w[i], h = 1e-3f * std::max(1.0f, std::fabs(w0));
-            w[i] = w0 + h;
+        double norm = 0;
+        for (float u : g) norm += double(u) * u;
+        norm = std::sqrt(norm);
+        if (norm < 1e-6) continue;
+        const auto w0 = P[t]->download();
+        const double h = 2e-3;
+        auto moved = [&](double sign) {
+            std::vector<float> w(w0);
+            for (size_t i = 0; i < w.size(); ++i) w[i] = float(w0[i] + sign * h * g[i] / norm);
             P[t]->upload(w);
-            const double fp = s.objective(cf);
-            w[i] = w0 - h;
-            P[t]->upload(w);
-            const double fm = s.objective(cf);
-            w[i] = w0;
-            P[t]->upload(w);
-            const double num = (fp - fm) / (2.0 * double(h));
-            const double err = std::fabs(num - double(g[i])) / (std::fabs(double(g[i])) + 1e-2);
-            worst = std::max(worst, err);
-            EXPECT_LT(err, 0.05) << "tensor " << t << " index " << i << ": backward " << g[i] << ", numeric " << num;
-            ++checked;
-        }
+            return s.objective(cf);
+        };
+        const double fp = moved(1.0), fm = moved(-1.0);
+        P[t]->upload(w0);
+        const double num = (fp - fm) / (2.0 * h);
+        const double err = std::fabs(num - norm) / norm;
+        worst = std::max(worst, err);
+        std::printf("ReinFlowGpu: tensor %2zu (%s, %zu numbers): |g| %.4g, along g numerically %.4g, error %.2e\n", t,
+                    t < 8 ? "velocity net" : "noise net", g.size(), norm, num, err);
+        EXPECT_LT(err, 0.03) << "tensor " << t;
     }
-    std::printf("ReinFlowGpu: %d gradients against central differences, worst relative error %.2e\n", checked, worst);
+    std::printf("ReinFlowGpu: worst relative error along the gradients %.2e\n", worst);
 }
 
-TEST(ReinFlowGpu, AdamStepRaisesLogProb) {
+TEST(ReinFlowGpu, GradientStepRaisesLogProb) {
+    // One small plain gradient step on loss = -sum log pi raises sum log pi (the sign,
+    // end to end). Small: log pi is very sensitive to the velocity net (sigma 0.04), so
+    // a large step overshoots (vla_rl_app's lr is small for the same reason).
     Rig s;
-    const std::vector<float> cf(size_t(s.B), -1.0f);  // loss = -sum log pi
+    const std::vector<float> cf(size_t(s.B), -1.0f);
     forge::DeviceBuffer<float> dcf;
     dcf.upload(cf);
     const double before = -s.objective(cf);
     std::vector<Tensor*> P, G;
     s.rf->params(P, G);
-    AdamOptions ao;
-    ao.lr = 1e-3f;
-    Adam adam(P, G, ao);
     s.rf->backward(s.cond.data(), s.xs.data(), dcf.data(), s.B, nullptr);
-    adam.step(nullptr);
+    double n2 = 0;
+    std::vector<std::vector<float>> gs;
+    for (Tensor* g : G) {
+        gs.push_back(g->download());
+        for (float u : gs.back()) n2 += double(u) * u;
+    }
+    const double alpha = 1e-3 / std::sqrt(n2);  // all weights together move by 1e-3
+    for (size_t t = 0; t < P.size(); ++t) {
+        auto w = P[t]->download();
+        for (size_t i = 0; i < w.size(); ++i) w[i] = float(w[i] - alpha * gs[t][i]);
+        P[t]->upload(w);
+    }
     const double after = -s.objective(cf);
-    std::printf("ReinFlowGpu: sum log pi %.3f -> %.3f after one Adam step\n", before, after);
+    std::printf("ReinFlowGpu: sum log pi %.4f -> %.4f after a gradient step of length 1e-3 (|g| %.3g, first order %+.4f)\n",
+                before, after, std::sqrt(n2), 1e-3 * std::sqrt(n2));
     EXPECT_GT(after, before);
 }
 
