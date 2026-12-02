@@ -56,6 +56,23 @@ if(TARGET temper)
   endif()
 endif()
 
+# act_train_app: ACT (Phase 13: ResNet-18 + CVAE + transformer, temper/act) trained in the
+# engine from collect_app's demo files. Headless; needs temper with cuDNN.
+if(TARGET temper)
+  get_target_property(_temper_defs4 temper INTERFACE_COMPILE_DEFINITIONS)
+  if(_temper_defs4 MATCHES "TEMPER_HAS_CUDNN")
+    add_executable(act_train_app act_app/main.cpp act_app/act_data.cpp common/vision_task.cpp)
+    target_include_directories(act_train_app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(act_train_app PRIVATE forge temper Threads::Threads)
+    target_compile_definitions(act_train_app PRIVATE CRUCIBLE_ASSET_DIR="${PROJECT_SOURCE_DIR}/assets"
+                                                     CRUCIBLE_NO_CAMERAS=1)
+    target_compile_options(act_train_app PRIVATE ${CRUCIBLE_CXX_WARNINGS})
+    message(STATUS "act_train_app: on")
+  else()
+    message(STATUS "act_train_app: off (needs cuDNN)")
+  endif()
+endif()
+
 # vla_app: the small VLA (tools/vla_train.py --onnx) in panda_pick_color, and with --task
 # openarm_pick_place tools/vla_openarm.py's in the OpenArm Cell, through ONNX Runtime
 # (Phases 9e, 10). Needs flux (cameras) and ONNX Runtime: download a release

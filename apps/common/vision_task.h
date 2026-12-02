@@ -45,6 +45,7 @@ struct VisionTask {
     std::string name;            // forge's task name (EnvOptions::task)
     int act = 0;                 // action numbers per step
     int state = 0;               // the policy's state: the first 'state' numbers of obs (VLA and student)
+    int vel_begin = 0, vel_end = 0;  // the joint velocities inside the state (act_train_app leaves them out)
     int obs = 0;                 // the full obs (the critic sees it, with the episode time)
     int max_steps = 0;           // episode limit
     int cameras = 0;             // camera ids 0 .. cameras - 1

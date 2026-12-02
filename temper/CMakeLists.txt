@@ -2,7 +2,8 @@
 #   temper_cpu  header-only CPU reference (double) for tests: tests_cpu uses it
 #   temper      nn (Tensor, Linear on cuBLAS or CUTLASS, ELU, ReLU, Tanh, MLP, Sequential, LayerNorm,
 #               Conv2d with cuDNN, GRU, GELU, ChannelAffine), optim, algos (PPO, SAC, TQC, behavior
-#               cloning, the CNN + GRU student), vla (the OpenArm VLA and its ReinFlow RL fine-tuning, Phase 12)
+#               cloning, the CNN + GRU student), vla (the OpenArm VLA and its ReinFlow RL fine-tuning, Phase 12),
+#               attention and DETR transformer layers, ResNet-18 and ACT (Phase 13)
 add_library(temper_cpu INTERFACE)
 target_include_directories(temper_cpu INTERFACE ${PROJECT_SOURCE_DIR})
 
@@ -28,6 +29,9 @@ if(CRUCIBLE_HAS_CUDA)
     nn/layernorm.cu
     nn/channel_affine.cu
     nn/gru.cu
+    nn/tensor_ops.cu
+    nn/attention.cu
+    nn/transformer.cpp
     optim/adam.cu
     common/obs_normalizer.cu
     algos/ppo/ppo.cu
@@ -51,7 +55,7 @@ if(CRUCIBLE_HAS_CUDA)
   if(CUDNN_INCLUDE_DIR AND CUDNN_LIBRARY)
     target_sources(temper PRIVATE nn/conv2d.cu algos/bc/bc_policy.cpp algos/student/student_policy.cpp
                                   algos/student/student_ops.cu vla/vla_policy.cpp vla/vla_ops.cu
-                                  vla/reinflow.cu)
+                                  vla/reinflow.cu nn/resnet.cu act/act_ops.cu act/act_policy.cpp)
     target_include_directories(temper SYSTEM PUBLIC ${CUDNN_INCLUDE_DIR})
     target_link_libraries(temper PUBLIC ${CUDNN_LIBRARY})
     target_compile_definitions(temper PUBLIC TEMPER_HAS_CUDNN=1)

@@ -153,4 +153,81 @@ DemoFile read_demo_file(const std::string& path, int max_episodes) {
     return d;
 }
 
+DemoIndex index_demo_file(const std::string& path, int max_episodes, int obs_cols) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) throw std::runtime_error("demo file: cannot open " + path);
+    DemoIndex d;
+    d.path = path;
+    try {
+        char magic[8];
+        uint32_t v[3];
+        char name[33] = {};
+        get(f, magic, 8, path);
+        if (std::memcmp(magic, kMagic, 8) != 0) throw std::runtime_error("demo file: not a CRUCDEMO file: " + path);
+        get(f, v, sizeof(v), path);
+        if (v[0] != kVersionPlain && v[0] != kVersionImages) throw std::runtime_error("demo file: unknown version in " + path);
+        get(f, name, 32, path);
+        d.task = name;
+        d.version = int(v[0]);
+        d.obs_dim = int(v[1]);
+        d.act_dim = int(v[2]);
+        if (obs_cols < 0 || obs_cols > d.obs_dim) throw std::runtime_error("demo file: obs_cols > obs_dim");
+        d.obs_cols = obs_cols > 0 ? obs_cols : d.obs_dim;
+        if (d.version == int(kVersionImages)) {
+            uint32_t im[4];
+            get(f, im, sizeof(im), path);
+            d.images = DemoImages{int(im[0]), int(im[1]), int(im[2]), int(im[3])};
+        }
+        std::vector<float> row(size_t(d.obs_dim));
+        while (max_episodes <= 0 || int(d.episodes.size()) < max_episodes) {
+            uint32_t steps;
+            if (std::fread(&steps, 1, 4, f) != 4) break;  // end of file
+            uint8_t flags[4];
+            DemoIndexEpisode ep;
+            get(f, flags, 4, path);
+            get(f, &ep.noise, 4, path);
+            ep.steps = int(steps);
+            ep.success = flags[0] != 0;
+            ep.obs.resize(size_t(steps) * d.obs_cols);
+            for (uint32_t t = 0; t < steps; ++t) {
+                get(f, row.data(), row.size() * 4, path);
+                std::memcpy(ep.obs.data() + size_t(t) * d.obs_cols, row.data(), size_t(d.obs_cols) * 4);
+            }
+            ep.expert.resize(size_t(steps) * d.act_dim);
+            get(f, ep.expert.data(), ep.expert.size() * 4, path);
+            // executed, reward, final obs: not kept
+            const long skip = long(size_t(steps) * d.act_dim * 4 + size_t(steps) * 4 + size_t(d.obs_dim) * 4);
+            if (std::fseek(f, skip, SEEK_CUR) != 0) throw std::runtime_error("demo file: truncated: " + path);
+            if (d.images.cameras > 0) {
+                uint32_t hdr[2];
+                get(f, hdr, sizeof(hdr), path);
+                ep.frames = int(hdr[0]);
+                ep.image_bytes = hdr[1];
+                const long here = std::ftell(f);
+                if (here < 0) throw std::runtime_error("demo file: ftell failed: " + path);
+                ep.image_offset = uint64_t(here);
+                if (std::fseek(f, long(hdr[1]), SEEK_CUR) != 0) throw std::runtime_error("demo file: truncated: " + path);
+            }
+            d.episodes.push_back(std::move(ep));
+        }
+    } catch (...) {
+        std::fclose(f);
+        throw;
+    }
+    std::fclose(f);
+    return d;
+}
+
+std::vector<uint8_t> read_demo_images(std::FILE* f, const DemoIndex& index, const DemoIndexEpisode& ep) {
+    if (index.images.cameras == 0 || ep.frames == 0) return {};
+    std::vector<uint8_t> packed(ep.image_bytes);
+    if (std::fseek(f, long(ep.image_offset), SEEK_SET) != 0) throw std::runtime_error("demo file: seek failed: " + index.path);
+    get(f, packed.data(), packed.size(), index.path);
+    std::vector<uint8_t> raw(size_t(ep.frames) * index.images.frame_bytes());
+    uLongf n = uLongf(raw.size());
+    if (uncompress(raw.data(), &n, packed.data(), uLong(packed.size())) != Z_OK || n != raw.size())
+        throw std::runtime_error("demo file: bad image data in " + index.path);
+    return raw;
+}
+
 }  // namespace forge

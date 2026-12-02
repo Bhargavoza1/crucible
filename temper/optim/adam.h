@@ -1,5 +1,7 @@
 #pragma once
-// Adam (PyTorch's formula, no weight decay) and global gradient-norm clipping.
+// Adam (PyTorch's formula) and global gradient-norm clipping. weight_decay > 0: AdamW
+// (decoupled, torch.optim.AdamW: p -= lr wd p before the Adam step; Phase 13, ACT); 0 (the
+// default) is plain Adam.
 // Both run fully on the GPU: no host sync in a training step.
 //
 //   GradClip clip(grads);            Adam adam(params, grads, {lr});
@@ -15,7 +17,7 @@
 namespace temper {
 
 struct AdamOptions {
-    float lr = 3e-4f, beta1 = 0.9f, beta2 = 0.999f, eps = 1e-8f;
+    float lr = 3e-4f, beta1 = 0.9f, beta2 = 0.999f, eps = 1e-8f, weight_decay = 0.0f;
 };
 
 class Adam {

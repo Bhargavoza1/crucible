@@ -11,6 +11,8 @@
 // --noise (the VLA's flow noise, as vla_app): fresh (default) | zero
 // The VLA on temper (Phase 12; a .vla file, e.g. vla_rl_app's RL fine-tuned one):
 //   ./sandbox_app --config ../configs/openarm_handover.txt --vla runs/ho_vla_rl_best.vla --exec 4 --flow_steps 4
+// ACT (Phase 13; act_train_app's checkpoint; temporal ensembling, --ensemble 0.01 by default):
+//   ./sandbox_app --config ../configs/openarm_handover.txt --vla runs/ho_act.act
 //
 // Video (needs ffmpeg): --video out.mp4 records every drawn frame (the window's
 // size: --width / --height; H.264). While recording, each frame moves the sim by
@@ -94,6 +96,8 @@ int run_task_scene(Args& a) {
     const int vla_exec = cfg.get_int("exec", 1);
     const std::string vla_noise = cfg.get_string("noise", "fresh");  // --vla: fresh | zero
     const int vla_flow_steps = cfg.get_int("flow_steps", 0);         // --vla FILE.vla: Euler steps (0: its own)
+    const bool is_act = vla_path.size() > 4 && vla_path.compare(vla_path.size() - 4, 4, ".act") == 0;
+    const float vla_ensemble = cfg.get_float("ensemble", is_act ? 0.01f : -1.0f);  // temporal ensembling (ACT)
     const bool want_mesh = cfg.get_bool("mesh", true);
     const std::string video_path = cfg.get_string("video", "");
     const int video_fps = cfg.get_int("video_fps", 50);
@@ -144,7 +148,8 @@ int run_task_scene(Args& a) {
     std::vector<float> hact(size_t(N) * A, 0.0f);
     std::unique_ptr<VisionPolicy> vision;
     if (!student_path.empty()) vision = make_student_policy(model, N, student_path, eo.task);
-    if (!vla_path.empty()) vision = make_vla_policy(model, N, vla_path, vla_exec, eo.task, vla_noise, vla_flow_steps);
+    if (!vla_path.empty())
+        vision = make_vla_policy(model, N, vla_path, vla_exec, eo.task, vla_noise, vla_flow_steps, vla_ensemble);
     if (vision) std::printf("sandbox: %s acts\n", vision->describe().c_str());
     std::vector<char> new_episode(N, 1);  // vision policies: which envs just started an episode
     long long vision_ended = 0, vision_done = 0;

@@ -29,9 +29,16 @@
 // faster; the cameras, text vector and task come from the file (no _openarm.txt).
 // --flow_steps N: Euler steps (default: the model's; RL fine-tuning uses fewer).
 //   ./vla_app --task openarm_handover --vla runs/ho_vla_st_e20.vla --eval_envs 500
-// Options: task, onnx, vla, flow_steps, info, eval_envs, eval_seed, eval_backend, exec,
-// device, eval_expert, seed, save_failures, noise, record.
+// ACT (Phase 13): --act FILE (act_train_app's checkpoint) on temper, the envs in slices
+// of --act_batch (128) rows. ACT's temporal ensembling (--ensemble k, default 0.01 with
+// --act): the model plans at every step, and the action is the weighted mean of every
+// plan's action for this step, weight exp(-k i), i = 0 for the oldest plan (ACT's
+// temporal_agg). --ensemble -1: off (run --exec actions of each chunk, as the VLA).
+//   ./vla_app --task openarm_handover --act runs/ho_act.act --eval_envs 500
+// Options: task, onnx, vla, act, act_batch, ensemble, flow_steps, info, eval_envs,
+// eval_seed, eval_backend, exec, device, eval_expert, seed, save_failures, noise, record.
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <map>
 #include <memory>
@@ -43,6 +50,7 @@
 #include "openarm_common.h"
 #include "vla_model.h"
 #ifdef TEMPER_HAS_CUDNN
+#include "act_model.h"
 #include "temper_model.h"
 #endif
 #include "common/vision_task.h"
@@ -73,6 +81,7 @@ struct Result {
 
 struct RunOptions {
     int envs = 500, exec = 4, save_failures = 0;
+    float ensemble = -1.0f;  // >= 0: temporal ensembling (plan every step), weight exp(-ensemble i)
     uint64_t seed = 1000, rng_seed = 1;
     forge::EnvBackend backend = forge::EnvBackend::kGpu;
     std::string noise = "fresh", prefix;
@@ -102,6 +111,8 @@ Result run(const VisionTask& task, Policy* model, const Info& info, const RunOpt
     std::vector<uint8_t> img(size_t(N) * fb);
     std::vector<float> st(size_t(N) * kState), tx(size_t(N) * E), noise(size_t(N) * C * kAct),
         chunk(size_t(N) * C * kAct), act(size_t(N) * A), ex(record ? size_t(N) * A : 0);
+    // temporal ensembling: the plans of the last C steps, [C][N][C][kAct]
+    std::vector<float> hist(model && o.ensemble >= 0.0f ? size_t(C) * N * C * kAct : 0);
     const size_t fb_all = one * task.cameras;  // recorded: all the task's cameras
     std::vector<uint8_t> all(record ? size_t(N) * fb_all : 0);
     std::vector<forge::DemoEpisode> rec(record ? N : 0);
@@ -130,7 +141,8 @@ Result run(const VisionTask& task, Policy* model, const Info& info, const RunOpt
             for (int e = 0; e < N; ++e)  // trace from the obs before the step
                 if (!ended[e]) task.progress_step(h.obs.data() + size_t(e) * D, tr[e].progress.data());
         if (model) {
-            const int k = t % o.exec;
+            const bool ens = o.ensemble >= 0.0f;
+            const int k = ens ? 0 : t % o.exec;
             const bool plan = k == 0, strip = trace && t % task.strip_every == 0, keep = record && t % kImageEvery == 0;
             if (plan || strip || keep) {
                 rig->render(h, D);
@@ -161,9 +173,24 @@ Result run(const VisionTask& task, Policy* model, const Info& info, const RunOpt
                     for (auto& z : noise) z = gauss(rng);  // "zero": stays 0
                 model->run(N, img.data(), st.data(), tx.data(), noise.data(), chunk.data());
             }
-            for (int e = 0; e < N; ++e)
-                std::copy(chunk.begin() + (size_t(e) * C + k) * kAct, chunk.begin() + (size_t(e) * C + k + 1) * kAct,
-                          act.begin() + size_t(e) * A);
+            if (ens) {  // this step's action from every plan of the last C steps (ACT's temporal_agg)
+                std::copy(chunk.begin(), chunk.end(), hist.begin() + size_t(t % C) * N * C * kAct);
+                const int s0 = std::max(0, t - C + 1);
+                for (int e = 0; e < N; ++e)
+                    for (int a = 0; a < kAct; ++a) {
+                        double num = 0.0, den = 0.0;
+                        for (int sp = s0; sp <= t; ++sp) {
+                            const double w = std::exp(-double(o.ensemble) * double(sp - s0));
+                            num += w * hist[(size_t(sp % C) * N + size_t(e)) * C * kAct + size_t(t - sp) * kAct + a];
+                            den += w;
+                        }
+                        act[size_t(e) * A + a] = float(num / den);
+                    }
+            } else {
+                for (int e = 0; e < N; ++e)
+                    std::copy(chunk.begin() + (size_t(e) * C + k) * kAct,
+                              chunk.begin() + (size_t(e) * C + k + 1) * kAct, act.begin() + size_t(e) * A);
+            }
             if (record) {  // the expert's action in the policy's state: the label
                 if (gpu) {
                     env->expert_actions(dact.data());
@@ -253,10 +280,11 @@ void print(const VisionTask& task, const char* who, const Result& r) {
 }  // namespace
 
 int run_vision(forge::Config& cfg, const VisionTask& task) {
-    const std::string vla_path = cfg.get_string("vla", "");
-    const int flow_steps = cfg.get_int("flow_steps", 0);
-    const std::string onnx = cfg.get_string("onnx", vla_path.empty() ? "vla.onnx" : "");
-    const std::string model_path = vla_path.empty() ? onnx : vla_path;
+    const std::string vla_path = cfg.get_string("vla", ""), act_path = cfg.get_string("act", "");
+    const int flow_steps = cfg.get_int("flow_steps", 0), act_batch = cfg.get_int("act_batch", 128);
+    const float ensemble = cfg.get_float("ensemble", act_path.empty() ? -1.0f : 0.01f);
+    const std::string onnx = cfg.get_string("onnx", vla_path.empty() && act_path.empty() ? "vla.onnx" : "");
+    const std::string model_path = !act_path.empty() ? act_path : (vla_path.empty() ? onnx : vla_path);
     const size_t dot = model_path.rfind('.');
     const std::string base = dot == std::string::npos ? model_path : model_path.substr(0, dot);
     const std::string info_path = cfg.get_string("info", base + "_openarm.txt");
@@ -273,11 +301,34 @@ int run_vision(forge::Config& cfg, const VisionTask& task) {
     if (noise_mode != "fresh" && noise_mode != "episode" && noise_mode != "zero")
         throw std::runtime_error("noise must be fresh, episode or zero");
     if (!task.make_rig) throw std::runtime_error("vla_app: task " + task.name + " has no cameras in this build");
-    if (!vla_path.empty() && !onnx.empty()) throw std::runtime_error("give --vla or --onnx, not both");
+    if (int(!vla_path.empty()) + int(!onnx.empty()) + int(!act_path.empty()) > 1)
+        throw std::runtime_error("give one of --vla, --onnx, --act");
     Info info;
     std::unique_ptr<Policy> policy;
     std::string runtime;
-    if (!vla_path.empty()) {
+    if (!act_path.empty()) {
+#ifdef TEMPER_HAS_CUDNN
+        if (flow_steps > 0) throw std::runtime_error("--flow_steps is for --vla (ACT has no flow)");
+        if (act_batch <= 0) throw std::runtime_error("act_batch must be > 0");
+        const temper::Checkpoint c = temper::Checkpoint::load(act_path);
+        if (!temper::ActPolicy::is_act(c)) throw std::runtime_error(act_path + ": not an ACT checkpoint (act_train_app)");
+        auto am = std::make_unique<vla::ActModel>(c, std::min(act_batch, envs));
+        info.cameras = am->net->cameras();
+        info.task = am->net->task();
+        if (info.task != task.name) throw std::runtime_error(act_path + ": a " + info.task + " model, not " + task.name);
+        for (int cam : info.cameras)
+            if (cam < 0 || cam >= task.cameras) throw std::runtime_error(act_path + ": a camera id the task does not have");
+        char buf[96];
+        if (ensemble >= 0.0f)
+            std::snprintf(buf, sizeof(buf), "ACT on temper (GPU), temporal ensembling k = %g", double(ensemble));
+        else
+            std::snprintf(buf, sizeof(buf), "ACT on temper (GPU), no ensembling");
+        runtime = buf;
+        policy = std::move(am);
+#else
+        throw std::runtime_error("--act needs vla_app built with temper (CUDA and cuDNN)");
+#endif
+    } else if (!vla_path.empty()) {
 #ifdef TEMPER_HAS_CUDNN
         const temper::Checkpoint c = temper::Checkpoint::load(vla_path);
         auto tm = std::make_unique<vla::TemperModel>(c, envs, flow_steps);
@@ -307,14 +358,18 @@ int run_vision(forge::Config& cfg, const VisionTask& task) {
                                  ", act " + std::to_string(task.act) + ")");
     if (exec < 1 || exec > model.chunk) throw std::runtime_error("exec must be 1 .. chunk");
     if (int(info.text.size()) != model.text_dim) throw std::runtime_error("text vector size does not match the model");
-    std::printf("vla_app: %s (%d cameras %dx%d, text %d, chunk %d; runs %d of each chunk), %s; %d "
-                "episodes of %s (seed %d, %s env)\n",
-                model_path.c_str(), model.cams, model.size, model.size, model.text_dim, model.chunk, exec, runtime.c_str(),
-                envs, task.name.c_str(), eval_seed, backend.c_str());
+    const std::string how = ensemble >= 0.0f ? std::string("plans every step")
+                                             : "runs " + std::to_string(exec) + " of each chunk";
+    std::printf("vla_app: %s (%d cameras %dx%d, text %d, chunk %d; %s), %s; %d episodes of %s (seed %d, %s env)\n",
+                model_path.c_str(), model.cams, model.size, model.size, model.text_dim, model.chunk, how.c_str(),
+                runtime.c_str(), envs, task.name.c_str(), eval_seed, backend.c_str());
     std::fflush(stdout);
+    if (ensemble >= 0.0f && !record_path.empty())
+        throw std::runtime_error("--record with --ensemble: not supported (use --ensemble -1)");
     RunOptions ro;
     ro.envs = envs;
     ro.exec = exec;
+    ro.ensemble = ensemble;
     ro.seed = uint64_t(eval_seed);
     ro.rng_seed = uint64_t(seed);
     ro.backend = backend == "gpu" ? forge::EnvBackend::kGpu : forge::EnvBackend::kCpu;

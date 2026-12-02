@@ -10,7 +10,7 @@ namespace temper {
 namespace {
 
 __global__ void adam_kernel(float* p, const float* g, float* m, float* v, size_t n, float lr_host, const float* lr_dev,
-                            float b1, float b2, float eps, float bc1, float bc2, const float* scale) {
+                            float b1, float b2, float eps, float bc1, float bc2, const float* scale, float wd) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float lr = lr_dev ? *lr_dev : lr_host;
@@ -19,6 +19,7 @@ __global__ void adam_kernel(float* p, const float* g, float* m, float* v, size_t
     const float vi = b2 * v[i] + (1.0f - b2) * gi * gi;
     m[i] = mi;
     v[i] = vi;
+    if (wd != 0.0f) p[i] -= lr * wd * p[i];  // AdamW: decoupled decay first (torch's order)
     p[i] -= lr * (mi / bc1) / (sqrtf(vi / bc2) + eps);
 }
 
@@ -70,7 +71,7 @@ void Adam::step(cudaStream_t stream, const float* grad_scale) {
         adam_kernel<<<int((n + 255) / 256), 256, 0, stream>>>(params_[k]->data(), grads_[k]->data(), m_[k].data(),
                                                              v_[k].data(), n, opt_.lr, lr_device_, opt_.beta1,
                                                              opt_.beta2,
-                                                             opt_.eps, bc1, bc2, grad_scale);
+                                                             opt_.eps, bc1, bc2, grad_scale, opt_.weight_decay);
         KERNEL_CHECK();
     }
 }

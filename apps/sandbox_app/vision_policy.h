@@ -3,6 +3,8 @@
 //   --student FILE   the CNN + GRU student (distill_app's checkpoint; temper, cuDNN)
 //   --vla FILE.onnx  the VLA (tools/vla_openarm.py --onnx; ONNX Runtime), --exec N
 //   --vla FILE.vla   the VLA on temper (vla_export_temper.py, vla_rl_app), --exec N, --flow_steps N
+//   --vla FILE.act   ACT on temper (act_train_app, Phase 13); temporal ensembling by default
+//                    (--ensemble 0.01; --ensemble -1: --exec N actions of each chunk instead)
 // for the vision tasks of apps/common/vision_task (openarm_pick_place, openarm_stack):
 // their cameras, state and action sizes and hold-still action come from there.
 // All envs decide together every 'exec' steps (one clock, as rl_app and distill_app;
@@ -37,9 +39,10 @@ std::unique_ptr<VisionPolicy> make_student_policy(const forge::RobotModel& m, in
                                                   const std::string& task);
 // task: a vision task (the model must be for it: its _openarm.txt, or the .vla's task);
 // noise: fresh (new flow noise at every plan) or zero (noise 0: the same answer for the same input);
-// flow_steps: Euler steps of a .vla (0: the checkpoint's)
+// flow_steps: Euler steps of a .vla (0: the checkpoint's); ensemble >= 0: temporal
+// ensembling with weight exp(-ensemble i) (any of them; -1: off)
 std::unique_ptr<VisionPolicy> make_vla_policy(const forge::RobotModel& m, int num_envs, const std::string& path,
                                               int exec, const std::string& task, const std::string& noise,
-                                              int flow_steps);
+                                              int flow_steps, float ensemble);
 
 }  // namespace sandbox

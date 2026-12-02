@@ -76,4 +76,29 @@ struct DemoFile {
 // Throws on a bad file. max_episodes > 0: stop after that many episodes.
 DemoFile read_demo_file(const std::string& path, int max_episodes = 0);
 
+// An index of a demo file without its images (Phase 13: act_train_app reads a few
+// episodes' images at a time, as tools/vla_openarm.py does: a file with images can be
+// far bigger unpacked than the memory). Per episode: its obs (only the first obs_cols
+// columns: 0 = all) and expert actions, and where its compressed images are.
+struct DemoIndexEpisode {
+    int steps = 0;
+    bool success = false;
+    float noise = 0.0f;
+    std::vector<float> obs;     // [steps][obs_cols]
+    std::vector<float> expert;  // [steps][act_dim]
+    int frames = 0;             // image frames stored
+    uint64_t image_offset = 0;  // file offset of the compressed images
+    uint32_t image_bytes = 0;   // their size
+};
+struct DemoIndex {
+    std::string path, task;
+    int obs_dim = 0, act_dim = 0, obs_cols = 0, version = 0;
+    DemoImages images;
+    std::vector<DemoIndexEpisode> episodes;
+};
+DemoIndex index_demo_file(const std::string& path, int max_episodes = 0, int obs_cols = 0);
+// One episode's images, uncompressed: frames x DemoImages::frame_bytes() ([frame][camera]
+// [height][width][3]). f: the indexed file, opened "rb" by the caller (one per thread).
+std::vector<uint8_t> read_demo_images(std::FILE* f, const DemoIndex& index, const DemoIndexEpisode& ep);
+
 }  // namespace forge

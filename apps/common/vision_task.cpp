@@ -241,6 +241,7 @@ std::vector<VisionTask> make_vision_tasks() {
         VisionTask p;
         p.name = PickPlace::kName;
         p.act = 5, p.state = 24, p.obs = PickPlace::kObsDim, p.max_steps = PickPlace::kMaxEpisodeSteps;
+        p.vel_begin = 9, p.vel_end = 18;
         p.cameras = PickPlace::kCameras, p.student_cameras = "0,1,2";
         p.done_text = "cube in the tray, arm home";
         p.done_ok = pick_place_done;
@@ -257,6 +258,7 @@ std::vector<VisionTask> make_vision_tasks() {
         VisionTask s;
         s.name = Stack::kName;
         s.act = 10, s.state = 48, s.obs = Stack::kObsDim, s.max_steps = Stack::kMaxEpisodeSteps;
+        s.vel_begin = 18, s.vel_end = 36;
         s.cameras = Stack::kCameras, s.student_cameras = "0,1,3";
         s.done_text = "tower built, hands home";
         s.done_ok = stack_done;
@@ -276,6 +278,7 @@ std::vector<VisionTask> make_vision_tasks() {
         VisionTask h;
         h.name = Handover::kName;
         h.act = 10, h.state = 48, h.obs = Handover::kObsDim, h.max_steps = Handover::kMaxEpisodeSteps;
+        h.vel_begin = 18, h.vel_end = 36;
         h.cameras = Handover::kCameras, h.student_cameras = "0,1,3";
         h.done_text = "block in the border, hands home";
         h.done_ok = ho_done;
