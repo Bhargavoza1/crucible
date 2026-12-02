@@ -79,13 +79,26 @@ double objective(ActPolicy& p, Batch& b, float kl_weight) {
 // L(p + h u) - L(p - h u) / 2h = |g| for u = g / |g|, each tensor.
 void check_tensors(const std::vector<Tensor*>& p, const std::vector<Tensor*>& g, const std::string& what,
                    const std::function<double()>& loss) {
-    int checked = 0;
     for (size_t t = 0; t < p.size(); ++t) {
         const std::vector<float> p0 = p[t]->download(), gv = g[t]->download();
         double gn = 0;
         for (float x : gv) gn += double(x) * x;
         gn = std::sqrt(gn);
-        if (gn < 1e-7) continue;  // e.g. a conv bias kept at 0 is not in the list; nothing else should be 0
+        if (gn < 1e-5) {
+            // A zero gradient must be real: the loss does not move when the tensor does
+            // (the key biases; decoder layer 0's self-attention, whose input is 0, so
+            // every query reads the same value row).
+            std::vector<float> q = p0;
+            std::mt19937_64 rng(11 + t);
+            std::normal_distribution<float> nd(0.0f, 0.1f);
+            for (auto& x : q) x += nd(rng);
+            const double l0 = loss();
+            p[t]->upload(q);
+            const double l1 = loss();
+            p[t]->upload(p0);
+            EXPECT_NEAR(l1, l0, 1e-4 * (1.0 + std::fabs(l0))) << what << " tensor " << t << ": gradient 0, but the loss moves";
+            continue;
+        }
         const double h = std::min(0.05, std::max(1e-4, 0.02 / gn));
         auto at = [&](double sgn) {
             std::vector<float> q(p0.size());
@@ -96,9 +109,20 @@ void check_tensors(const std::vector<Tensor*>& p, const std::vector<Tensor*>& g,
         const double num = (at(1.0) - at(-1.0)) / (2.0 * h);
         p[t]->upload(p0);
         EXPECT_NEAR(num, gn, 0.04 * gn + 3e-4) << what << " tensor " << t << " (" << p0.size() << " numbers, h " << h << ")";
-        ++checked;
     }
-    EXPECT_GT(checked, int(p.size()) * 9 / 10) << what << ": too many tensors without a gradient";
+}
+
+// Every tensor += N(0, sd): away from torch's start (zero attention biases), where decoder
+// layer 0's first LayerNorm sees an all-zero input (variance 0: a huge, very curved
+// gradient that finite differences cannot follow).
+void jiggle(const std::vector<Tensor*>& p, float sd, uint64_t seed) {
+    std::mt19937_64 rng(seed);
+    std::normal_distribution<float> nd(0.0f, sd);
+    for (Tensor* t : p) {
+        std::vector<float> v = t->download();
+        for (auto& x : v) x += nd(rng);
+        t->upload(v);
+    }
 }
 
 }  // namespace
@@ -111,11 +135,12 @@ TEST(Act, GradientMatchesFiniteDifferences) {
     pol.set_state_norm(std::vector<float>(5, 0.1f), std::vector<float>(5, 2.0f));
     Batch b(k, 3, 100);
     const float w = 0.5f;
-    objective(pol, b, w);
-    pol.backward(b.R.data(), w, nullptr);
     std::vector<Tensor*> p, g, bp, bg;
     pol.params(p, g);
     pol.backbone_params(bp, bg);
+    jiggle(p, 0.1f, 77);
+    objective(pol, b, w);
+    pol.backward(b.R.data(), w, nullptr);
     auto loss = [&]() { return objective(pol, b, w); };
     check_tensors(p, g, "act", loss);
     check_tensors(bp, bg, "backbone", loss);
