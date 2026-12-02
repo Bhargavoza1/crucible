@@ -40,6 +40,10 @@ struct VlaConfig {
 class VlaPolicy {
 public:
     static constexpr int kFeature = 256, kStateHidden = 128, kTextHidden = 128, kTime = 64, kHidden = 512;
+    // The image encoders run on at most this many rows at a time (forward only, no
+    // gradient buffers): their activations at 128 x 128 are about 2 MB per image, so
+    // their memory stays the same for any batch.
+    static constexpr int kEncBatch = 128;
 
     // Weights from 'c' (tools/vla_export_temper.py); buffers for up to max_batch rows.
     VlaPolicy(const Checkpoint& c, int max_batch);
@@ -85,7 +89,7 @@ private:
     Sequential state_, vel_;
     std::vector<Layer*> vel_linear_;  // the 4 Linear layers of vel_ (save / load)
     Tensor mean_, std_, text_feat_;   // 1 x state_dim, 1 x state_dim, 1 x kTextHidden
-    Tensor img_, st_, cond_, vin_, x_, out_;
+    Tensor img_, st_, cond_, vin_, x_, out_;  // img_: [cams * kEncBatch][3 size size]
     std::map<std::pair<int, int>, Tensor> time_rows_;
 };
 

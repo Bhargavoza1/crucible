@@ -250,7 +250,22 @@ TEST(VlaGpu, MatchesReference) {
         }
         std::printf("VlaGpu: random VLA, %d steps: max difference to the CPU answer key %.2e\n", steps, e);
         EXPECT_LT(e, 1e-4) << steps << " steps";
+    }    // more rows than the encoders' slice (kEncBatch): rows on both sides of the cut
+    const int NB = VlaPolicy::kEncBatch + 5;
+    VlaPolicy pb(c, NB);
+    const auto img2 = random_images(size_t(NB) * k.cams * k.size * k.size * 3, 4);
+    const auto state2 = randf(size_t(NB) * k.state_dim, 5), noise2 = randf(size_t(NB) * k.xdim(), 6);
+    const auto got = gpu_sample(pb, img2, state2, noise2, NB, k.flow_steps);
+    double e = 0;
+    for (int b : {0, VlaPolicy::kEncBatch - 1, VlaPolicy::kEncBatch, NB - 1}) {
+        const auto want = r.sample(img2.data() + size_t(b) * k.cams * k.size * k.size * 3,
+                                   state2.data() + size_t(b) * k.state_dim, noise2.data() + size_t(b) * k.xdim(),
+                                   k.flow_steps);
+        for (int i = 0; i < k.xdim(); ++i) e = std::max(e, std::fabs(double(got[size_t(b) * k.xdim() + i]) - want[size_t(i)]));
     }
+    std::printf("VlaGpu: random VLA, %d rows (encoders in slices of %d): max difference %.2e\n", NB,
+                VlaPolicy::kEncBatch, e);
+    EXPECT_LT(e, 1e-4);
 }
 
 TEST(VlaGpu, MatchesPyTorch) {
@@ -260,19 +275,21 @@ TEST(VlaGpu, MatchesPyTorch) {
     const VlaConfig k = VlaPolicy::config_from(c);
     const auto& t = c.layer_sizes.at("vla.test");
     const int B = t[0];
-    VlaPolicy p(c, 512);
-    std::printf("VlaGpu: %s: %s, cameras %zu at %dx%d, chunk %d x %d, %.2f M parameters\n", path, p.task().c_str(),
-                p.cameras().size(), k.size, k.size, k.chunk, k.act, double(p.num_params()) / 1e6);
-    const char* names[2] = {"vla.test.chunk_a", "vla.test.chunk_b"};
-    for (int i = 0; i < 2; ++i) {
-        const auto got = gpu_sample(p, c.array("vla.test.images"), c.array("vla.test.state"), c.array("vla.test.noise"), B, t[1 + i]);
-        const auto& want = c.array(names[i]);
-        ASSERT_EQ(got.size(), want.size());
-        double e = 0;
-        for (size_t j = 0; j < got.size(); ++j) e = std::max(e, std::fabs(double(got[j]) - double(want[j])));
-        std::printf("VlaGpu: %d flow steps: max difference to PyTorch %.2e\n", t[1 + i], e);
-        EXPECT_LT(e, 1e-3) << t[1 + i] << " steps";
-    }
+    {
+        VlaPolicy p(c, B);
+        std::printf("VlaGpu: %s: %s, cameras %zu at %dx%d, chunk %d x %d, %.2f M parameters\n", path, p.task().c_str(),
+                    p.cameras().size(), k.size, k.size, k.chunk, k.act, double(p.num_params()) / 1e6);
+        const char* names[2] = {"vla.test.chunk_a", "vla.test.chunk_b"};
+        for (int i = 0; i < 2; ++i) {
+            const auto got = gpu_sample(p, c.array("vla.test.images"), c.array("vla.test.state"), c.array("vla.test.noise"), B, t[1 + i]);
+            const auto& want = c.array(names[i]);
+            ASSERT_EQ(got.size(), want.size());
+            double e = 0;
+            for (size_t j = 0; j < got.size(); ++j) e = std::max(e, std::fabs(double(got[j]) - double(want[j])));
+            std::printf("VlaGpu: %d flow steps: max difference to PyTorch %.2e\n", t[1 + i], e);
+            EXPECT_LT(e, 1e-3) << t[1 + i] << " steps";
+        }
+    }  // free p before the big one
     // speed: 500 envs (vla_app's eval), the model's flow steps
     const int N = 500;
     std::vector<float> img(size_t(N) * k.cams * k.size * k.size * 3, 128.0f), st(size_t(N) * k.state_dim, 0.0f),
@@ -288,8 +305,10 @@ TEST(VlaGpu, MatchesPyTorch) {
     for (int r = 0; r < reps; ++r) big.sample(dst.data(), dimg.data(), dn.data(), N, 0, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps;
-    std::printf("VlaGpu: %d envs, %d flow steps: %.1f ms per call (vla_app's ONNX Runtime on the CPU: about 300 ms)\n", N,
-                k.flow_steps, ms);
+    size_t free_b = 0, total_b = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    std::printf("VlaGpu: %d envs, %d flow steps: %.1f ms per call (vla_app's ONNX Runtime on the CPU: about 300 ms); "
+                "GPU memory in use %.2f GB\n", N, k.flow_steps, ms, double(total_b - free_b) / 1e9);
 }
 
 #endif  // TEMPER_HAS_CUDNN

@@ -4,7 +4,7 @@
 //
 //   Sequential s;
 //   s.add(std::make_unique<Conv2d>(...));  s.add(std::make_unique<Relu>(n));  ...
-//   s.allocate(max_batch);
+//   s.allocate(max_batch);                          // allocate(max_batch, false): forward only
 //   const float* y = s.forward(x, batch, stream);   // x stays in use until backward
 //   s.backward(dy, batch, stream, dx);              // dx may be null
 #include <memory>
@@ -24,14 +24,17 @@ public:
                                      " does not match the previous output " + std::to_string(layers_.back()->out_dim()));
         layers_.push_back(std::move(layer));
     }
-    void allocate(int max_batch) {
+    // backward = false: no gradient buffers (a frozen net, forward only; backward() throws)
+    void allocate(int max_batch, bool backward = true) {
         if (layers_.empty()) throw std::runtime_error("Sequential: no layers");
         max_batch_ = max_batch;
+        has_grad_ = backward;
         out_.resize(layers_.size());
-        grad_.resize(layers_.size());
+        grad_.clear();
+        if (backward) grad_.resize(layers_.size());
         for (size_t k = 0; k < layers_.size(); ++k) {
             out_[k].resize(max_batch, layers_[k]->out_dim());
-            grad_[k].resize(max_batch, layers_[k]->in_dim());  // dL/d(input of layer k); k = 0 unused
+            if (backward) grad_[k].resize(max_batch, layers_[k]->in_dim());  // dL/d(input of layer k); k = 0 unused
         }
     }
     const float* forward(const float* x, int batch, cudaStream_t stream) {
@@ -44,6 +47,7 @@ public:
     }
     void backward(const float* dy, int batch, cudaStream_t stream, float* dx = nullptr) {
         check(batch);
+        if (!has_grad_) throw std::runtime_error("Sequential: allocated forward only (allocate(n, false))");
         for (size_t k = layers_.size(); k-- > 0;) {
             float* d = k > 0 ? grad_[k].data() : dx;
             layers_[k]->backward(dy, d, batch, stream);
@@ -67,6 +71,7 @@ private:
     std::vector<std::unique_ptr<Layer>> layers_;
     std::vector<Tensor> out_, grad_;
     int max_batch_ = 0;
+    bool has_grad_ = true;
 };
 
 }  // namespace temper

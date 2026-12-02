@@ -111,7 +111,7 @@ VlaPolicy::VlaPolicy(const Checkpoint& c, int max_batch)
         upload(ln->gamma, c, p + "fc.1.weight");
         upload(ln->beta, c, p + "fc.1.bias");
         e->add(std::move(ln));
-        e->allocate(max_batch);
+        e->allocate(std::min(max_batch, kEncBatch), false);  // frozen: forward only, in slices
         enc_.push_back(std::move(e));
     }
 
@@ -146,7 +146,7 @@ VlaPolicy::VlaPolicy(const Checkpoint& c, int max_batch)
     }
     vel_.allocate(max_batch);
 
-    img_.resize(cfg_.cams * max_batch, 3 * S * S);
+    img_.resize(cfg_.cams * std::min(max_batch, kEncBatch), 3 * S * S);
     st_.resize(max_batch, cfg_.state_dim);
     cond_.resize(max_batch, cond_dim_);
     vin_.resize(max_batch, vel_in_dim());
@@ -176,11 +176,16 @@ const float* VlaPolicy::time_row(int k, int steps) {
 const float* VlaPolicy::condition(const float* state, const uint8_t* images, int B, cudaStream_t stream) {
     if (B > max_batch_) throw std::runtime_error("VlaPolicy: batch > max_batch");
     const int S = cfg_.size;
-    bc::images_to_input(images, B, cfg_.cams, S, S, nullptr, 0, img_.data(), stream);
-    const size_t per_cam = size_t(B) * 3 * S * S;
-    for (int cam = 0; cam < cfg_.cams; ++cam) {
-        const float* f = enc_[size_t(cam)]->forward(img_.data() + cam * per_cam, B, stream);
-        bc::copy_columns(f, kFeature, 0, cond_.data(), cond_dim_, cam * kFeature, B, kFeature, stream);
+    const size_t img_row = size_t(cfg_.cams) * S * S * 3;  // one row of 'images' (uint8)
+    for (int b0 = 0; b0 < B; b0 += kEncBatch) {  // the encoders in slices of kEncBatch rows
+        const int n = std::min(kEncBatch, B - b0);
+        bc::images_to_input(images + size_t(b0) * img_row, n, cfg_.cams, S, S, nullptr, 0, img_.data(), stream);
+        const size_t per_cam = size_t(n) * 3 * S * S;
+        for (int cam = 0; cam < cfg_.cams; ++cam) {
+            const float* f = enc_[size_t(cam)]->forward(img_.data() + cam * per_cam, n, stream);
+            bc::copy_columns(f, kFeature, 0, cond_.data() + size_t(b0) * cond_dim_, cond_dim_, cam * kFeature, n,
+                             kFeature, stream);
+        }
     }
     vla::normalize(state, mean_.data(), std_.data(), st_.data(), B, cfg_.state_dim, stream);
     const float* h = state_.forward(st_.data(), B, stream);
