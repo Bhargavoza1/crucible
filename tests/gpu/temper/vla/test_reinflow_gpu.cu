@@ -81,18 +81,22 @@ TEST(ReinFlowGpu, LogProbMatchesSample) {
 
 TEST(ReinFlowGpu, GradientMatchesFiniteDifferences) {
     // Per tensor, a directional derivative: move ALL its weights along its gradient g by
-    // +-h g / |g| and compare (f+ - f-) / 2h with |g|. Single weights are too weak a
-    // signal here: log pi of a chain is about 70, its float32 sum is good to about 1e-4,
-    // so a lone weight's change of 1e-3 cannot show a gradient of 0.02.
+    // +-h g / |g| and compare (f+ - f-) / 2h with |g|, h sized so f moves by about 0.1.
+    // Single weights are too weak a signal: log pi of a chain is about 70, its float32
+    // sum is good to about 1e-4.
+    // The noise net's last layer starts at 0.01 x its init (sigma at sigma_init
+    // everywhere), which makes the gradients into its hidden layers 100 x too small to
+    // measure: here it gets normal-size random weights first.
     Rig s;
-    const std::vector<float> cf = {0.7f, -1.3f, 0.4f, 1.1f, -0.2f};
-    forge::DeviceBuffer<float> dcf;
-    dcf.upload(cf);
-    s.rf->backward(s.cond.data(), s.xs.data(), dcf.data(), s.B, nullptr);
     std::vector<Tensor*> P, G;
     s.rf->params(P, G);
     // vel net: Linear 0 (W, b), 2, 4, 6 -> P[0..7]; noise net: Linear 0, 2, 4 -> P[8..13]
     ASSERT_EQ(P.size(), size_t(14));
+    P[12]->upload(vla_test::randf(P[12]->size(), 99, 0.15f));
+    const std::vector<float> cf = {0.7f, -1.3f, 0.4f, 1.1f, -0.2f};
+    forge::DeviceBuffer<float> dcf;
+    dcf.upload(cf);
+    s.rf->backward(s.cond.data(), s.xs.data(), dcf.data(), s.B, nullptr);
     double worst = 0;
     for (size_t t = 0; t < P.size(); ++t) {
         const auto g = G[t]->download();
@@ -101,7 +105,7 @@ TEST(ReinFlowGpu, GradientMatchesFiniteDifferences) {
         norm = std::sqrt(norm);
         if (norm < 1e-6) continue;
         const auto w0 = P[t]->download();
-        const double h = 2e-3;
+        const double h = std::min(0.05, std::max(1e-5, 0.05 / norm));
         auto moved = [&](double sign) {
             std::vector<float> w(w0);
             for (size_t i = 0; i < w.size(); ++i) w[i] = float(w0[i] + sign * h * g[i] / norm);
