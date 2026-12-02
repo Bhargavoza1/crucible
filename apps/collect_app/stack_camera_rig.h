@@ -19,7 +19,9 @@ public:
     StackCameraRig(const forge::RobotModel& m, int num_envs, int size, const std::string& shader_dir,
                    const std::string& cmesh);
     // qpos: num_envs * nq (host); then the images are in camera()
-    void render(const float* qpos);
+    // obs (num_envs x obs_dim): needed when the task has boxes that follow the obs (the
+    // handover's target border)
+    void render(const float* qpos, const float* obs = nullptr, int obs_dim = 0);
     const flux::BatchCamera& camera() const { return *cam_; }
     static constexpr int kCameras = forge::OpenArmStackTask::kCameras;
     // Seconds spent in render() so far: forward kinematics + quads (host), and the Vulkan
@@ -31,6 +33,7 @@ private:
     forge::OpenArmStackTask::Params p_;
     int n_ = 0;
     std::vector<int> mesh_bodies_, boxes_;  // the drawn boxes (m.boxes indices)
+    std::vector<forge::RobotModel::VisualBox> moving_;  // drawn boxes that follow the obs (obs_xy >= 0)
     std::unique_ptr<flux::BatchCamera> cam_;
     forge::RobotWork work_;
     forge::DynamicsWork w_;

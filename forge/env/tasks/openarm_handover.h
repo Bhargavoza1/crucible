@@ -3,8 +3,9 @@
 // left half of the table, where only the left arm reaches it. The left hand picks it
 // at one end and carries it to the meeting point in the middle (M, 10 cm above the
 // table); the right hand takes the block's other end; the left hand lets go; the right
-// hand puts the block down on the place spot (a gray square on the right half, out of
-// the left arm's reach); both hands go home.
+// hand puts the block down inside the target border on the right half: the block's
+// start position mirrored across the middle (x, -y), drawn as a square frame on the
+// table that moves with each episode (out of the left arm's reach); both hands go home.
 //
 // The block is 10 x 4 x 4 cm (not a 4 cm cube): at the meeting point both hands can
 // only close along x (the IK's natural pose there, checked), so they hold the same two
@@ -17,21 +18,24 @@
 //   action (10): left arm 5, right arm 5, as openarm_stack's (TCP move dx dy dz = 0.02 m
 //      * a[0..2], turn of the closing axis about z = 0.1 rad * a[3], both cut to
 //      +-0.35; gripper a[4]: -1 open, +1 closed).
-//   obs (65): joint positions (18: left arm 7, fingers 2, right arm 7, fingers 2), joint
+//   obs (67): joint positions (18: left arm 7, fingers 2, right arm 7, fingers 2), joint
 //      velocities (18), per hand (left, right) TCP position (3), sin and cos of the turn
 //      (2), finger opening (1), the block's position (3) and quaternion w x y z (4, w >=
-//      0), last action (10).
+//      0), the target's x y (2: the border's center), last action (10).
 //   stages (stage(); task_state keeps the highest per episode, max_stage()):
 //      0 start, 1 the left hand holds the block, 2 held by the left at the meeting point
 //      (center within 2 cm of M), 3 both hands hold it, 4 only the right hand holds it
 //      (handed over), 5 placed, 6 done. Every stage is a state check, so any state can
 //      be labeled (DAgger) and the expert decides from the state, not from time.
+//   target: the block's start center mirrored, (x, -y); set at reset, kept in task_state.
+//      Drawn as a 14 cm square frame around it (RobotModel::visuals following obs 55-56;
+//      drawn boxes cannot turn, so the frame is square and the block's turn is free).
 //   placed: the block resting on the table (center under 2.5 cm up) within 2.5 cm (x y)
-//      of the place spot (0.40, -0.25), held by neither hand.
+//      of the target, held by neither hand.
 //   done: placed, both hands open and back within 2 cm of home.
 //   episode: ends (terminated) when done; at most 800 steps (16 s at 50 Hz).
 //   reward (sparse, as openarm_stack): once, at the done step: success +20, aligned up
-//      to +10 (10 (1 - the block's x y offset from the spot / 1.2 cm)); penalties per
+//      to +10 (10 (1 - the block's x y offset from the target / 1.2 cm)); penalties per
 //      second, both arms: joint_limits, arms, table, push (the block sliding on the
 //      table, not held), approach (a hand fast near the block it does not hold), jerk,
 //      action_rate (openarm_stack's weights).
@@ -40,7 +44,7 @@
 //        left holds          1 + 2 (grasp) + up to 2 + 2 (the block's center near M: 20
 //                            cm and 2 cm scales) + up to 1 (the right hand at its end)
 //        both hold           10 + 2
-//        right holds alone   20 + 2 + up to 2 + 2 (the block near the place spot)
+//        right holds alone   20 + 2 + up to 2 + 2 (the block near the target)
 //        placed              30 + up to 2 per hand (TCP home, 5 cm scale)
 //      At most 34; the start is about 0.3. Dropping the block takes back what holding
 //      it paid.
@@ -58,7 +62,7 @@
 //                                             close: as openarm_stack)
 //            else                          -> home (straight up first after letting go)
 //     right: holding, the left still holds  -> wait closed
-//            holding alone                 -> carry over the place spot, land slowly,
+//            holding alone                 -> carry over the target, land slowly,
 //                                             open (as openarm_stack's place)
 //            the block held at M by the left -> pick its other end from above (starts
 //                                             when the block is within 2 cm of M, turned
@@ -66,10 +70,10 @@
 //                                             going while the hand is away from home and
 //                                             the block within 4 cm of M)
 //            else                          -> home
-//     Every decision is from the state. Measured on the CPU backend: 128 / 128 done
-//     (tests_cpu, about 5.7 s each); collect_app's default noise (0.2): 116 / 128
-//     (openarm_stack under the same settings: 62 / 74); --push_prob 0.3 --slip_prob 0.3:
-//     109 / 128.
+//     Every decision is from the state. Measured on the CPU backend (the target border
+//     version): 128 / 128 done (tests_cpu, about 5.8 s each); collect_app's default noise
+//     (0.2): 116 / 128 (openarm_stack under the same settings: 62 / 74); --push_prob 0.3
+//     --slip_prob 0.3: 104 / 128.
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -93,11 +97,13 @@ struct OpenArmHandoverTask {
     static constexpr const char* kUrdf = "robots/openarm/openarm_cell_bimanual.urdf";
     static constexpr bool kFloating = false;
     static constexpr int kArm = 7, kJoints = 9, kSides = 2, kPads = 6, kMaxQ = 32, kMaxCaps = 24;
-    static constexpr int kObsDim = 65, kActDim = 10, kMaxEpisodeSteps = 800;
+    static constexpr int kObsDim = 67, kActDim = 10, kMaxEpisodeSteps = 800;
+    static constexpr int kObsTarget = 55;  // the target's x y in the obs (the border follows it)
     static constexpr int kControlHz = 50;
     // task_state: the arm joints' velocities before this step's physics (14, jerk), the
-    // progress potential after the last step (1), the highest stage this episode (1)
-    static constexpr int kTaskState = 16, kPhiSlot = 14, kStageSlot = 15;
+    // progress potential after the last step (1), the highest stage this episode (1), the
+    // target's x y (2)
+    static constexpr int kTaskState = 18, kPhiSlot = 14, kStageSlot = 15, kTargetSlot = 16;
     static constexpr float kHalfX = 0.05f, kHalfYZ = 0.02f;  // the block's half sizes (long side: its x)
     enum { kStart = 0, kLeftHolds, kAtMeet, kBothHold, kHanded, kPlaced, kDone, kStages };
 
@@ -127,8 +133,8 @@ struct OpenArmHandoverTask {
         float meet[3] = {0.40f, 0.0f, 0.10f};  // M: the block's center at the handover
         float meet_turn = -1.5707963f;         // both hands' turn there (arm frame): closing axis along x
         float meet_xy = 0.02f;                 // stage 2: the center within this of M
-        float spot[2] = {0.40f, -0.25f};       // the place spot (right half)
-        float spot_xy = 0.025f, align_xy = 0.012f;
+        float spot_xy = 0.025f, align_xy = 0.012f;  // placed: within this of the target; aligned: full reward
+        float border_half = 0.07f, border_line = 0.005f;  // the target frame: 14 cm square, 1 cm lines
         float grip_off = 0.025f;   // each hand holds the block this far from its center (along the long side)
         float spawn_y = 0.17f;     // the block starts at y >= this (the right arm does not reach it)
         float spawn_yaw = 0.52f;
@@ -199,8 +205,14 @@ struct OpenArmHandoverTask {
             }
         }
         m.visuals.push_back({{0.55f, 0.0f, -1.015f}, {0.75f, 0.6f, 0.01f}, {0.42f, 0.43f, 0.45f}, -1});  // room floor
+        // the target border: a square frame of 4 flat bars around obs[55], obs[56]
         const Params p0{};
-        m.visuals.push_back({{p0.spot[0], p0.spot[1], 0.0005f}, {0.06f, 0.04f, 0.0005f}, {0.55f, 0.55f, 0.58f}, -1});  // the spot
+        const float a = p0.border_half, l = p0.border_line, z = 0.0005f;
+        const float gray[3] = {0.3f, 0.3f, 0.33f};
+        auto bar = [&](float x, float y, float hx, float hy) {
+            m.visuals.push_back({{x, y, z}, {hx, hy, z}, {gray[0], gray[1], gray[2]}, kObsTarget});
+        };
+        bar(a - l, 0.0f, l, a), bar(-a + l, 0.0f, l, a), bar(0.0f, a - l, a - 2.0f * l, l), bar(0.0f, -a + l, a - 2.0f * l, l);
         m.name = "openarm_cell";  // viewers draw it with openarm_cell.cmesh
         m.view_target = {0.40f, 0.0f, 0.10f};
         m.view_distance = 1.15f, m.view_yaw = 0.0f, m.view_pitch = 0.55f;
@@ -493,6 +505,12 @@ struct OpenArmHandoverTask {
         return mirror(s, Vec3{p.home_tcp[0], p.home_tcp[1], p.home_tcp[2]});
     }
     FORGE_HD static Vec3 meet_of(const Params& p) { return Vec3{p.meet[0], p.meet[1], p.meet[2]}; }
+    // the episode's target (world; z: the block resting), from task_state
+    FORGE_HD static Vec3 target_of(const EnvView& v, int e) {
+        if (!v.task_state) return Vec3{0.40f, -0.25f, kHalfYZ};
+        const float* t = v.task_state + size_t(e) * kTaskState + kTargetSlot;
+        return Vec3{t[0], t[1], kHalfYZ};
+    }
 
     FORGE_HD static void observe(const Params& p, const EnvView& v, int e, float* o) {
         const float* q = v.qpos(e);
@@ -516,7 +534,9 @@ struct OpenArmHandoverTask {
         if (bq.w < 0.0f) bq = Quat{-bq.x, -bq.y, -bq.z, -bq.w};
         o[48] = x.x, o[49] = x.y, o[50] = x.z;
         o[51] = bq.w, o[52] = bq.x, o[53] = bq.y, o[54] = bq.z;
-        for (int k = 0; k < kActDim; ++k) o[55 + k] = v.last_action[size_t(e) * kActDim + k];
+        const Vec3 tg = target_of(v, e);
+        o[kObsTarget] = tg.x, o[kObsTarget + 1] = tg.y;
+        for (int k = 0; k < kActDim; ++k) o[57 + k] = v.last_action[size_t(e) * kActDim + k];
     }
 
     // hand s (world FK of the real qpos in f) holds the block: pads of both fingers touch it
@@ -542,8 +562,8 @@ struct OpenArmHandoverTask {
         return opening(p, v, e, s) > p.finger_open - 0.1f && length(h - home_of(p, s)) < p.done_dist;
     }
     FORGE_HD static bool placed(const Params& p, const EnvView& v, int e, const Fk& f) {
-        const Vec3 x = block_pos(p, v, e);
-        const float d = sqrtf((x.x - p.spot[0]) * (x.x - p.spot[0]) + (x.y - p.spot[1]) * (x.y - p.spot[1]));
+        const Vec3 x = block_pos(p, v, e), tg = target_of(v, e);
+        const float d = sqrtf((x.x - tg.x) * (x.x - tg.x) + (x.y - tg.y) * (x.y - tg.y));
         return d < p.spot_xy && x.z < kHalfYZ + 0.005f && !grasped(p, v, e, f, 0) && !grasped(p, v, e, f, 1);
     }
     FORGE_HD static bool done(const Params& p, const EnvView& v, int e, const Fk& f) {
@@ -597,7 +617,7 @@ struct OpenArmHandoverTask {
         const bool gl = grasped(p, v, e, f, 0), gr = grasped(p, v, e, f, 1);
         if (gr && gl) return p.phi_stage + p.phi_grasp;
         if (gr) {
-            const float d = length(x - Vec3{p.spot[0], p.spot[1], kHalfYZ});
+            const float d = length(x - target_of(v, e));
             return 2.0f * p.phi_stage + p.phi_grasp + p.phi_carry * (1.0f - tanhf(d / p.phi_carry_far)) +
                    p.phi_carry * (1.0f - tanhf(d / p.phi_carry_near));
         }
@@ -636,7 +656,8 @@ struct OpenArmHandoverTask {
         for (int k = 0; k < kRewardTerms; ++k) t[k] = 0.0f;
         const Vec3 x = block_pos(p, v, e);
         if (done(p, v, e, f)) {
-            const float o = sqrtf((x.x - p.spot[0]) * (x.x - p.spot[0]) + (x.y - p.spot[1]) * (x.y - p.spot[1]));
+            const Vec3 tg = target_of(v, e);
+            const float o = sqrtf((x.x - tg.x) * (x.x - tg.x) + (x.y - tg.y) * (x.y - tg.y));
             t[0] = p.w_success;
             t[1] = p.w_aligned * fmaxf(0.0f, 1.0f - o / p.align_xy);
         }
@@ -750,10 +771,12 @@ struct OpenArmHandoverTask {
             for (int k = 0; k < kJoints; ++k) ctrl[s * kJoints + k] = q[p.q[s][k]];
         }
         if (v.task_state) {
+            float* ts = v.task_state + size_t(e) * kTaskState;
+            ts[kTargetSlot] = bx, ts[kTargetSlot + 1] = -by;  // the start mirrored: the right arm's same spot
             Fk f;
             forward_kinematics(v.model, q, f.w);
-            v.task_state[size_t(e) * kTaskState + kPhiSlot] = potential(p, v, e, f);
-            v.task_state[size_t(e) * kTaskState + kStageSlot] = 0.0f;
+            ts[kPhiSlot] = potential(p, v, e, f);
+            ts[kStageSlot] = 0.0f;
         }
         if (!p.randomize) return;
         if (v.rand_friction) v.rand_friction[e] = rng.uniform(p.friction_lo, p.friction_hi);
@@ -931,7 +954,7 @@ struct OpenArmHandoverTask {
             if (ready || going) jr = 0;
         }
         expert_arm(p, v, e, 0, jl, m, p.meet_turn, a);
-        expert_arm(p, v, e, 1, jr, Vec3{p.spot[0], p.spot[1], kHalfYZ}, 0.0f, a + 5);
+        expert_arm(p, v, e, 1, jr, target_of(v, e), 0.0f, a + 5);
     }
 };
 

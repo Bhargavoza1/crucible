@@ -35,14 +35,17 @@ StackCameraRig::StackCameraRig(const forge::RobotModel& m, int num_envs, int siz
     o.num_cams = kCameras;
     o.width = o.height = size;
     o.points_per_env = 0;
-    quads_per_env_ = 6 * int(boxes_.size());
+    for (const auto& vb : m.visuals)
+        if (vb.obs_xy >= 0) moving_.push_back(vb);  // the handover's target border
+    quads_per_env_ = 6 * int(boxes_.size() + moving_.size());
     o.quads_per_env = quads_per_env_;
     o.shader_dir = shader_dir;
     o.clear_color[0] = o.clear_color[1] = o.clear_color[2] = 0.25f;  // the cell's black walls (as openarm_pick_place)
     cam_ = std::make_unique<flux::BatchCamera>(o);
     cam_->set_robot_mesh(mesh, 1);
-    std::vector<flux::Quad> fixed;  // the drawn-only boxes: the same in every env
+    std::vector<flux::Quad> fixed;  // the other drawn-only boxes: the same in every env
     for (const auto& vb : m.visuals) {
+        if (vb.obs_xy >= 0) continue;
         flux::Quad q[6];
         flux::box_quads({vb.center.x, vb.center.y, vb.center.z}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1},
                         {vb.half.x, vb.half.y, vb.half.z}, vb.rgb, q);
@@ -54,7 +57,8 @@ StackCameraRig::StackCameraRig(const forge::RobotModel& m, int num_envs, int siz
     views_.resize(size_t(num_envs) * kCameras);
 }
 
-void StackCameraRig::render(const float* qpos) {
+void StackCameraRig::render(const float* qpos, const float* obs, int obs_dim) {
+    if (!moving_.empty() && !obs) throw std::runtime_error("StackCameraRig: this task's drawn boxes follow the obs: pass it");
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
     const forge::ModelView mv = m_.view();
@@ -82,6 +86,13 @@ void StackCameraRig::render(const float* qpos) {
             const forge::Mat3 R = forge::quat_to_mat3(qb * bx.rot);
             flux::box_quads(c, forge::col(R, 0), forge::col(R, 1), forge::col(R, 2), {bx.half.x, bx.half.y, bx.half.z},
                             bx.rgb, cq + 6 * k);
+        }
+        for (size_t k = 0; k < moving_.size(); ++k) {  // boxes at obs[obs_xy], obs[obs_xy + 1] of the env
+            const auto& vb = moving_[k];
+            const float* o = obs + size_t(e) * obs_dim;
+            flux::box_quads({vb.center.x + o[vb.obs_xy], vb.center.y + o[vb.obs_xy + 1], vb.center.z}, {1, 0, 0},
+                            {0, 1, 0}, {0, 0, 1}, {vb.half.x, vb.half.y, vb.half.z}, vb.rgb,
+                            cq + 6 * (boxes_.size() + k));
         }
     }
     const auto t1 = Clock::now();

@@ -1,5 +1,5 @@
 // Phase 12: openarm_handover (the left hand picks a block, hands it to the right hand,
-// the right hand puts it on the place spot).
+// the right hand puts it inside the target border: the block's start mirrored).
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -30,13 +30,18 @@ EnvOptions handover_opts(int n, uint64_t seed = 1) {
 Vec3 at(const float* o, int i) { return {o[i], o[i + 1], o[i + 2]}; }
 constexpr int kTcp[2] = {36, 42}, kBlock = 48;
 
-// The stage of every env from a host copy of the state (T::stage reads qpos only).
+// The stage of every env from a host copy of the state (T::stage reads qpos and the
+// target; the target from the obs, as task_state is not downloaded).
 std::vector<int> stages(const Env& env, const T::Params& p, const Env::HostCopy& h, int n) {
     std::vector<float> ctrl(size_t(n) * 18, 0.0f);  // not read (measured hands only)
+    std::vector<float> ts(size_t(n) * T::kTaskState, 0.0f);
+    for (int e = 0; e < n; ++e)
+        for (int k = 0; k < 2; ++k) ts[size_t(e) * T::kTaskState + T::kTargetSlot + k] = h.obs[size_t(e) * 67 + T::kObsTarget + k];
     EnvView v;
     v.model = env.model().view();
     v.state.qpos = const_cast<float*>(h.qpos.data());
     v.ctrl = ctrl.data(), v.nu = 18;
+    v.task_state = ts.data();
     std::vector<int> s(static_cast<size_t>(n));
     for (int e = 0; e < n; ++e) {
         T::Fk f;
@@ -47,11 +52,13 @@ std::vector<int> stages(const Env& env, const T::Params& p, const Env::HostCopy&
 }
 
 // Sizes; both hands at home, fingers open; the block flat on the left half (y >= 0.17,
-// out of the right arm's reach), spread over the left arm's area.
+// out of the right arm's reach), spread over the left arm's area; the target (obs 55-56)
+// the block's start mirrored, (x, -y); the border drawn around it (4 boxes following
+// obs 55-56).
 TEST(OpenArmHandover, ShapesAndStart) {
     const int N = 256;
     auto env = make_env_cpu(handover_opts(N));
-    EXPECT_EQ(env->obs_dim(), 65);
+    EXPECT_EQ(env->obs_dim(), 67);
     EXPECT_EQ(env->act_dim(), 10);
     EXPECT_EQ(env->model().nq, 18 + 7) << "2 x (7 arm + 2 fingers) + the free block";
     const T::Params p = T::make_params(env->model());
@@ -59,7 +66,7 @@ TEST(OpenArmHandover, ShapesAndStart) {
     env->download(h);
     float lo_x = 1, hi_x = 0, lo_y = 1, hi_y = -1;
     for (int e = 0; e < N; ++e) {
-        const float* o = h.obs.data() + size_t(e) * 65;
+        const float* o = h.obs.data() + size_t(e) * 67;
         EXPECT_LT(length(at(o, kTcp[0]) - T::home_of(p, 0)), 0.03f) << "env " << e;
         EXPECT_LT(length(at(o, kTcp[1]) - T::home_of(p, 1)), 0.03f) << "env " << e;
         EXPECT_NEAR(o[41], 0.5f, 0.02f);
@@ -67,6 +74,8 @@ TEST(OpenArmHandover, ShapesAndStart) {
         const Vec3 x = at(o, kBlock);
         EXPECT_NEAR(x.z, T::kHalfYZ, 1e-4f);
         EXPECT_GE(x.y, p.spawn_y - 1e-4f) << "env " << e;
+        EXPECT_NEAR(o[T::kObsTarget], x.x, 1e-5f) << "env " << e;
+        EXPECT_NEAR(o[T::kObsTarget + 1], -x.y, 1e-5f) << "env " << e;
         lo_x = std::fmin(lo_x, x.x), hi_x = std::fmax(hi_x, x.x), lo_y = std::fmin(lo_y, x.y), hi_y = std::fmax(hi_y, x.y);
     }
     std::printf("openarm_handover: block x %.2f-%.2f y %.2f-%.2f\n", lo_x, hi_x, lo_y, hi_y);
@@ -74,6 +83,9 @@ TEST(OpenArmHandover, ShapesAndStart) {
     EXPECT_GT(hi_y - lo_y, 0.12f) << "spread in y";
     const auto s = stages(*env, p, h, N);
     for (int e = 0; e < N; ++e) EXPECT_EQ(s[size_t(e)], int(T::kStart));
+    int border = 0;
+    for (const auto& vb : env->model().visuals) border += vb.obs_xy == T::kObsTarget;
+    EXPECT_EQ(border, 4) << "the target border: 4 bars following obs 55-56";
 }
 
 // The scripted expert hands the block over and places it, both hands home, in 90% or

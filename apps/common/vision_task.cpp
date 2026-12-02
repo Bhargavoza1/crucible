@@ -146,7 +146,7 @@ std::string stack_detail(const forge::RobotModel&, const float* p, const float* 
 class StackRig : public CameraRig {
 public:
     StackRig(const forge::RobotModel& m, int n, int size) : rig_(m, n, size, FLUX_SHADER_DIR, cell_mesh()) {}
-    void render(const forge::Env::HostCopy& h, int) override { rig_.render(h.qpos.data()); }
+    void render(const forge::Env::HostCopy& h, int obs_dim) override { rig_.render(h.qpos.data(), h.obs.data(), obs_dim); }
     const flux::BatchCamera& camera() const override { return rig_.camera(); }
     double fk_seconds() const override { return rig_.fk_seconds; }
     double draw_seconds() const override { return rig_.draw_seconds; }
@@ -158,15 +158,16 @@ private:
 
 // ---- openarm_handover (Phase 12) ---------------------------------------------------
 // obs: TCPs 36-38 and 42-44, openings 41 and 47; the block 48 (xyz, then quat w x y z);
-// the meeting point M (0.40, 0, 0.10), the place spot (0.40, -0.25)
-constexpr int kHoOpenL = 41, kHoOpenR = 47, kHoBlock = 48;
-constexpr float kHoMeet[3] = {0.40f, 0.0f, 0.10f}, kHoSpot[2] = {0.40f, -0.25f};
+// the target 55-56 (the block's start mirrored: the border's center); the meeting point M
+// (0.40, 0, 0.10)
+constexpr int kHoOpenL = 41, kHoOpenR = 47, kHoBlock = 48, kHoTarget = Handover::kObsTarget;
+constexpr float kHoMeet[3] = {0.40f, 0.0f, 0.10f};
 
 float ho_dist(const float* a, const float* b) { return std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2])); }
 bool ho_closed(float opening) { return opening > 0.14f && opening < 0.30f; }  // the expert's holding range
 bool ho_placed(const float* o) {
     const float* b = o + kHoBlock;
-    return std::hypot(b[0] - kHoSpot[0], b[1] - kHoSpot[1]) < 0.025f && b[2] < 0.025f;
+    return std::hypot(b[0] - o[kHoTarget], b[1] - o[kHoTarget + 1]) < 0.025f && b[2] < 0.025f;
 }
 // The stage of an obs (from positions and finger openings: about Handover::stage, which
 // uses the pads' contacts): 0 start, 1 the left holds it up, 2 at M, 3 both hold, 4 the
@@ -181,17 +182,18 @@ int ho_stage(const float* o) {
     return ho_dist(b, kHoMeet) < 0.02f ? 2 : 1;
 }
 // the episode finished (terminated: placed, both hands home), and the final obs agree:
-// the block on the spot, both TCPs up (a broken env's final obs is all zeros)
+// the block in the border, both TCPs up (a broken env's final obs is all zeros)
 bool ho_done(const float* fo, bool terminated) {
     return terminated && ho_placed(fo) && fo[kTcpL + 2] > 0.12f && fo[kTcpR + 2] > 0.12f;
 }
 // The aux targets of one obs: the block's x y z, sin and cos of 2 x yaw (it looks the same
-// turned by pi): 5 numbers.
+// turned by pi), the target's x y: 7 numbers.
 void ho_aux(const float* o, float* out) {
     const float* q = o + kHoBlock;  // x y z, quat w x y z
     const float yaw = std::atan2(2.0f * (q[3] * q[6] + q[4] * q[5]), 1.0f - 2.0f * (q[5] * q[5] + q[6] * q[6]));
     out[0] = q[0], out[1] = q[1], out[2] = q[2];
     out[3] = std::sin(2.0f * yaw), out[4] = std::cos(2.0f * yaw);
+    out[5] = o[kHoTarget], out[6] = o[kHoTarget + 1];
 }
 // progress: the highest stage so far, the block's highest z so far
 void ho_reset(float* p) { p[0] = 0.0f, p[1] = 0.0f; }
@@ -211,8 +213,8 @@ const char* ho_kind(const float* p, const float*) {
 }
 std::string ho_detail(const forge::RobotModel&, const float* p, const float* fo) {
     const float* b = fo + kHoBlock;
-    return fmt("stage %d at the end (max %d), block - spot (%.1f, %.1f) cm, %.1f cm up, TCPs %.1f / %.1f cm up",
-               ho_stage(fo), int(p[0]), 100.0f * (b[0] - kHoSpot[0]), 100.0f * (b[1] - kHoSpot[1]),
+    return fmt("stage %d at the end (max %d), block - target (%.1f, %.1f) cm, %.1f cm up, TCPs %.1f / %.1f cm up",
+               ho_stage(fo), int(p[0]), 100.0f * (b[0] - fo[kHoTarget]), 100.0f * (b[1] - fo[kHoTarget + 1]),
                100.0f * (b[2] - Handover::kHalfYZ), 100.0f * fo[kTcpL + 2], 100.0f * fo[kTcpR + 2]);
 }
 
@@ -275,10 +277,10 @@ std::vector<VisionTask> make_vision_tasks() {
         h.name = Handover::kName;
         h.act = 10, h.state = 48, h.obs = Handover::kObsDim, h.max_steps = Handover::kMaxEpisodeSteps;
         h.cameras = Handover::kCameras, h.student_cameras = "0,1,3";
-        h.done_text = "block on the spot, hands home";
+        h.done_text = "block in the border, hands home";
         h.done_ok = ho_done;
         h.hold_still = [](float* x) { openarm_hold_still(x, 10); };
-        h.aux_dim = 5, h.aux = ho_aux;
+        h.aux_dim = 7, h.aux = ho_aux;
         h.make_rig = VISION_RIG(StackRig);  // the same cell and cameras
         h.grips = {4, 9};
         h.stream_frames = true;  // up to 800 steps

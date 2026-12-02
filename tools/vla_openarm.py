@@ -91,11 +91,11 @@ TASKS = {
         eval="stack the red, then the green, then the blue cube on the spot"),
     "openarm_handover": dict(
         state=48, act=10, cameras="0,1,3", velocity=(18, 36), move=[0, 1, 2, 5, 6, 7], grip=[4, 9],
-        train=["hand the block from the left hand to the right hand and put it on the spot",
-               "pass the orange block to the right hand, then place it on the gray spot",
-               "left hand picks the block, right hand takes it and puts it down on the spot",
-               "hand over the block and place it on the spot", "give the block to the right hand and set it on the spot"],
-        eval="hand the orange block to the right hand and put it on the spot"),
+        train=["hand the block from the left hand to the right hand and put it in the square",
+               "pass the orange block to the right hand, then place it inside the gray border",
+               "left hand picks the block, right hand takes it and puts it down in the square",
+               "hand over the block and place it in the square", "give the block to the right hand and set it in the border"],
+        eval="hand the orange block to the right hand and put it in the square"),
 }
 TASK = None  # set by main() from the demo file (or the checkpoint)
 T = None     # TASKS[TASK]
