@@ -70,6 +70,9 @@ public:
                         cudaStream_t stream);
 
     Sequential& velocity_net() { return vel_; }
+    // The velocity net's input of the last velocity() call, device [B][vel_in_dim]:
+    // [x | time features | cond] (ReinFlow's noise net reads the same input).
+    const float* velocity_input() const { return vin_.data(); }
     size_t num_params();
 
     // The velocity net's weights to / from checkpoint arrays "vla.vel.0.weight", ...

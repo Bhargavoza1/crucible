@@ -23,6 +23,7 @@
 #include "temper/nn/reference_cpu.h"
 #ifdef TEMPER_HAS_CUDNN
 #include "temper/vla/vla_policy.h"
+#include "gpu/temper/vla/random_vla.h"
 #endif
 
 using namespace temper;
@@ -36,6 +37,7 @@ std::vector<float> randf(size_t n, unsigned seed, float scale = 1.0f) {
     for (auto& x : v) x = d(g);
     return v;
 }
+
 double max_abs(const std::vector<float>& a, const std::vector<double>& b) {
     double e = 0;
     for (size_t i = 0; i < a.size(); ++i) e = std::max(e, std::fabs(double(a[i]) - b[i]));
@@ -164,58 +166,6 @@ struct RefVla {
     }
 };
 
-// A random small VLA as tools/vla_export_temper.py writes it.
-Checkpoint random_vla(const VlaConfig& k) {
-    Checkpoint c;
-    c.algo = "vla", c.task = "test";
-    c.layer_sizes["vla"] = {k.cams, k.size, k.text_dim, k.chunk, k.act, k.state_dim, k.flow_steps};
-    for (int i = 0; i < k.cams; ++i) c.layer_sizes["vla.cameras"].push_back(i);
-    unsigned seed = 10;
-    auto put = [&](const std::string& n, size_t size, float scale) { c.arrays["vla." + n] = randf(size, ++seed, scale); };
-    int H = k.size, n4 = 0;
-    for (int cam = 0; cam < k.cams; ++cam) {
-        const std::string p = "enc." + std::to_string(cam) + ".";
-        const int cin[4] = {3, 32, 64, 64}, cout[4] = {32, 64, 64, 64}, ks[4] = {5, 3, 3, 3}, st[4] = {2, 2, 2, 1};
-        H = k.size;
-        for (int l = 0; l < 4; ++l) {
-            const std::string n = p + "c" + std::to_string(l + 1);
-            put(n + ".weight", size_t(cout[l]) * cin[l] * ks[l] * ks[l], 1.0f / std::sqrt(float(cin[l] * ks[l] * ks[l])));
-            put(n + ".bias", size_t(cout[l]), 0.1f);
-            H = (H - ks[l]) / st[l] + 1;
-        }
-        n4 = 64 * H * H;
-        put(p + "film.weight", size_t(256) * k.text_dim, 0.1f);
-        put(p + "film.bias", 256, 0.1f);
-        put(p + "fc.0.weight", size_t(256) * n4, 1.0f / std::sqrt(float(n4)));
-        put(p + "fc.0.bias", 256, 0.1f);
-        put(p + "fc.1.weight", 256, 1.0f);
-        put(p + "fc.1.bias", 256, 0.1f);
-    }
-    put("state.0.weight", size_t(128) * k.state_dim, 0.3f);
-    put("state.0.bias", 128, 0.1f);
-    put("text.0.weight", size_t(128) * k.text_dim, 0.3f);
-    put("text.0.bias", 128, 0.1f);
-    const int in = k.xdim() + 64 + 256 * k.cams + 256;
-    const int dims[5] = {in, 512, 512, 512, k.xdim()};
-    for (int l = 0; l < 4; ++l) {
-        put("vel." + std::to_string(2 * l) + ".weight", size_t(dims[l + 1]) * dims[l], 1.0f / std::sqrt(float(dims[l])));
-        put("vel." + std::to_string(2 * l) + ".bias", size_t(dims[l + 1]), 0.05f);
-    }
-    put("mean", size_t(k.state_dim), 0.5f);
-    c.arrays["vla.std"] = std::vector<float>(size_t(k.state_dim), 0.7f);
-    c.arrays["vla.std"][1] = 1e30f;  // a column the model never sees (--no_velocity)
-    put("text", size_t(k.text_dim), 1.0f);
-    return c;
-}
-
-std::vector<float> random_images(size_t n, unsigned seed) {
-    std::mt19937 g(seed);
-    std::uniform_int_distribution<int> d(0, 255);
-    std::vector<float> v(n);
-    for (auto& x : v) x = float(d(g));
-    return v;
-}
-
 // Run the GPU sampler on host inputs (images as uint8 values in floats).
 std::vector<float> gpu_sample(VlaPolicy& p, const std::vector<float>& img, const std::vector<float>& state,
                               const std::vector<float>& noise, int B, int steps) {
@@ -233,11 +183,11 @@ std::vector<float> gpu_sample(VlaPolicy& p, const std::vector<float>& img, const
 TEST(VlaGpu, MatchesReference) {
     VlaConfig k;
     k.cams = 2, k.size = 40, k.text_dim = 16, k.chunk = 3, k.act = 4, k.state_dim = 6, k.flow_steps = 5;
-    const Checkpoint c = random_vla(k);
+    const Checkpoint c = vla_test::random_vla(k);
     const int B = 3;
     VlaPolicy p(c, 8);
     EXPECT_EQ(p.cond_dim(), 256 * 2 + 256);
-    const auto img = random_images(size_t(B) * k.cams * k.size * k.size * 3, 1);
+    const auto img = vla_test::random_images(size_t(B) * k.cams * k.size * k.size * 3, 1);
     const auto state = randf(size_t(B) * k.state_dim, 2), noise = randf(size_t(B) * k.xdim(), 3);
     const RefVla r{c, k};
     for (int steps : {5, 2}) {
@@ -253,7 +203,7 @@ TEST(VlaGpu, MatchesReference) {
     }    // more rows than the encoders' slice (kEncBatch): rows on both sides of the cut
     const int NB = VlaPolicy::kEncBatch + 5;
     VlaPolicy pb(c, NB);
-    const auto img2 = random_images(size_t(NB) * k.cams * k.size * k.size * 3, 4);
+    const auto img2 = vla_test::random_images(size_t(NB) * k.cams * k.size * k.size * 3, 4);
     const auto state2 = randf(size_t(NB) * k.state_dim, 5), noise2 = randf(size_t(NB) * k.xdim(), 6);
     const auto got = gpu_sample(pb, img2, state2, noise2, NB, k.flow_steps);
     double e = 0;

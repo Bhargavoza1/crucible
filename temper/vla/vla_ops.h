@@ -12,6 +12,8 @@ void normalize(const float* x, const float* mean, const float* std, float* y, in
 void fill_rows(const float* row, float* dst, int dst_ld, int col, int rows, int cols, cudaStream_t stream);
 // y[i] = clamp(x[i], lo, hi), i < n
 void clamp(const float* x, float* y, int n, float lo, float hi, cudaStream_t stream);
+// dst[r][c] = src[idx[r]][c]  (n rows of 'cols' numbers; idx device)
+void gather_rows(const float* src, int cols, const int* idx, int n, float* dst, cudaStream_t stream);
 
 }  // namespace vla
 }  // namespace temper

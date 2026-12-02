@@ -27,6 +27,13 @@ __global__ void clamp_kernel(const float* x, float* y, int n, float lo, float hi
     if (i < n) y[i] = fminf(fmaxf(x[i], lo), hi);
 }
 
+__global__ void gather_rows_kernel(const float* src, int cols, const int* idx, size_t n, float* dst) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const size_t r = i / size_t(cols), c = i % size_t(cols);
+    dst[i] = src[size_t(idx[r]) * cols + c];
+}
+
 int blocks(size_t n) { return int((n + 255) / 256); }
 
 }  // namespace
@@ -49,6 +56,13 @@ void fill_rows(const float* row, float* dst, int dst_ld, int col, int rows, int 
 void clamp(const float* x, float* y, int n, float lo, float hi, cudaStream_t stream) {
     if (n <= 0) return;
     clamp_kernel<<<blocks(size_t(n)), 256, 0, stream>>>(x, y, n, lo, hi);
+    KERNEL_CHECK();
+}
+
+void gather_rows(const float* src, int cols, const int* idx, int n, float* dst, cudaStream_t stream) {
+    const size_t total = size_t(n) * cols;
+    if (total == 0) return;
+    gather_rows_kernel<<<blocks(total), 256, 0, stream>>>(src, cols, idx, total, dst);
     KERNEL_CHECK();
 }
 
