@@ -2,6 +2,7 @@
 // Camera-driven policies in the sandbox, so a trained policy can be watched:
 //   --student FILE   the CNN + GRU student (distill_app's checkpoint; temper, cuDNN)
 //   --vla FILE.onnx  the VLA (tools/vla_openarm.py --onnx; ONNX Runtime), --exec N
+//   --vla FILE.vla   the VLA on temper (vla_export_temper.py, vla_rl_app), --exec N, --flow_steps N
 // for the vision tasks of apps/common/vision_task (openarm_pick_place, openarm_stack):
 // their cameras, state and action sizes and hold-still action come from there.
 // All envs decide together every 'exec' steps (one clock, as rl_app and distill_app;
@@ -34,10 +35,11 @@ public:
 // task: a vision task (the checkpoint must be for it)
 std::unique_ptr<VisionPolicy> make_student_policy(const forge::RobotModel& m, int num_envs, const std::string& path,
                                                   const std::string& task);
-// task: a vision task (the model must be for it: its _openarm.txt);
-// noise: fresh (new flow noise at every plan) or zero (noise 0: the same answer for the same input)
+// task: a vision task (the model must be for it: its _openarm.txt, or the .vla's task);
+// noise: fresh (new flow noise at every plan) or zero (noise 0: the same answer for the same input);
+// flow_steps: Euler steps of a .vla (0: the checkpoint's)
 std::unique_ptr<VisionPolicy> make_vla_policy(const forge::RobotModel& m, int num_envs, const std::string& path,
-                                              int exec, const std::string& task,
-                                              const std::string& noise);
+                                              int exec, const std::string& task, const std::string& noise,
+                                              int flow_steps);
 
 }  // namespace sandbox

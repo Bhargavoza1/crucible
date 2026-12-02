@@ -14,6 +14,7 @@
 #include "forge/util/device_buffer.h"
 #include "temper/algos/student/student_policy.h"
 #include "temper/common/checkpoint.h"
+#include "temper/vla/vla_policy.h"
 #endif
 #ifdef CRUCIBLE_HAS_ORT
 #include "../vla_app/vla_model.h"
@@ -150,6 +151,77 @@ private:
 };
 #endif
 
+#ifdef CRUCIBLE_HAS_STUDENT
+// The VLA on temper (Phase 12): a .vla checkpoint (tools/vla_export_temper.py, or
+// vla_rl_app's RL fine-tuned one) sampled on the GPU by temper::VlaPolicy, as
+// vla_app --vla. Cameras, instruction and task come from the checkpoint.
+class TemperVlaPolicy : public ChunkPolicy {
+public:
+    TemperVlaPolicy(const forge::RobotModel& m, int n, const temper::Checkpoint& c, const temper::VlaConfig& k,
+                    int exec, std::string path, const VisionTask& task, bool zero_noise, int flow_steps)
+        : ChunkPolicy(m, n, k.size, k.chunk, exec, task), net_(c, n), path_(std::move(path)), obs_dim_(task.obs),
+          zero_noise_(zero_noise), steps_(flow_steps > 0 ? flow_steps : k.flow_steps) {
+        for (int cam : net_.cameras())
+            if (cam < 0 || cam >= task.cameras) throw std::runtime_error(path_ + ": a camera id the task does not have");
+        CUDA_CHECK(cudaStreamCreate(&stream_));
+        const int C = int(net_.cameras().size());
+        const size_t one = size_t(k.size) * k.size * 3;
+        img_.resize(size_t(n) * C * one);
+        st_.resize(size_t(n) * k.state_dim);
+        noise_.assign(size_t(n) * k.xdim(), 0.0f);  // zero_noise: stays 0
+        out_.resize(noise_.size());
+        dimg_.resize(img_.size());
+        dst_.resize(st_.size());
+        dnoise_.resize(noise_.size());
+    }
+    ~TemperVlaPolicy() override { cudaStreamDestroy(stream_); }
+    std::string describe() const override {
+        const temper::VlaConfig& k = net_.config();
+        return "VLA " + path_ + " (temper, " + std::to_string(k.cams) + " cameras " + std::to_string(k.size) + "x" +
+               std::to_string(k.size) + ", chunk " + std::to_string(chunk_) + ", runs " + std::to_string(exec_) +
+               " of each, " + std::to_string(steps_) + " flow steps, " + (zero_noise_ ? "zero" : "fresh") + " noise)";
+    }
+
+protected:
+    void plan(const forge::Env::HostCopy& h, const std::vector<char>&, const std::vector<char>& decide) override {
+        const temper::VlaConfig& k = net_.config();
+        const std::vector<int>& cam_ids = net_.cameras();
+        const int C = int(cam_ids.size()), S = k.state_dim;
+        const size_t one = size_t(k.size) * k.size * 3;
+        for (int e = 0; e < n_; ++e)
+            for (int j = 0; j < C; ++j) cams().copy_rgb(e, cam_ids[j], img_.data() + (size_t(e) * C + j) * one);
+        for (int e = 0; e < n_; ++e)  // the state: obs 0 .. S-1 (raw; normalized in the net)
+            std::copy(h.obs.begin() + size_t(e) * obs_dim_, h.obs.begin() + size_t(e) * obs_dim_ + S,
+                      st_.begin() + size_t(e) * S);
+        if (!zero_noise_)
+            for (auto& z : noise_) z = gauss_(rng_);
+        CUDA_CHECK(cudaMemcpyAsync(dimg_.data(), img_.data(), img_.size(), cudaMemcpyHostToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(dst_.data(), st_.data(), st_.size() * 4, cudaMemcpyHostToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(dnoise_.data(), noise_.data(), noise_.size() * 4, cudaMemcpyHostToDevice, stream_));
+        const float* y = net_.sample(dst_.data(), dimg_.data(), dnoise_.data(), n_, steps_, stream_);
+        CUDA_CHECK(cudaMemcpyAsync(out_.data(), y, out_.size() * 4, cudaMemcpyDeviceToHost, stream_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        const size_t row = size_t(chunk_) * act_;
+        for (int e = 0; e < n_; ++e)
+            if (decide[e]) std::copy(out_.begin() + e * row, out_.begin() + (e + 1) * row, plan_.begin() + e * row);
+    }
+
+private:
+    temper::VlaPolicy net_;
+    std::string path_;
+    int obs_dim_;
+    bool zero_noise_;
+    int steps_;
+    cudaStream_t stream_ = nullptr;
+    std::vector<uint8_t> img_;
+    std::vector<float> st_, noise_, out_;
+    forge::DeviceBuffer<uint8_t> dimg_;
+    forge::DeviceBuffer<float> dst_, dnoise_;
+    std::mt19937_64 rng_{1};
+    std::normal_distribution<float> gauss_{0.0f, 1.0f};
+};
+#endif
+
 #ifdef CRUCIBLE_HAS_ORT
 // <onnx without .onnx>_openarm.txt: "cameras 0 1", "task NAME" (none: openarm_pick_place), "text ..."
 void read_info(const std::string& path, std::vector<int>& cams, std::vector<float>& text, std::string& task) {
@@ -250,9 +322,27 @@ std::unique_ptr<VisionPolicy> make_student_policy(const forge::RobotModel& m, in
 }
 
 std::unique_ptr<VisionPolicy> make_vla_policy(const forge::RobotModel& m, int num_envs, const std::string& path,
-                                              int exec, const std::string& task, const std::string& noise) {
-#ifdef CRUCIBLE_HAS_ORT
+                                              int exec, const std::string& task, const std::string& noise,
+                                              int flow_steps) {
     if (noise != "fresh" && noise != "zero") throw std::runtime_error("noise must be fresh or zero");
+    if (path.size() > 4 && path.compare(path.size() - 4, 4, ".vla") == 0) {  // temper's checkpoint
+#ifdef CRUCIBLE_HAS_STUDENT
+        const temper::Checkpoint c = temper::Checkpoint::load(path);
+        if (!temper::VlaPolicy::is_vla(c)) throw std::runtime_error(path + ": not a VLA checkpoint");
+        const temper::VlaConfig k = temper::VlaPolicy::config_from(c);
+        if (c.task != task) throw std::runtime_error(path + ": a VLA for " + c.task + ", but the scene runs " + task);
+        const VisionTask& vt = pipeline::vision_task(task);
+        if (k.state_dim != vt.state || k.act != vt.act)
+            throw std::runtime_error(path + ": state " + std::to_string(k.state_dim) + ", act " + std::to_string(k.act) +
+                                     "; " + task + " needs " + std::to_string(vt.state) + ", " + std::to_string(vt.act));
+        return std::make_unique<TemperVlaPolicy>(m, num_envs, c, k, exec, path, vt, noise == "zero", flow_steps);
+#else
+        (void)m, (void)num_envs, (void)exec, (void)flow_steps;
+        throw std::runtime_error("--vla FILE.vla needs a build with CUDA and cuDNN (temper)");
+#endif
+    }
+    if (flow_steps > 0) throw std::runtime_error("--flow_steps needs a .vla file (the ONNX graph has its steps built in)");
+#ifdef CRUCIBLE_HAS_ORT
     const size_t dot = path.rfind(".onnx");
     std::vector<int> cams;
     std::vector<float> text;
@@ -269,7 +359,7 @@ std::unique_ptr<VisionPolicy> make_vla_policy(const forge::RobotModel& m, int nu
     return std::make_unique<VlaPolicy>(m, num_envs, std::move(model), cams, text, exec, path, vt, noise == "zero");
 #else
     (void)m, (void)num_envs, (void)path, (void)exec, (void)task, (void)noise;
-    throw std::runtime_error("--vla needs a build with ONNX Runtime (-DONNXRUNTIME_DIR=...)");
+    throw std::runtime_error("--vla FILE.onnx needs a build with ONNX Runtime (-DONNXRUNTIME_DIR=...)");
 #endif
 }
 
