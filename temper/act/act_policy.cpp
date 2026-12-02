@@ -59,28 +59,29 @@ std::vector<float> sinusoid_table(int n, int d) {
     return out;
 }
 
-void add_linear(std::vector<std::pair<std::string, Tensor*>>& n, const std::string& name, Linear& l) {
-    n.emplace_back(name + ".weight", &l.W);
-    n.emplace_back(name + ".bias", &l.b);
+using Named = std::vector<ActPolicy::NamedTensor>;
+void add_linear(Named& n, const std::string& name, Linear& l) {
+    n.push_back({name + ".weight", &l.W, &l.dW});
+    n.push_back({name + ".bias", &l.b, &l.db});
 }
-void add_norm(std::vector<std::pair<std::string, Tensor*>>& n, const std::string& name, LayerNorm& l) {
-    n.emplace_back(name + ".weight", &l.gamma);
-    n.emplace_back(name + ".bias", &l.beta);
+void add_norm(Named& n, const std::string& name, LayerNorm& l) {
+    n.push_back({name + ".weight", &l.gamma, &l.dgamma});
+    n.push_back({name + ".bias", &l.beta, &l.dbeta});
 }
-void add_mha(std::vector<std::pair<std::string, Tensor*>>& n, const std::string& name, MultiHeadAttention& a) {
+void add_mha(Named& n, const std::string& name, MultiHeadAttention& a) {
     add_linear(n, name + ".q", a.q);
     add_linear(n, name + ".k", a.k);
     add_linear(n, name + ".v", a.v);
     add_linear(n, name + ".o", a.o);
 }
-void add_encoder(std::vector<std::pair<std::string, Tensor*>>& n, const std::string& name, EncoderLayer& e) {
+void add_encoder(Named& n, const std::string& name, EncoderLayer& e) {
     add_mha(n, name + ".attn", e.attn);
     add_linear(n, name + ".l1", e.l1);
     add_linear(n, name + ".l2", e.l2);
     add_norm(n, name + ".n1", e.n1);
     add_norm(n, name + ".n2", e.n2);
 }
-void add_decoder(std::vector<std::pair<std::string, Tensor*>>& n, const std::string& name, DecoderLayer& e) {
+void add_decoder(Named& n, const std::string& name, DecoderLayer& e) {
     add_mha(n, name + ".self", e.self_attn);
     add_mha(n, name + ".cross", e.cross_attn);
     add_linear(n, name + ".l1", e.l1);
@@ -117,7 +118,8 @@ ActPolicy::ActPolicy(const Checkpoint& c, int max_batch, bool train)
     auto cams = c.layer_sizes.find("act.cameras");
     if (cams != c.layer_sizes.end()) cameras_ = cams->second;
     build(1);
-    for (auto& [name, t] : named_) {
+    for (auto& [name, t, g] : named_) {
+        (void)g;
         const auto& v = c.array("act." + name);
         if (v.size() != t->size())
             throw std::runtime_error("act checkpoint: '" + name + "' has " + std::to_string(v.size()) +
@@ -180,9 +182,9 @@ void ActPolicy::build(uint64_t seed) {
     for (int l = 0; l < k.enc_layers; ++l) add_encoder(named_, "enc." + std::to_string(l), *enc_[size_t(l)]);
     for (int l = 0; l < k.dec_layers; ++l) add_decoder(named_, "dec." + std::to_string(l), *dec_[size_t(l)]);
     add_norm(named_, "dec_norm", *dec_norm_);
-    named_.emplace_back("extra_pos", &extra_pos_);
-    named_.emplace_back("cam_embed", &cam_emb_);
-    named_.emplace_back("query_embed", &query_);
+    named_.push_back({"extra_pos", &extra_pos_, &d_extra_});
+    named_.push_back({"cam_embed", &cam_emb_, &d_cam_});
+    named_.push_back({"query_embed", &query_, &d_query_});
 
     mean_h_.assign(size_t(k.state_dim), 0.0f);
     std_h_.assign(size_t(k.state_dim), 1.0f);
@@ -222,7 +224,7 @@ void ActPolicy::build(uint64_t seed) {
         add_linear(named_, "cvae.action", *cvae_action_);
         add_linear(named_, "cvae.latent_proj", *cvae_latent_);
         for (int l = 0; l < k.cvae_layers; ++l) add_encoder(named_, "cvae.enc." + std::to_string(l), *cvae_enc_[size_t(l)]);
-        named_.emplace_back("cvae.cls", &cls_);
+        named_.push_back({"cvae.cls", &cls_, &d_cls_});
 
         cja_.resize(B, d);
         caa_.resize(B * k.chunk, d);
@@ -398,7 +400,7 @@ void ActPolicy::backbone_params(std::vector<Tensor*>& p, std::vector<Tensor*>& g
 
 size_t ActPolicy::num_params() {
     size_t n = 0;
-    for (auto& [name, t] : named_) n += t->size();
+    for (auto& x : named_) n += x.p->size();
     std::vector<Tensor*> p, g;
     backbone_->params(p, g);
     for (auto* t : p) n += t->size();
@@ -412,10 +414,16 @@ void ActPolicy::save(Checkpoint& c) const {
     c.act_dim = cfg_.act;
     c.layer_sizes["act"] = cfg_.to_sizes();
     c.layer_sizes["act.cameras"] = cameras_;
-    for (const auto& [name, t] : named_) c.arrays["act." + name] = t->download();
+    for (const auto& x : named_) c.arrays["act." + x.name] = x.p->download();
     backbone_->save(c, "act.backbone.");
     c.arrays["act.mean"] = mean_h_;
     c.arrays["act.std"] = std_h_;
+}
+
+void ActPolicy::save_grads(Checkpoint& c) const {
+    if (!train_) throw std::runtime_error("ActPolicy: no gradients (train = false)");
+    for (const auto& x : named_) c.arrays["grad." + x.name] = x.g->download();
+    backbone_->save_grads(c, "grad.backbone.");
 }
 
 }  // namespace temper

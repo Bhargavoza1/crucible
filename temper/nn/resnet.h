@@ -76,6 +76,8 @@ public:
     // Weights from / to checkpoint arrays prefix + torchvision's names (see above).
     void load(const Checkpoint& c, const std::string& prefix);
     void save(Checkpoint& c, const std::string& prefix) const;
+    // the conv weights' gradients under the same names (tests)
+    void save_grads(Checkpoint& c, const std::string& prefix) const;
     static bool has_weights(const Checkpoint& c, const std::string& prefix) {
         return c.arrays.count(prefix + "conv1.weight") > 0;
     }

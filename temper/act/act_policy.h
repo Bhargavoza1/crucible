@@ -65,6 +65,11 @@ struct ActConfig {
 
 class ActPolicy {
 public:
+    struct NamedTensor {
+        std::string name;
+        Tensor* p;  // the weights
+        Tensor* g;  // their gradient (empty when train = false)
+    };
     // A new model (random weights). train = false: running only (no CVAE, no gradients).
     ActPolicy(const ActConfig& k, std::vector<int> cameras, std::string task, int max_batch, bool train,
               uint64_t seed);
@@ -106,6 +111,9 @@ public:
     // config, cameras, task, every weight ("act." names; the backbone "act.backbone."),
     // the state's mean / std
     void save(Checkpoint& c) const;
+    // The last backward's gradients, as "grad." + the same names (tests; the PyTorch
+    // gradient check of tools/act_check_torch.py --grads)
+    void save_grads(Checkpoint& c) const;
 
     const ActConfig& config() const { return cfg_; }
     const std::vector<int>& cameras() const { return cameras_; }
@@ -141,7 +149,7 @@ private:
     std::vector<std::unique_ptr<EncoderLayer>> cvae_enc_;
     Tensor cls_, d_cls_, cvae_pos_;
 
-    std::vector<std::pair<std::string, Tensor*>> named_;  // save / load (not the backbone)
+    std::vector<NamedTensor> named_;  // save / load (not the backbone)
     std::vector<float> mean_h_, std_h_;
     Tensor mean_, std_, sine_, pos_, zeros_;
     // forward buffers

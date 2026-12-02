@@ -8,9 +8,14 @@
 //   SaveLoadGivesTheSameModel: a saved and loaded model (running only) predicts the same
 //   TrainingLowersTheLoss: 60 AdamW steps on one batch lower its L1 + KL loss a lot
 //   ResNet18GradientMatchesFiniteDifferences: the backbone alone at 32 x 32
+//   DumpGradientsForTorch: with CRUCIBLE_ACT_DUMP=FILE set, writes the tiny model (as in
+//       GradientMatchesFiniteDifferences), its inputs, outputs and every gradient to FILE
+//       for tools/act_check_torch.py --grads (PyTorch autograd, tensor by tensor);
+//       skipped otherwise
 #ifdef TEMPER_HAS_CUDNN
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <random>
 #include <vector>
@@ -248,5 +253,38 @@ TEST(Act, ResNet18GradientMatchesFiniteDifferences) {
     net.params(p, g);
     ASSERT_EQ(p.size(), 20u);  // ResNet-18's 20 convs
     check_tensors(p, g, "resnet", loss);
+}
+TEST(Act, DumpGradientsForTorch) {
+    const char* path = std::getenv("CRUCIBLE_ACT_DUMP");
+    if (!path || !*path) GTEST_SKIP() << "set CRUCIBLE_ACT_DUMP=FILE to write the PyTorch gradient check file";
+    const ActConfig k = tiny();
+    ActPolicy pol(k, {0, 2}, "test", 4, true, 7);
+    pol.set_state_norm(std::vector<float>(5, 0.1f), std::vector<float>(5, 2.0f));
+    Batch b(k, 3, 100);
+    const float w = 0.5f;
+    std::vector<Tensor*> p, g;
+    pol.params(p, g);
+    jiggle(p, 0.02f, 77);
+    CUDA_CHECK(cudaMemset(b.kl.data(), 0, 4));
+    const float* y = pol.forward_train(b.state.data(), b.images.data(), nullptr, 0, b.actions.data(), b.eps.data(), b.B,
+                                       b.kl.data(), nullptr);
+    std::vector<float> pred(b.r.size());
+    CUDA_CHECK(cudaMemcpy(pred.data(), y, pred.size() * 4, cudaMemcpyDeviceToHost));
+    pol.backward(b.R.data(), w, nullptr);
+    Checkpoint c;
+    pol.save(c);
+    pol.save_grads(c);
+    const std::vector<uint8_t> im = b.images.download();
+    c.arrays["check.images"] = std::vector<float>(im.begin(), im.end());
+    c.arrays["check.state"] = b.state.download();
+    c.arrays["check.actions"] = b.actions.download();
+    c.arrays["check.eps"] = b.eps.download();
+    c.arrays["check.R"] = b.r;
+    c.arrays["check.kl_weight"] = {w};
+    c.arrays["check.train"] = pred;
+    c.arrays["check.kl"] = b.kl.download();
+    c.layer_sizes["check"] = {b.B};
+    c.save(path);
+    std::printf("wrote %s: python tools/act_check_torch.py --grads %s\n", path, path);
 }
 #endif

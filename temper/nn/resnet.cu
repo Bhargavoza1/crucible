@@ -153,6 +153,9 @@ struct ResNet18::Unit {
         bn->scale.upload(get(bn_name + ".scale", bn->scale.size()));
         bn->shift.upload(get(bn_name + ".shift", bn->shift.size()));
     }
+    void save_grads(Checkpoint& c, const std::string& prefix) const {
+        c.arrays[prefix + conv_name + ".weight"] = conv->dW.download();
+    }
     void save(Checkpoint& c, const std::string& prefix) const {
         c.arrays[prefix + conv_name + ".weight"] = conv->W.download();
         c.arrays[prefix + bn_name + ".scale"] = bn->scale.download();
@@ -277,6 +280,12 @@ void ResNet18::save(Checkpoint& c, const std::string& prefix) const {
     std::vector<Unit*> u{stem_.get()};
     for (auto& b : blocks_) b->units(u);
     for (Unit* x : u) x->save(c, prefix);
+}
+
+void ResNet18::save_grads(Checkpoint& c, const std::string& prefix) const {
+    std::vector<Unit*> u{stem_.get()};
+    for (auto& b : blocks_) b->units(u);
+    for (Unit* x : u) x->save_grads(c, prefix);
 }
 
 }  // namespace temper
