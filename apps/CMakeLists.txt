@@ -75,6 +75,15 @@ if(BUILD_FLUX AND ONNXRUNTIME_DIR)
     target_compile_options(vla_app PRIVATE ${CRUCIBLE_CXX_WARNINGS} -Wno-missing-field-initializers)
     set_target_properties(vla_app PROPERTIES BUILD_RPATH "${ONNXRUNTIME_DIR}/lib")
     message(STATUS "vla_app: on (ONNX Runtime ${ONNXRUNTIME_DIR})")
+    # vla_app --vla FILE (Phase 12): the VLA on temper (GPU, no ONNX Runtime). Needs temper
+    # with cuDNN (TEMPER_HAS_CUDNN comes with it).
+    if(TARGET temper)
+      get_target_property(_temper_defs1 temper INTERFACE_COMPILE_DEFINITIONS)
+      if(_temper_defs1 MATCHES "TEMPER_HAS_CUDNN")
+        target_link_libraries(vla_app PRIVATE temper)
+        message(STATUS "vla_app: --vla (temper) on")
+      endif()
+    endif()
     # distill_app: the OpenArm VLA (teacher) distilled into the CNN + GRU student
     # (Phase 10). Also needs temper with cuDNN.
     if(TARGET temper)

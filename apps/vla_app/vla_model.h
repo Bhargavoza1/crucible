@@ -20,12 +20,21 @@ inline double since(Clock::time_point t) { return std::chrono::duration<double>(
 
 constexpr int kAct = 5, kState = 24;  // panda_pick_color, openarm_pick_place
 
-struct Model {
-    Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "vla_app"};
-    std::unique_ptr<Ort::Session> session;
+// A VLA that turns images + state + text + noise into an action chunk (host buffers):
+// the ONNX graph (Model) or, Phase 12, temper's VlaPolicy on the GPU (TemperModel).
+struct Policy {
     int cams = 0, size = 0, text_dim = 0, chunk = 0, state_dim = 0, act = 0;
     double seconds = 0;
     int calls = 0;
+    virtual ~Policy() = default;
+    // images uint8 [n][cams][size][size][3], state [n][state_dim] (raw), text [n][E], noise
+    // [n][chunk * act] -> chunk [n][chunk][act]
+    virtual void run(int n, uint8_t* images, float* state, float* text, float* noise, float* out) = 0;
+};
+
+struct Model : Policy {
+    Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "vla_app"};
+    std::unique_ptr<Ort::Session> session;
 
     Model(const std::string& path, bool cuda) {
         Ort::SessionOptions so;
@@ -44,9 +53,7 @@ struct Model {
         state_dim = int(sta[1]), act = int(out[2]);
     }
 
-    // images uint8 [n][cams][size][size][3], state [n][state_dim] (raw), text [n][E], noise
-    // [n][chunk * act] -> chunk [n][chunk][act]
-    void run(int n, uint8_t* images, float* state, float* text, float* noise, float* out) {
+    void run(int n, uint8_t* images, float* state, float* text, float* noise, float* out) override {
         const auto t0 = Clock::now();
         Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
         const std::array<int64_t, 5> si{n, cams, size, size, 3};

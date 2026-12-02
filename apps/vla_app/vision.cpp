@@ -24,8 +24,13 @@
 // you test with. The images are compressed frame by frame as they come (one zlib stream
 // per env, all cores), so thousands of envs fit in memory. Then train on demos + it:
 // vla_openarm.py demos.bin dagger1.bin --init vla.pt.
-// Options: task, onnx, info, eval_envs, eval_seed, eval_backend, exec, device,
-// eval_expert, seed, save_failures, noise, record.
+// The VLA on temper (Phase 12): --vla FILE (tools/vla_export_temper.py's checkpoint)
+// instead of --onnx: the same sampler on the GPU (temper::VlaPolicy), about 15 times
+// faster; the cameras, text vector and task come from the file (no _openarm.txt).
+// --flow_steps N: Euler steps (default: the model's; RL fine-tuning uses fewer).
+//   ./vla_app --task openarm_handover --vla runs/ho_vla_st_e20.vla --eval_envs 500
+// Options: task, onnx, vla, flow_steps, info, eval_envs, eval_seed, eval_backend, exec,
+// device, eval_expert, seed, save_failures, noise, record.
 #include <algorithm>
 #include <cstdio>
 #include <map>
@@ -37,6 +42,9 @@
 
 #include "openarm_common.h"
 #include "vla_model.h"
+#ifdef TEMPER_HAS_CUDNN
+#include "temper_model.h"
+#endif
 #include "common/vision_task.h"
 #include "forge/env/demo_file.h"
 #include "forge/env/env.h"
@@ -50,6 +58,7 @@ using vla::Clock;
 using vla::FrameStream;
 using vla::Info;
 using vla::Model;
+using vla::Policy;
 using vla::since;
 
 struct Trace {
@@ -71,7 +80,7 @@ struct RunOptions {
 };
 
 // Every env runs one episode. model null = the scripted expert.
-Result run(const VisionTask& task, Model* model, const Info& info, const RunOptions& o) {
+Result run(const VisionTask& task, Policy* model, const Info& info, const RunOptions& o) {
     auto env = forge::make_env(task.env_options(o.envs, o.seed, o.backend));
     const int N = env->num_envs(), D = env->obs_dim(), A = env->act_dim();
     if (A != task.act || D != task.obs)
@@ -244,9 +253,12 @@ void print(const VisionTask& task, const char* who, const Result& r) {
 }  // namespace
 
 int run_vision(forge::Config& cfg, const VisionTask& task) {
-    const std::string onnx = cfg.get_string("onnx", "vla.onnx");
-    const size_t dot = onnx.rfind(".onnx");
-    const std::string base = dot == std::string::npos ? onnx : onnx.substr(0, dot);
+    const std::string vla_path = cfg.get_string("vla", "");
+    const int flow_steps = cfg.get_int("flow_steps", 0);
+    const std::string onnx = cfg.get_string("onnx", vla_path.empty() ? "vla.onnx" : "");
+    const std::string model_path = vla_path.empty() ? onnx : vla_path;
+    const size_t dot = model_path.rfind('.');
+    const std::string base = dot == std::string::npos ? model_path : model_path.substr(0, dot);
     const std::string info_path = cfg.get_string("info", base + "_openarm.txt");
     const int envs = cfg.get_int("eval_envs", 500), eval_seed = cfg.get_int("eval_seed", 1000);
     const std::string backend = cfg.get_string("eval_backend", "gpu"), device = cfg.get_string("device", "cpu");
@@ -261,18 +273,43 @@ int run_vision(forge::Config& cfg, const VisionTask& task) {
     if (noise_mode != "fresh" && noise_mode != "episode" && noise_mode != "zero")
         throw std::runtime_error("noise must be fresh, episode or zero");
     if (!task.make_rig) throw std::runtime_error("vla_app: task " + task.name + " has no cameras in this build");
-    const Info info = vla::read_info(info_path, task.cameras, task.name.c_str());
-    if (task.info_needs_task && info.task != task.name)
-        throw std::runtime_error(info_path + ": not an " + task.name + " model (no 'task' line)");
-    Model model(onnx, device == "cuda");
+    if (!vla_path.empty() && !onnx.empty()) throw std::runtime_error("give --vla or --onnx, not both");
+    Info info;
+    std::unique_ptr<Policy> policy;
+    std::string runtime;
+    if (!vla_path.empty()) {
+#ifdef TEMPER_HAS_CUDNN
+        const temper::Checkpoint c = temper::Checkpoint::load(vla_path);
+        auto tm = std::make_unique<vla::TemperModel>(c, envs, flow_steps);
+        info.cameras = tm->net->cameras();
+        info.text = c.array("vla.text");
+        info.task = tm->net->task();
+        if (info.task != task.name) throw std::runtime_error(vla_path + ": a " + info.task + " model, not " + task.name);
+        for (int cam : info.cameras)
+            if (cam < 0 || cam >= task.cameras) throw std::runtime_error(vla_path + ": a camera id the task does not have");
+        runtime = "temper on the GPU, " + std::to_string(flow_steps > 0 ? flow_steps : tm->net->config().flow_steps) +
+                  " flow steps";
+        policy = std::move(tm);
+#else
+        throw std::runtime_error("--vla needs vla_app built with temper (CUDA and cuDNN)");
+#endif
+    } else {
+        if (flow_steps > 0) throw std::runtime_error("--flow_steps needs --vla (the ONNX graph has its steps built in)");
+        info = vla::read_info(info_path, task.cameras, task.name.c_str());
+        if (task.info_needs_task && info.task != task.name)
+            throw std::runtime_error(info_path + ": not an " + task.name + " model (no 'task' line)");
+        policy = std::make_unique<Model>(onnx, device == "cuda");
+        runtime = "ONNX Runtime on " + device;
+    }
+    Policy& model = *policy;
     if (model.state_dim != task.state || model.act != task.act)
         throw std::runtime_error("the model is not an " + task.name + " model (state " + std::to_string(task.state) +
                                  ", act " + std::to_string(task.act) + ")");
     if (exec < 1 || exec > model.chunk) throw std::runtime_error("exec must be 1 .. chunk");
     if (int(info.text.size()) != model.text_dim) throw std::runtime_error("text vector size does not match the model");
-    std::printf("vla_app: %s (%d cameras %dx%d, text %d, chunk %d; runs %d of each chunk), ONNX Runtime on %s; %d "
+    std::printf("vla_app: %s (%d cameras %dx%d, text %d, chunk %d; runs %d of each chunk), %s; %d "
                 "episodes of %s (seed %d, %s env)\n",
-                onnx.c_str(), model.cams, model.size, model.size, model.text_dim, model.chunk, exec, device.c_str(),
+                model_path.c_str(), model.cams, model.size, model.size, model.text_dim, model.chunk, exec, runtime.c_str(),
                 envs, task.name.c_str(), eval_seed, backend.c_str());
     std::fflush(stdout);
     RunOptions ro;
