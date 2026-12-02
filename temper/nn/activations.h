@@ -51,4 +51,21 @@ private:
     const float* y_ = nullptr;
 };
 
+// GELU, exact (erf; torch.nn.GELU's default; Phase 12: the VLA's action head):
+//   y = x Phi(x) = 0.5 x (1 + erf(x / sqrt(2)))
+//   dy/dx = Phi(x) + x phi(x),  phi(x) = exp(-x^2 / 2) / sqrt(2 pi)
+class Gelu : public Layer {
+public:
+    explicit Gelu(int dim) : dim_(dim) {}
+    int in_dim() const override { return dim_; }
+    int out_dim() const override { return dim_; }
+    void forward(const float* x, float* y, int batch, cudaStream_t stream) override;
+    void backward(const float* dy, float* dx, int batch, cudaStream_t stream) override;
+    void params(std::vector<Tensor*>&, std::vector<Tensor*>&) override {}
+
+private:
+    int dim_;
+    const float* x_ = nullptr;
+};
+
 }  // namespace temper

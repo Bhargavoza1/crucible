@@ -38,6 +38,10 @@ inline void linear_backward(const std::vector<double>& x, const std::vector<doub
 }
 
 inline double elu(double v, double a = 1.0) { return v > 0 ? v : a * std::expm1(v); }
+inline double gelu(double v) { return 0.5 * v * (1.0 + std::erf(v / std::sqrt(2.0))); }
+inline double gelu_grad(double v) {
+    return 0.5 * (1.0 + std::erf(v / std::sqrt(2.0))) + v * std::exp(-0.5 * v * v) / 2.5066282746310002;  // sqrt(2 pi)
+}
 inline double elu_grad(double v, double a = 1.0) { return v > 0 ? 1.0 : a * std::exp(v); }
 
 // The same MLP as temper::Mlp: Linear, ELU, ..., Linear.
