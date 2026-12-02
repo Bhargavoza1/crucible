@@ -30,7 +30,7 @@ def main():
     ap.add_argument("out", help="checkpoint to write, e.g. runs/resnet18_imagenet.ckpt")
     args = ap.parse_args()
 
-    sd = torch.hub.load_state_dict_from_url(URL, map_location="cpu", progress=True)
+    sd = {k: v.detach() for k, v in torch.hub.load_state_dict_from_url(URL, map_location="cpu", progress=True).items()}
     arrays = {}
     for name, v in sd.items():
         if name.startswith("fc."):
