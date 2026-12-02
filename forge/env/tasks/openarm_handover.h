@@ -207,10 +207,12 @@ struct OpenArmHandoverTask {
         m.visuals.push_back({{0.55f, 0.0f, -1.015f}, {0.75f, 0.6f, 0.01f}, {0.42f, 0.43f, 0.45f}, -1});  // room floor
         // the target border: a square frame of 4 flat bars around obs[55], obs[56]
         const Params p0{};
-        const float a = p0.border_half, l = p0.border_line, z = 0.0005f;
+        // 2-4 mm up: the cell mesh reaches 1 mm above the table top (tools/openarm_cell_to_urdf.py
+        // cuts it at top + 1 mm), so flatter bars hide in the table (drawn only: no contacts)
+        const float a = p0.border_half, l = p0.border_line, z = 0.003f, hz = 0.001f;
         const float green[3] = {0.1f, 0.65f, 0.2f};
         auto bar = [&](float x, float y, float hx, float hy) {
-            m.visuals.push_back({{x, y, z}, {hx, hy, z}, {green[0], green[1], green[2]}, kObsTarget});
+            m.visuals.push_back({{x, y, z}, {hx, hy, hz}, {green[0], green[1], green[2]}, kObsTarget});
         };
         bar(a - l, 0.0f, l, a), bar(-a + l, 0.0f, l, a), bar(0.0f, a - l, a - 2.0f * l, l), bar(0.0f, -a + l, a - 2.0f * l, l);
         m.name = "openarm_cell";  // viewers draw it with openarm_cell.cmesh
