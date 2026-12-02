@@ -4,8 +4,8 @@
 // at one end and carries it to the meeting point in the middle (M, 10 cm above the
 // table); the right hand takes the block's other end; the left hand lets go; the right
 // hand puts the block down inside the target border on the right half: the block's
-// start position mirrored across the middle (x, -y), drawn as a square frame on the
-// table that moves with each episode (out of the left arm's reach); both hands go home.
+// start position mirrored across the middle (x, -y), drawn as a green square frame on
+// the table that moves with each episode (out of the left arm's reach); both hands go home.
 //
 // The block is 10 x 4 x 4 cm (not a 4 cm cube): at the meeting point both hands can
 // only close along x (the IK's natural pose there, checked), so they hold the same two
@@ -208,9 +208,9 @@ struct OpenArmHandoverTask {
         // the target border: a square frame of 4 flat bars around obs[55], obs[56]
         const Params p0{};
         const float a = p0.border_half, l = p0.border_line, z = 0.0005f;
-        const float gray[3] = {0.3f, 0.3f, 0.33f};
+        const float green[3] = {0.1f, 0.65f, 0.2f};
         auto bar = [&](float x, float y, float hx, float hy) {
-            m.visuals.push_back({{x, y, z}, {hx, hy, z}, {gray[0], gray[1], gray[2]}, kObsTarget});
+            m.visuals.push_back({{x, y, z}, {hx, hy, z}, {green[0], green[1], green[2]}, kObsTarget});
         };
         bar(a - l, 0.0f, l, a), bar(-a + l, 0.0f, l, a), bar(0.0f, a - l, a - 2.0f * l, l), bar(0.0f, -a + l, a - 2.0f * l, l);
         m.name = "openarm_cell";  // viewers draw it with openarm_cell.cmesh

@@ -92,7 +92,7 @@ TASKS = {
     "openarm_handover": dict(
         state=48, act=10, cameras="0,1,3", velocity=(18, 36), move=[0, 1, 2, 5, 6, 7], grip=[4, 9],
         train=["hand the block from the left hand to the right hand and put it in the square",
-               "pass the orange block to the right hand, then place it inside the gray border",
+               "pass the orange block to the right hand, then place it inside the green border",
                "left hand picks the block, right hand takes it and puts it down in the square",
                "hand over the block and place it in the square", "give the block to the right hand and set it in the border"],
         eval="hand the orange block to the right hand and put it in the square"),
