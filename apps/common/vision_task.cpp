@@ -258,8 +258,8 @@ int dr_stage(const float* o) {
 // finished (terminated: the target in, drawer 1 shut, hands home), and the final obs agree
 // (a broken env's final obs is all zeros)
 bool dr_done(const float* fo, bool terminated) {
-    return terminated && dr_stage(fo) == 4 && !dr_in(fo + kDrOther) && fo[kDrD2] < 0.02f && fo[kTcpL + 2] > 0.10f &&
-           fo[kTcpR + 2] > 0.10f;
+    return terminated && dr_stage(fo) == 4 && !dr_in(fo + kDrOther) && fo[kDrD2] < 0.02f && fo[kTcpL + 2] > 0.12f &&
+           fo[kTcpR + 2] > 0.12f;
 }
 // The aux targets: the target marker's x y z, sin and cos of 2 x yaw (it looks about the
 // same turned by pi), drawer 1's opening: 6 numbers.

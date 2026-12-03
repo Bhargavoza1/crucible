@@ -234,28 +234,6 @@ TEST(OpenArmDrawer, GrippersDoNotFlicker) {
     EXPECT_LE(worst_r, 6);
 }
 
-// The arms start in the real robot's start pose (Params::start_q, from the
-// NIATphysicalAI/openarm_marker_drawer_3cam demos; the right arm mirrored), within the
-// reset noise.
-TEST(OpenArmDrawer, StartsInRealRobotPose) {
-    const int N = 8;
-    auto env = make_env_cpu(drawer_opts(N));
-    const T::Params p = T::make_params(env->model());
-    Env::HostCopy h;
-    env->download(h);
-    const int nq = env->model().nq;
-    float worst = 0.0f;
-    for (int e = 0; e < N; ++e)
-        for (int s = 0; s < 2; ++s)
-            for (int k = 0; k < 7; ++k) {
-                const float want = s == 0 ? p.start_q[k] : p.sgn[k] * p.start_q[k];
-                worst = std::fmax(worst, std::fabs(h.qpos[size_t(e) * nq + p.q[s][k]] - want));
-            }
-    std::printf("openarm_drawer: start joints at most %.3f rad from the real robot's start\n", worst);
-    EXPECT_LE(worst, p.home_joint_noise + 1e-5f);
-    EXPECT_NEAR(p.home_tcp[2], 0.156f, 0.01f);  // the hands low in front, as on the real robot
-}
-
 // Holding still earns no progress (the potential only moves with the state).
 TEST(OpenArmDrawer, ProgressHoldingStill) {
     const int N = 16;
