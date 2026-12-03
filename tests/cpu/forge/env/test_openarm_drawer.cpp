@@ -124,7 +124,7 @@ TEST(OpenArmDrawer, ExpertOpensDrawer) {
 }
 
 // The scripted expert does the whole task (drawer open, blue marker dropped in, drawer
-// closed, hands home) in 70% or more of the envs (29 / 32 here; demos keep only the
+// closed, hands home in the start posture) in 85% or more of the envs (about 98%; demos keep only the
 // successful episodes: collect_app --only_success true); every stage is counted.
 TEST(OpenArmDrawer, ExpertDoesTask) {
     const int N = 32;
@@ -172,7 +172,7 @@ TEST(OpenArmDrawer, ExpertDoesTask) {
     for (size_t k = 0; k < m.size(); ++k)
         std::printf(" %s %.2f", names[k].c_str(), m[k] * T::kMaxEpisodeSteps * N / std::max(1, done_all));
     std::printf("; return %.2f\n", ret / std::max(1, done));
-    EXPECT_GE(done, N * 7 / 10);
+    EXPECT_GE(done, N * 85 / 100);
 }
 
 // Drawer 1, pulled open by the expert and let go, stays where it is (dry joint friction,

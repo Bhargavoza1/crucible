@@ -59,13 +59,13 @@
 //      4 (drawer 1 closing) + up to 1 (the left hand at the handle while it is open) +
 //      up to 2 per hand (home, once closed). At most about 31.
 //   reset: both arms at the start posture (joints +-0.03 rad), fingers open, both
-//      drawers closed; the markers flat on the right half (in the right arm's work
-//      area, 6 cm or more apart), each long side within +-30 degrees of the right arm's
+//      drawers closed; the markers flat on the right half (x 0.36-0.44, y -0.10 to
+//      -0.26: where the right hand picks them reliably; 6 cm or more apart), each long side within +-30 degrees of the right arm's
 //      preferred grip there; which one is nearer: random. Randomization: table friction
 //      0.6-1.2, marker mass x0.5-2.
-//   expert (scripted, true state; each arm in its arm frame). About 9 in 10 episodes end
-//      done (CPU, 32 envs: 29); collect demos with --only_success true. The tilted hand holds
-//      the round marker by its lowest pads, so it can slip out while being picked up.
+//   expert (scripted, true state; each arm in its arm frame). About 98 in 100 episodes
+//      end done (CPU, 512 envs: 505); collect demos with --only_success true. The tilted
+//      hand holds the round marker by its lowest pads; it lifts it slowly the first few cm.
 //     left:  drawer 1 open less than 10 cm (or holding the
 //            bar and below open_goal), the marker not in   -> fingers part open, over the
 //                                                            grip bar, down (one finger in
@@ -194,8 +194,10 @@ struct OpenArmDrawerTask {
         float closed_ok = 0.01f, closed_other = 0.02f;  // done: drawer 1, drawer 2 closed
         float place_x = 0.045f, place_y = 0.0f;  // the place point: drawer 1's frame (the open part; toward the right arm)
         float inside_margin = 0.002f;
-        // the right arm's work area for the markers (arm frame; openarm_stack's area)
-        float area_x[2] = {0.30f, 0.48f}, area_y[2] = {0.06f, 0.32f};
+        // where the markers spawn (the right arm's frame): the part of openarm_stack's area the
+        // tilted hand picks the round marker from reliably (not far out, not near the arm's
+        // base, 10 cm or more from the middle / the drawer)
+        float area_x[2] = {0.36f, 0.44f}, area_y[2] = {0.10f, 0.26f};
         float hole_x = 0.36f, hole_y[2] = {0.03f, 0.24f};
         float corner_x = 0.45f, corner_y = -0.02f;
         float marker_gap = 0.06f, spawn_yaw = 0.52f;
@@ -205,7 +207,7 @@ struct OpenArmDrawerTask {
         bool keep_level = false;  // holding a marker: point the hand so it stays level (openarm_handover's rule)
         float pick_down[2] = {1.0f, 1.25f};
         float approach_z_lo = 0.22f, approach_z_hi = 0.30f;
-        float home_goal[3] = {0.28f, 0.28f, 0.24f};  // home TCP (left arm; the right's is its mirror): behind and above the cabinet's handles
+        float home_goal[3] = {0.50f, 0.28f, 0.32f};  // home TCP (left arm; the right's is its mirror): beside and above the cabinet, the elbow under the shoulder
         float move = 0.02f, turn = 0.1f, finger_open = 0.5f, max_speed = 0.35f;
         int ik_steps = 3;
         float posture_gain = 0.2f, upright_gain = 0.5f;
@@ -230,7 +232,7 @@ struct OpenArmDrawerTask {
         // expert
         // finger opening (finger joint, rad): the pads' gap is about 0.19 * opening (+ 0 at 0);
         // an 18 mm marker fills it at about 0.094, the 10 mm handle bar at about 0.052
-        float exp_hold_lo = 0.025f, exp_hold_hi = 0.14f, exp_empty = 0.02f, exp_hold_dist = 0.06f;  // holding a marker
+        float exp_hold_lo = 0.012f, exp_hold_hi = 0.14f, exp_empty = 0.02f, exp_hold_dist = 0.06f;  // holding a marker
         // the handle: the left hand pinches the grip bar at its middle (+ pinch_dy, pinch_dz),
         // the closing axis turned pinch_turn from the preferred turn (about 30 degrees from x),
         // the fingers open bar_open around it (the bar fills them at about 0.055)
@@ -240,6 +242,7 @@ struct OpenArmDrawerTask {
         float grasp_z_min = 0.017f, pick_shift = 0.022f;           // the TCP's lowest grasp height (the pads clear the table)
         float hover_dz = 0.06f, carry_z = 0.33f, return_z = 0.27f;
         float place_xy = 0.008f, place_gain = 0.25f, place_speed = 0.12f, carry_speed = 0.25f, release_open = 0.16f;
+        float lift_speed = 0.1f, lift_slow_z = 0.08f;  // lift the picked marker this slowly up to this TCP height
         float drop_clear = 0.22f, drop_still = 0.03f;  // drop the marker when its low end is this high (world z) and it moves slower than this (m/s)
         float wait_dy = 0.22f;                // the wait point: the place point moved this far toward the right arm
         float handle_hover = 0.08f;           // above the bar before going down to it
@@ -1168,7 +1171,9 @@ struct OpenArmDrawerTask {
             goal = Vec3{n.h.x + p.place_gain * ex, n.h.y + p.place_gain * ey, carry};
         else
             goal = n.h, grip = -1.0f;  // drop: fingers wide open
-        write_action(p, s, n, goal, turn_goal, grip, dt < 0.03f ? p.place_speed : p.carry_speed, p.carry_speed, a);
+        // the first few cm up slowly: a fast start shakes the round marker out of the tilted grip
+        const float up_speed = n.hm.z < p.lift_slow_z ? p.lift_speed : p.carry_speed;
+        write_action(p, s, n, goal, turn_goal, grip, dt < 0.03f ? p.place_speed : p.carry_speed, up_speed, a);
     }
     FORGE_HD static void expert(const Params& p, const EnvView& v, int e, float* a) {
         Fk f;
