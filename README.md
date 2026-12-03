@@ -181,6 +181,13 @@ python ../tools/vla_train.py demos/color_img.bin dagger1.bin --init vla.pt --epo
 ./apps/sandbox_app --interop off       # GPU physics, copy via host (Stage A)
 ./apps/sandbox_app --vsync false       # no 60 FPS cap, to compare speed
 ./apps/sandbox_app --frames 300        # exit after 300 frames
+# Phase 14: OpenArm drawer task: the left hand opens the top drawer, the right hand drops the red
+# marker in, the left hand closes it, both hands go home (the blue marker stays out). The cabinet
+# mesh: tools/drawer_to_cmesh.py --stl_dir <the CAD STLs> --out ../assets/robots/openarm/openarm_drawer.cmesh
+./apps/sandbox_app --config ../configs/openarm_drawer.txt --expert true --envs 4
+./apps/collect_app --config ../configs/openarm_drawer.txt --episodes 2000 --only_success true --images true --image_size 128 --out demos/openarm_drawer.bin
+./apps/act_train_app --demos demos/openarm_drawer.bin --backbone runs/resnet18_imagenet.ckpt --out runs/dr_act.act
+./apps/vla_app --task openarm_drawer --act runs/dr_act.act --eval_envs 500
 ```
 
 Drawing paths: **Stage B** (default with a GPU) shares memory between CUDA and

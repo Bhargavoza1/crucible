@@ -96,6 +96,14 @@ TASKS = {
                "left hand picks the block, right hand takes it and puts it down in the square",
                "hand over the block and place it in the square", "give the block to the right hand and set it in the border"],
         eval="hand the orange block to the right hand and put it in the square"),
+    "openarm_drawer": dict(
+        state=48, act=10, cameras="0,1,3", velocity=(18, 36), move=[0, 1, 2, 5, 6, 7], grip=[4, 9],
+        train=["open the drawer, put the red marker in it and close it",
+               "put the red marker in the top drawer and shut the drawer",
+               "open the top drawer, drop the red marker inside, close the drawer",
+               "place the red-cap marker into the drawer and close it",
+               "the red marker goes in the drawer, then close the drawer"],
+        eval="open the drawer, put the red marker inside and close the drawer"),
 }
 TASK = None  # set by main() from the demo file (or the checkpoint)
 T = None     # TASKS[TASK]

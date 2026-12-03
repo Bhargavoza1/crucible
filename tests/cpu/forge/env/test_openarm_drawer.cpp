@@ -1,5 +1,6 @@
-// Phase 14: openarm_drawer (the left hand opens drawer 1, the right hand puts the blue
+// Phase 14: openarm_drawer (the left hand opens drawer 1, the right hand puts the red
 // marker in it, the left hand closes it).
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -123,7 +124,7 @@ TEST(OpenArmDrawer, ExpertOpensDrawer) {
     EXPECT_GE(open, N * 9 / 10);
 }
 
-// The scripted expert does the whole task (drawer open, blue marker dropped in, drawer
+// The scripted expert does the whole task (drawer open, red marker dropped in, drawer
 // closed, hands home in the start posture) in 85% or more of the envs (about 98%; demos keep only the
 // successful episodes: collect_app --only_success true); every stage is counted.
 TEST(OpenArmDrawer, ExpertDoesTask) {
@@ -201,6 +202,36 @@ TEST(OpenArmDrawer, DrawerStaysOpenWhenLetGo) {
     std::printf("openarm_drawer: %d / %d drawers open at step 120; moved at most %.4f m after\n", open, N, worst);
     EXPECT_GE(open, N * 9 / 10);
     EXPECT_LT(worst, 0.003f);
+}
+
+// The expert's grippers do not flicker (open, close, open ... in a few steps): over a
+// whole episode the left hand's gripper action changes at most 10 times (bar: close, let
+// go, open; twice) and the right's at most 6 (pick, drop); it was 12+ and 6+ when the
+// left re-gripped the bar at the closed drawer and the right went part open / wide open
+// near the drawer after the drop.
+TEST(OpenArmDrawer, GrippersDoNotFlicker) {
+    const int N = 8;
+    auto env = make_env_cpu(drawer_opts(N));
+    std::vector<float> a(N * 10), last(N * 2, -1.0f);
+    std::vector<int> changes(N * 2, 0), ended(N, 0);
+    Env::HostCopy h;
+    for (int t = 0; t < 700; ++t) {
+        env->expert_actions(a.data());
+        for (int e = 0; e < N; ++e)
+            for (int s = 0; s < 2; ++s) {
+                const float g = a[size_t(e) * 10 + 5 * s + 4];
+                if (!ended[size_t(e)] && std::fabs(g - last[size_t(e) * 2 + s]) > 0.3f) ++changes[size_t(e) * 2 + s];
+                last[size_t(e) * 2 + s] = g;
+            }
+        env->step(a.data());
+        env->download(h);
+        for (int e = 0; e < N; ++e) ended[size_t(e)] |= h.terminated[e] | h.truncated[e];
+    }
+    int worst_l = 0, worst_r = 0;
+    for (int e = 0; e < N; ++e) worst_l = std::max(worst_l, changes[size_t(e) * 2]), worst_r = std::max(worst_r, changes[size_t(e) * 2 + 1]);
+    std::printf("openarm_drawer: gripper action changes per episode, at most: left %d, right %d\n", worst_l, worst_r);
+    EXPECT_LE(worst_l, 10);
+    EXPECT_LE(worst_r, 6);
 }
 
 // Holding still earns no progress (the potential only moves with the state).

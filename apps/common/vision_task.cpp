@@ -10,6 +10,7 @@
 #include "collect_app/openarm_camera_rig.h"
 #include "collect_app/stack_camera_rig.h"
 #endif
+#include "forge/env/tasks/openarm_drawer.h"
 #include "forge/env/tasks/openarm_handover.h"
 #include "forge/env/tasks/openarm_pick_place.h"
 #include "forge/env/tasks/openarm_stack.h"
@@ -21,6 +22,7 @@ namespace {
 using PickPlace = forge::OpenArmPickPlaceTask;
 using Stack = forge::OpenArmStackTask;
 using Handover = forge::OpenArmHandoverTask;
+using Drawer = forge::OpenArmDrawerTask;
 
 std::string fmt(const char* f, ...) __attribute__((format(printf, 1, 2)));
 std::string fmt(const char* f, ...) {
@@ -34,6 +36,8 @@ std::string fmt(const char* f, ...) {
 
 #ifndef CRUCIBLE_NO_CAMERAS
 std::string cell_mesh() { return std::string(CRUCIBLE_ASSET_DIR) + "/robots/openarm/openarm_cell.cmesh"; }
+// openarm_drawer's cell: the cabinet, both drawers and the markers too (tools/drawer_to_cmesh.py)
+std::string drawer_mesh() { return std::string(CRUCIBLE_ASSET_DIR) + "/robots/openarm/openarm_drawer.cmesh"; }
 #endif
 
 // ---- openarm_pick_place (Phase 10) -------------------------------------------------
@@ -154,6 +158,19 @@ public:
 private:
     StackCameraRig rig_;
 };
+// openarm_drawer: the same cameras, its own cmesh (the cabinet, drawers and markers drawn
+// from it at LOD 1: boxes for the CAD parts, cylinders for the markers)
+class DrawerRig : public CameraRig {
+public:
+    DrawerRig(const forge::RobotModel& m, int n, int size) : rig_(m, n, size, FLUX_SHADER_DIR, drawer_mesh()) {}
+    void render(const forge::Env::HostCopy& h, int obs_dim) override { rig_.render(h.qpos.data(), h.obs.data(), obs_dim); }
+    const flux::BatchCamera& camera() const override { return rig_.camera(); }
+    double fk_seconds() const override { return rig_.fk_seconds; }
+    double draw_seconds() const override { return rig_.draw_seconds; }
+
+private:
+    StackCameraRig rig_;
+};
 #endif
 
 // ---- openarm_handover (Phase 12) ---------------------------------------------------
@@ -216,6 +233,64 @@ std::string ho_detail(const forge::RobotModel&, const float* p, const float* fo)
     return fmt("stage %d at the end (max %d), block - target (%.1f, %.1f) cm, %.1f cm up, TCPs %.1f / %.1f cm up",
                ho_stage(fo), int(p[0]), 100.0f * (b[0] - fo[kHoTarget]), 100.0f * (b[1] - fo[kHoTarget + 1]),
                100.0f * (b[2] - Handover::kHalfYZ), 100.0f * fo[kTcpL + 2], 100.0f * fo[kTcpR + 2]);
+}
+
+// ---- openarm_drawer (Phase 14) -----------------------------------------------------
+// obs: TCPs 36-38 and 42-44, openings 41 and 47; the target (red) marker 48 (xyz, then
+// quat w x y z), the other (blue) one 55; drawer 1's and drawer 2's opening 62, 63.
+// World: drawer 1's floor top at z 0.11, the cabinet over x 0.53-0.70, y 0.02-0.22.
+constexpr int kDrOpenR = 47, kDrTarget = 48, kDrOther = 55, kDrD1 = 62, kDrD2 = 63;
+
+bool dr_in(const float* m) {  // a marker in drawer 1 (open or shut), from its center
+    return m[2] > 0.10f && m[2] < 0.16f && m[0] > 0.38f && m[0] < 0.72f && m[1] > 0.02f && m[1] < 0.22f;
+}
+bool dr_held(const float* o) {  // the right hand holds the target up
+    const float* m = o + kDrTarget;
+    return o[kDrOpenR] > 0.01f && o[kDrOpenR] < 0.14f && ho_dist(m, o + kTcpR) < 0.06f && m[2] > 0.04f;
+}
+// The stage of an obs (about Drawer::stage): 0 start, 1 drawer 1 open (>= 10 cm), 2 the
+// target held, 3 the target in drawer 1, 4 drawer 1 shut with it inside
+int dr_stage(const float* o) {
+    if (dr_in(o + kDrTarget) && !dr_held(o)) return o[kDrD1] < 0.01f ? 4 : 3;
+    if (dr_held(o)) return 2;
+    return o[kDrD1] >= 0.10f ? 1 : 0;
+}
+// finished (terminated: the target in, drawer 1 shut, hands home), and the final obs agree
+// (a broken env's final obs is all zeros)
+bool dr_done(const float* fo, bool terminated) {
+    return terminated && dr_stage(fo) == 4 && !dr_in(fo + kDrOther) && fo[kDrD2] < 0.02f && fo[kTcpL + 2] > 0.12f &&
+           fo[kTcpR + 2] > 0.12f;
+}
+// The aux targets: the target marker's x y z, sin and cos of 2 x yaw (it looks about the
+// same turned by pi), drawer 1's opening: 6 numbers.
+void dr_aux(const float* o, float* out) {
+    const float* q = o + kDrTarget;
+    const float yaw = std::atan2(2.0f * (q[3] * q[6] + q[4] * q[5]), 1.0f - 2.0f * (q[5] * q[5] + q[6] * q[6]));
+    out[0] = q[0], out[1] = q[1], out[2] = q[2];
+    out[3] = std::sin(2.0f * yaw), out[4] = std::cos(2.0f * yaw);
+    out[5] = o[kDrD1];
+}
+// progress: the highest stage so far, the target's highest z so far
+void dr_reset(float* p) { p[0] = 0.0f, p[1] = 0.0f; }
+void dr_step(const float* ob, float* p) {
+    p[0] = std::max(p[0], float(dr_stage(ob)));
+    p[1] = std::max(p[1], ob[kDrTarget + 2]);
+}
+const char* dr_kind(const float* p, const float* fo) {
+    const int s = int(p[0]);
+    return dr_stage(fo) == 4 ? "drawer shut with it, hands not home"
+           : s == 4          ? "drawer shut with it, then opened again"
+           : s == 3          ? "the marker in the drawer, never shut"
+           : s == 2          ? "held the marker, never in the drawer"
+           : p[1] > 0.05f    ? "lifted the marker, dropped it"
+           : s == 1          ? "drawer open, never lifted the marker"
+                             : "drawer never opened";
+}
+std::string dr_detail(const forge::RobotModel&, const float* p, const float* fo) {
+    const float* m = fo + kDrTarget;
+    return fmt("stage %d at the end (max %d), marker (%.1f, %.1f, %.1f) cm, drawer 1 %.1f cm open, TCPs %.1f / %.1f cm up",
+               dr_stage(fo), int(p[0]), 100.0f * m[0], 100.0f * m[1], 100.0f * m[2], 100.0f * fo[kDrD1],
+               100.0f * fo[kTcpL + 2], 100.0f * fo[kTcpR + 2]);
 }
 
 // ---- shared ----------------------------------------------------------------------
@@ -291,6 +366,24 @@ std::vector<VisionTask> make_vision_tasks() {
         h.fail_kind = ho_kind, h.fail_detail = ho_detail;
         h.strip_every = 20, h.strip_envs = 256;
         t.push_back(std::move(h));
+    }
+    {
+        VisionTask d;
+        d.name = Drawer::kName;
+        d.act = 10, d.state = 48, d.obs = Drawer::kObsDim, d.max_steps = Drawer::kMaxEpisodeSteps;
+        d.vel_begin = 18, d.vel_end = 36;
+        d.cameras = Drawer::kCameras, d.student_cameras = "0,1,3";
+        d.done_text = "red marker in drawer 1, drawer shut, hands home";
+        d.done_ok = dr_done;
+        d.hold_still = [](float* x) { openarm_hold_still(x, 10); };
+        d.aux_dim = 6, d.aux = dr_aux;
+        d.make_rig = VISION_RIG(DrawerRig);
+        d.grips = {4, 9};
+        d.stream_frames = true;  // up to 1500 steps (about 430 when done)
+        d.progress_dim = 2, d.progress_reset = dr_reset, d.progress_step = dr_step;
+        d.fail_kind = dr_kind, d.fail_detail = dr_detail;
+        d.strip_every = 20, d.strip_envs = 256;
+        t.push_back(std::move(d));
     }
     return t;
 }

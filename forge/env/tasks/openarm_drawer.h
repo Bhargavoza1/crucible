@@ -3,9 +3,9 @@
 // stacked drawers stands on the left half of the table, drawer fronts facing the robot;
 // two whiteboard markers lie on the right half: one white with a blue cap, one black
 // with a red cap. The left hand opens the top drawer (drawer 1), the right hand puts the
-// blue marker in it, the left hand closes the drawer, both hands go home. The red
-// marker is a distractor (it must stay out of the drawer). No language: always the blue
-// marker, always drawer 1.
+// red marker (kTarget) in it, the left hand closes the drawer, both hands go home. The
+// blue marker is a distractor (it must stay out of the drawer). No language: always the
+// red marker, always drawer 1.
 //
 // The arms, actions, control, cameras and IK are openarm_handover's (the right arm is
 // the left's mirror image across y = 0), changed for this scene's reach: the TCP box goes
@@ -37,24 +37,24 @@
 //      turn of the closing axis about z = 0.1 rad * a[3], both cut to +-0.35;
 //      gripper a[4]: -1 open, +1 closed).
 //   obs (74): joint positions (18), joint velocities (18), per hand (left, right) TCP
-//      position (3), sin and cos of the turn (2), finger opening (1); the blue marker's
-//      position (3) and quaternion w x y z (4, w >= 0) (48-54), the red marker's (55-61),
+//      position (3), sin and cos of the turn (2), finger opening (1); the target (red) marker's
+//      position (3) and quaternion w x y z (4, w >= 0) (48-54), the blue one's (55-61),
 //      drawer 1's and drawer 2's opening (m, 62-63), last action (64-73).
 //   stages (stage(); task_state keeps the highest per episode, max_stage()):
-//      0 start, 1 drawer 1 open (>= 10 cm), 2 the right hand holds the blue marker, 3 the
-//      blue marker in drawer 1 (resting inside it, held by neither hand), 4 drawer 1
+//      0 start, 1 drawer 1 open (>= 10 cm), 2 the right hand holds the red marker, 3 the
+//      red marker in drawer 1 (resting inside it, held by neither hand), 4 drawer 1
 //      closed (< 1 cm) with it inside, 5 done. Every stage is a state check.
-//   done: the blue marker in drawer 1, the red one not, drawer 1 closed, drawer 2 closed
+//   done: the red marker in drawer 1, the blue one not, drawer 1 closed, drawer 2 closed
 //      (< 2 cm), both hands open, back within 4 cm of home, each arm joint within 0.1 rad
 //      of the start posture.
 //   episode: ends (terminated) when done; at most 1500 steps (30 s at 50 Hz).
 //   reward: success +20 at the done step; penalties per second, both arms: joint_limits,
 //      arms, table, push (a marker sliding on the table, not held), approach (a hand fast
 //      near a marker it does not hold), jerk, action_rate (openarm_handover's weights);
-//      wrong (-5 per second the red marker is in drawer 1). progress (dense,
-//      potential-based, w_progress 1): before the blue marker is in: up to 1 (the left
+//      wrong (-5 per second the blue marker is in drawer 1). progress (dense,
+//      potential-based, w_progress 1): before the red marker is in: up to 1 (the left
 //      hand at drawer 1's handle while it is closed) + up to 4 (drawer 1's opening) +
-//      the right hand's part: up to 1 (at the blue marker), +2 holding it, + up to 4
+//      the right hand's part: up to 1 (at the red marker), +2 holding it, + up to 4
 //      (carried near the place point above the open drawer); once it is in: 20 + up to
 //      4 (drawer 1 closing) + up to 1 (the left hand at the handle while it is open) +
 //      up to 2 per hand (home, once closed). At most about 31.
@@ -64,16 +64,18 @@
 //      preferred grip there; which one is nearer: random. Randomization: table friction
 //      0.6-1.2, marker mass x0.5-2.
 //   expert (scripted, true state; each arm in its arm frame). About 98 in 100 episodes
-//      end done (CPU, 512 envs: 505); collect demos with --only_success true. The tilted
+//      end done (CPU, 64 envs: 64; with collect_app's DART noise ~88%); collect demos with --only_success true. The tilted
 //      hand holds the round marker by its lowest pads; it lifts it slowly the first few cm.
 //     left:  drawer 1 open less than 10 cm (or holding the
 //            bar and below open_goal), the marker not in   -> fingers part open, over the
 //                                                            grip bar, down (one finger in
 //                                                            the handle's opening), pinch
 //                                                            the bar, pull to ~12 cm, let go
-//            the marker in, the right hand clear           -> pinch it again, push it closed
-//            else                                          -> part open, straight up, home
-//     right: holding the blue marker, the drawer open
+//            the marker in (and still, after its drop),
+//            the right hand clear                          -> pinch it again, push it closed
+//            else                                          -> part open, straight up 10 cm,
+//                                                            then wide open, home
+//     right: holding the red marker, the drawer open
 //            >= 10 cm and the left hand home               -> high (0.33 m) over the drop
 //                                                            point (the marker along y); once
 //                                                            it hangs still, its low end over
@@ -82,9 +84,9 @@
 //                                                            down into the drawer)
 //            holding it, else                              -> carry it high (0.33 m) to the
 //                                                            wait point and wait
-//            the blue marker on the table                  -> pick it (its middle under
+//            the red marker on the table                  -> pick it (its middle under
 //                                                            the lowest pads)
-//            else                                          -> part open, out, up, home
+//            else                                          -> wide open, up, home
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -115,6 +117,8 @@ struct OpenArmDrawerTask {
     // progress potential after the last step (1), the highest stage this episode (1)
     static constexpr int kTaskState = 16, kPhiSlot = 14, kStageSlot = 15;
     static constexpr int kMarkers = 2, kBlue = 0, kRed = 1;
+    // the marker that goes in the drawer and the distractor (the obs lists the target first)
+    static constexpr int kTarget = kRed, kOther = kBlue;
     static constexpr float kMarkerHalfX = 0.0675f, kMarkerR = 0.009f;  // the marker: half length (its x), radius
     static constexpr int kDrawers = 2;
     // the drawers' sliding resistance: dry friction (frictionloss, N; it holds still under a
@@ -236,17 +240,19 @@ struct OpenArmDrawerTask {
         // the handle: the left hand pinches the grip bar at its middle (+ pinch_dy, pinch_dz),
         // the closing axis turned pinch_turn from the preferred turn (about 30 degrees from x),
         // the fingers open bar_open around it (the bar fills them at about 0.055)
-        float pinch_dy = -0.012f, pinch_dz = 0.0f, pinch_turn = -0.25f;
+        float pinch_dy = -0.006f, pinch_dz = 0.0f, pinch_turn = -0.25f;
         float bar_open = 0.25f, bar_hold_hi = 0.13f, bar_tol = 0.012f;
         float exp_xy = 0.006f, exp_turn = 0.08f, exp_z = 0.005f;
         float grasp_z_min = 0.017f, pick_shift = 0.022f;           // the TCP's lowest grasp height (the pads clear the table)
         float hover_dz = 0.06f, carry_z = 0.33f, return_z = 0.27f;
         float place_xy = 0.008f, place_gain = 0.25f, place_speed = 0.12f, carry_speed = 0.25f, release_open = 0.16f;
-        float lift_speed = 0.1f, lift_slow_z = 0.08f;  // lift the picked marker this slowly up to this TCP height
+        float lift_speed = 0.1f, lift_slow_z = 0.08f, settled_speed = 0.02f;  // settled_speed: the dropped marker has stopped (m/s)  // lift the picked marker this slowly up to this TCP height
         float drop_clear = 0.22f, drop_still = 0.03f;  // drop the marker when its low end is this high (world z) and it moves slower than this (m/s)
         float wait_dy = 0.22f;                // the wait point: the place point moved this far toward the right arm
         float handle_hover = 0.08f;           // above the bar before going down to it
+        float leave_dz = 0.02f;               // leaving the handle: part open up to handle_hover + this, then wide open (wide open lower, a finger hits the drawer front)
         float drawer_tol = 0.004f;            // closing: the drawer this near 0: let go
+        float drawer_regrip = 0.008f;         // still on the bar, push again only past this (opening the fingers moves the drawer ~1 mm: no grip / let-go loop)
         float meet_turn = -1.5707963f;        // closing axis along x: pinching the bar, placing the marker
         float expert_speed = 0.4f, expert_return_speed = 0.3f, expert_land_speed = 0.1f, expert_pull_speed = 0.25f;
         float slow_dist = 0.04f, slow_min = 0.1f;
@@ -570,7 +576,7 @@ struct OpenArmDrawerTask {
         const BoxDef b = drawer_box(d, 5);
         return drawer_point(p, v, e, d, Vec3{b.c[0], b.c[1], b.c[2]});
     }
-    // where the expert puts the blue marker (world, its center): drawer 1's open part
+    // where the expert puts the red marker (world, its center): drawer 1's open part
     FORGE_HD static Vec3 place_point(const Params& p, const EnvView& v, int e) {
         return drawer_point(p, v, e, 0, Vec3{p.place_x, p.place_y, floor_top(0) + kMarkerR});
     }
@@ -713,8 +719,9 @@ struct OpenArmDrawerTask {
             os[5] = opening(p, v, e, s);
         }
         for (int k = 0; k < kMarkers; ++k) {
-            const Vec3 x = marker_pos(p, v, e, k);
-            Quat mq = marker_quat(p, v, e, k);
+            const int mk = k == 0 ? kTarget : kOther;
+            const Vec3 x = marker_pos(p, v, e, mk);
+            Quat mq = marker_quat(p, v, e, mk);
             if (mq.w < 0.0f) mq = Quat{-mq.x, -mq.y, -mq.z, -mq.w};
             float* om = o + kObsMarker + 7 * k;
             om[0] = x.x, om[1] = x.y, om[2] = x.z;
@@ -763,15 +770,15 @@ struct OpenArmDrawerTask {
     }
     FORGE_HD static bool done(const Params& p, const EnvView& v, int e, const Fk& f) {
         return drawer_open(p, v, e, 0) < p.closed_ok && drawer_open(p, v, e, 1) < p.closed_other &&
-               in_drawer(p, v, e, f, kBlue, 0) && !in_drawer(p, v, e, f, kRed, 0) && hand_home(p, v, e, 0) &&
+               in_drawer(p, v, e, f, kTarget, 0) && !in_drawer(p, v, e, f, kOther, 0) && hand_home(p, v, e, 0) &&
                hand_home(p, v, e, 1);
     }
     // The stage of a state (header). f: forward kinematics of the env's qpos.
     FORGE_HD static int stage(const Params& p, const EnvView& v, int e, const Fk& f) {
         if (done(p, v, e, f)) return kDone;
-        const bool in = in_drawer(p, v, e, f, kBlue, 0);
+        const bool in = in_drawer(p, v, e, f, kTarget, 0);
         if (in) return drawer_open(p, v, e, 0) < p.closed_ok ? kClosed : kInDrawer;
-        if (grasped(p, v, e, f, 1, kBlue)) return kHeld;
+        if (grasped(p, v, e, f, 1, kTarget)) return kHeld;
         return drawer_open(p, v, e, 0) >= p.open_ok ? kOpened : kStart;
     }
     // the highest stage of the env's episode so far (task_state; -1 without it)
@@ -801,7 +808,7 @@ struct OpenArmDrawerTask {
         const float q1 = fminf(fmaxf(drawer_open(p, v, e, 0) / p.open_goal, 0.0f), 1.0f);
         const float dh = length(h[0] - handle_point(p, v, e, 0));
         const float reach_handle = p.phi_reach * (1.0f - tanhf(dh / p.phi_reach_dist));
-        if (in_drawer(p, v, e, f, kBlue, 0)) {
+        if (in_drawer(p, v, e, f, kTarget, 0)) {
             float phi = p.phi_in + p.phi_drawer * (1.0f - q1);
             if (drawer_open(p, v, e, 0) >= p.closed_ok)
                 phi += reach_handle;
@@ -811,8 +818,8 @@ struct OpenArmDrawerTask {
             return phi;
         }
         float phi = p.phi_drawer * q1 + (q1 < 1.0f ? reach_handle * (1.0f - q1) : 0.0f);
-        const Vec3 x = marker_pos(p, v, e, kBlue);
-        if (grasped(p, v, e, f, 1, kBlue)) {
+        const Vec3 x = marker_pos(p, v, e, kTarget);
+        if (grasped(p, v, e, f, 1, kTarget)) {
             const float d = length(x - place_point(p, v, e));
             phi += p.phi_reach + p.phi_grasp + p.phi_carry * (1.0f - tanhf(d / p.phi_carry_far)) +
                    p.phi_carry * (1.0f - tanhf(d / p.phi_carry_near));
@@ -847,7 +854,7 @@ struct OpenArmDrawerTask {
         forward_kinematics(v.model, q, f.w);
         for (int k = 0; k < kRewardTerms; ++k) t[k] = 0.0f;
         if (done(p, v, e, f)) t[0] = p.w_success;
-        if (in_drawer(p, v, e, f, kRed, 0)) t[1] = -p.w_wrong * dt;
+        if (in_drawer(p, v, e, f, kOther, 0)) t[1] = -p.w_wrong * dt;
         float over = 0.0f;
         for (int s = 0; s < kSides; ++s)
             for (int k = 0; k < kArm; ++k) {
@@ -1113,13 +1120,13 @@ struct OpenArmDrawerTask {
         }
         write_action(p, 0, n, goal, turn_goal, grip, speed, sz, a);
     }
-    // The right hand picks the blue marker at its middle (openarm_handover's pick).
+    // The right hand picks the red marker at its middle (openarm_handover's pick).
     FORGE_HD static void pick_job(const Params& p, const EnvView& v, int e, float* a) {
         const int s = 1;
         const ArmNow n = arm_now(p, v, e, s);
-        const Vec3 c = mirror(s, marker_pos(p, v, e, kBlue));
+        const Vec3 c = mirror(s, marker_pos(p, v, e, kTarget));
         const float pref = turn_pref(p, c.x, c.y);
-        const Vec3 ax = mirror(s, marker_axis(p, v, e, kBlue));
+        const Vec3 ax = mirror(s, marker_axis(p, v, e, kTarget));
         const float want = grip_turn(p, atan2f(ax.y, ax.x), pref);
         const float grasp_z = fmaxf(c.z, p.grasp_z_min);
         // the tilted hand's lowest pads (the ones that touch the marker) sit behind the TCP: put
@@ -1143,13 +1150,13 @@ struct OpenArmDrawerTask {
         }
         write_action(p, s, n, goal, turn_goal, grip, p.expert_speed, p.expert_speed, a);
     }
-    // The right hand holding the blue marker: carry it high (carry_z) to the wait point (beside
+    // The right hand holding the red marker: carry it high (carry_z) to the wait point (beside
     // the drawer) or, 'place', over the drop point, then open the fingers wide and let it fall
     // in. The hand never goes down into the drawer (it cannot catch on it or drag it).
     FORGE_HD static void place_job(const Params& p, const EnvView& v, int e, bool place, float* a) {
         const int s = 1;
         const ArmNow n = arm_now(p, v, e, s);
-        const Vec3 c = mirror(s, marker_pos(p, v, e, kBlue));
+        const Vec3 c = mirror(s, marker_pos(p, v, e, kTarget));
         const Vec3 pp = mirror(s, place_point(p, v, e));
         const Vec3 tc = place ? pp : pp + Vec3{0.0f, p.wait_dy, 0.0f};  // arm frame: +y is away from the drawer
         const Vec3 off = n.hm - c;
@@ -1160,8 +1167,8 @@ struct OpenArmDrawerTask {
         const bool lifted = n.hm.z > carry - 0.03f;
         if (lifted) turn_goal = p.meet_turn;  // turn once up (the marker along y)
         // the marker's lowest point (it hangs tilted in the grip): let go only when it is clear of the drawer
-        const float low = c.z - kMarkerHalfX * fabsf(marker_axis(p, v, e, kBlue).z) - kMarkerR;
-        const float* mv = v.qvel(e) + p.marker_d[kBlue];  // the marker's velocity: let go once it stops swinging
+        const float low = c.z - kMarkerHalfX * fabsf(marker_axis(p, v, e, kTarget).z) - kMarkerR;
+        const float* mv = v.qvel(e) + p.marker_d[kTarget];  // the marker's velocity: let go once it stops swinging
         const bool clear = low > p.drop_clear && sqrtf(mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2]) < p.drop_still;
         if (!lifted && dt > 0.03f)
             goal = Vec3{n.h.x, n.h.y, carry};  // up first
@@ -1179,8 +1186,7 @@ struct OpenArmDrawerTask {
         Fk f;
         forward_kinematics(v.model, v.qpos(e), f.w);
         const float d1 = drawer_open(p, v, e, 0);
-        const bool in = in_drawer(p, v, e, f, kBlue, 0);
-        const bool hr = holding(p, v, e, 1, kBlue);
+        const bool hr = holding(p, v, e, 1, kTarget);
         Vec3 hand[kSides];
         for (int s = 0; s < kSides; ++s) {
             float t;
@@ -1192,18 +1198,24 @@ struct OpenArmDrawerTask {
         // left
         const Vec3 handle = handle_point(p, v, e, 0);
         const bool holds_bar = on_bar(p, v, e, hand[0], opening(p, v, e, 0)) && opening(p, v, e, 0) < p.bar_open - 0.05f;
+        // in: with the drawer open, the left starts closing only once the dropped marker has
+        // stopped (a bouncing marker flips in / not in, and the left hand with it); once it
+        // holds the bar or the drawer is mostly shut, the marker moves with the drawer
+        const float* tv = v.qvel(e) + p.marker_d[kTarget];
+        const bool in = in_drawer(p, v, e, f, kTarget, 0) &&
+                        (holds_bar || d1 < p.open_ok || sqrtf(tv[0] * tv[0] + tv[1] * tv[1] + tv[2] * tv[2]) < p.settled_speed);
         if (!in && (d1 < p.exp_reopen || (holds_bar && d1 < p.open_goal)))
             drawer_job(p, v, e, p.open_goal, a);
-        else if (in && (d1 > p.closed_ok || (holds_bar && d1 > p.drawer_tol)) && right_clear)
+        else if (in && (d1 > p.closed_ok || (holds_bar && d1 > p.drawer_regrip)) && right_clear)
             drawer_job(p, v, e, 0.0f, a);
         else  // let go part way, straight up off the handle, home
-            go_home(p, 0, arm_now(p, v, e, 0), p.bar_open - 0.05f, handle, handle.z + p.handle_hover, a,
+            go_home(p, 0, arm_now(p, v, e, 0), p.bar_open - 0.05f, handle, handle.z + p.handle_hover + p.leave_dz, a,
                     grip_for(p, p.bar_open));
         // right
-        const Vec3 blue = marker_pos(p, v, e, kBlue);
+        const Vec3 tgt = marker_pos(p, v, e, kTarget);
         if (hr)
             place_job(p, v, e, d1 >= p.exp_place_open && left_home, a + 5);
-        else if (!in && blue.z < kMarkerR + 0.01f)
+        else if (!in && tgt.z < kMarkerR + 0.01f)
             pick_job(p, v, e, a + 5);
         else
         {
@@ -1211,9 +1223,9 @@ struct OpenArmDrawerTask {
             const float front = cab_origin(p, v, e).x;
             const Vec3 by = mirror(1, pp);
             const float exit = hand[1].x > front - 0.04f ? (front - 0.06f) - by.x : 0.0f;
-            // over the drawer the fingers stay part open (wide open, one goes under the cabinet's top)
-            go_home(p, 1, arm_now(p, v, e, 1), p.release_open - 0.02f, by, p.carry_z, a + 5, grip_for(p, p.release_open),
-                    exit, 0.12f);
+            // the hand let go high over the drawer: fingers wide open (one command, no part-open
+            // step near the drawer: switching made them open and close), then home
+            go_home(p, 1, arm_now(p, v, e, 1), p.finger_open - 0.1f, by, p.carry_z, a + 5, -1.0f, exit, 0.12f);
         }
     }
 };
