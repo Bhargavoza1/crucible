@@ -1,0 +1,15 @@
+# OpenArm Cell, both arms (Phase 14): a cabinet with two drawers stands on the left
+# half of the table. The left hand opens the top drawer (drawer 1), the right hand
+# picks the blue-cap marker (white body) and puts it in the drawer, the left hand
+# closes the drawer, both hands go home (the episode ends). The black marker with the
+# red cap is a distractor: it must stay out of the drawer.
+# End-effector actions per arm (TCP move, closing-axis turn, gripper: 10), physics
+# 0.002 s x 10 = 50 Hz control, episodes of at most 1500 steps (30 s). Watch the
+# scripted expert:
+#   ./sandbox_app --config ../configs/openarm_drawer.txt --envs 4 --expert true
+task = openarm_drawer
+num_envs = 1024
+seed = 1
+physics_dt = 0.002
+decimation = 10
+solver = newton

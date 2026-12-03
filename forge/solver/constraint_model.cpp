@@ -18,6 +18,14 @@ bool body_moves(const RobotModel& m, int b) {
     return false;
 }
 
+// A shape with contype 0 and conaffinity 0 touches nothing (Phase 13: drawn-only boxes,
+// as the markers' colored parts): left out of the solver.
+bool touches_nothing(int contype, int conaffinity) { return contype == 0 && conaffinity == 0; }
+
+// The host side of shapes_touch / touches_ground (constraints.h): MuJoCo's filter.
+bool masks_touch(const int* a, const int* b) { return (a[0] & b[1]) != 0 || (b[0] & a[1]) != 0; }
+bool mask_touches_ground(const int* a) { return (a[0] & 1) != 0; }
+
 // In-place Cholesky solve in double (host only, small n).
 void solve_spd(std::vector<double> A, int n, std::vector<double>& x) {
     for (int j = 0; j < n; ++j) {
@@ -125,6 +133,7 @@ ConstraintModel::ConstraintModel(const RobotModel& m, const ConstraintOptions& o
     }
     for (const auto& s : m.spheres) {
         if (!body_moves(m, s.body)) continue;  // welded to the world: MuJoCo skips it too
+        if (touches_nothing(s.contype, s.conaffinity)) continue;
         sphere_body.push_back(s.body);
         sphere_pos.insert(sphere_pos.end(), {s.pos.x, s.pos.y, s.pos.z});
         sphere_radius.push_back(s.radius);
@@ -132,6 +141,7 @@ ConstraintModel::ConstraintModel(const RobotModel& m, const ConstraintOptions& o
     }
     for (const auto& bx : m.boxes) {
         if (!body_moves(m, bx.body)) continue;
+        if (touches_nothing(bx.contype, bx.conaffinity)) continue;
         box_body.push_back(bx.body);
         box_pos.insert(box_pos.end(), {bx.pos.x, bx.pos.y, bx.pos.z});
         box_quat.insert(box_quat.end(), {bx.rot.x, bx.rot.y, bx.rot.z, bx.rot.w});
@@ -139,6 +149,7 @@ ConstraintModel::ConstraintModel(const RobotModel& m, const ConstraintOptions& o
         box_mask.insert(box_mask.end(), {bx.contype, bx.conaffinity});
     }
     for (const auto& cp : m.capsules) {  // all: one welded to the world still touches free boxes
+        if (touches_nothing(cp.contype, cp.conaffinity)) continue;
         capsule_body.push_back(cp.body);
         capsule_pos.insert(capsule_pos.end(), {cp.pos.x, cp.pos.y, cp.pos.z});
         capsule_quat.insert(capsule_quat.end(), {cp.rot.x, cp.rot.y, cp.rot.z, cp.rot.w});
@@ -164,6 +175,11 @@ ConstraintModel::ConstraintModel(const RobotModel& m, const ConstraintOptions& o
         for (int j = k + 1; j < nc; ++j)
             if (may_touch(capsule_body[k], &capsule_mask[2 * k], capsule_body[j], &capsule_mask[2 * j]))
                 pair_cc.insert(pair_cc.end(), {k, j});
+    // Phase 13: the parent of each body and which bodies move, for max_rows (the pair
+    // tests of the contact slots, on the host)
+    parent_of = m.parent;
+    moves.resize(size_t(m.nbody()));
+    for (int b = 0; b < m.nbody(); ++b) moves[size_t(b)] = body_moves(m, b) ? 1 : 0;
     compute_invweight0(m, body_invweight0, dof_invweight0);
 }
 
@@ -192,17 +208,37 @@ int ConstraintModel::max_rows() const {
     const int nsphere = static_cast<int>(sphere_radius.size()), nbox = static_cast<int>(box_body.size());
     const int nplane = static_cast<int>(plane_point.size() / 3);
     const int ncap = static_cast<int>(capsule_body.size());
-    // a box touches a plane with at most 4 corners (MuJoCo mjc_PlaneBox); a capsule
-    // touches a plane or a box with at most 2 points (mjc_PlaneCapsule, mjc_CapsuleBox);
-    // two boxes on different bodies touch with at most 8 points (mjraw_BoxBox); a
-    // sphere pair or a sphere-capsule pair with 1, a capsule pair with 2 (parallel)
-    int box_pairs = 0;
-    for (int k = 0; k < nbox; ++k)
-        for (int j = k + 1; j < nbox; ++j) box_pairs += box_body[size_t(k)] != box_body[size_t(j)];
-    return 2 * static_cast<int>(limit_qadr.size()) +
-           rows_per_contact * (nsphere * nground + nsphere * nbox + 4 * nbox * nplane + 2 * ncap * nplane +
-                               2 * ncap * nbox + 8 * box_pairs + int(pair_ss.size() / 2) +
-                               int(pair_sc.size() / 2) + 2 * int(pair_cc.size() / 2));
+    // Only the pairs the contact slots can emit (constraints.h: the same tests, Phase 13):
+    // not on one body or a parent and its child, the shapes' filters let them touch. A box
+    // touches a plane with at most 4 corners (MuJoCo mjc_PlaneBox); a capsule touches a
+    // plane or a box with at most 2 points (mjc_PlaneCapsule, mjc_CapsuleBox); two boxes
+    // with at most 8 points (mjraw_BoxBox); a sphere pair or a sphere-capsule pair with 1,
+    // a capsule pair with 2 (parallel).
+    auto related = [&](int b1, int b2) {
+        return b1 == b2 || parent_of[size_t(b1)] == b2 || parent_of[size_t(b2)] == b1;
+    };
+    long contacts = 0;
+    for (int s = 0; s < nsphere; ++s) {
+        if (mask_touches_ground(&sphere_mask[2 * s])) contacts += nground;
+        for (int k = 0; k < nbox; ++k)
+            if (!related(sphere_body[size_t(s)], box_body[size_t(k)]) && masks_touch(&sphere_mask[2 * s], &box_mask[2 * k]))
+                contacts += 1;
+    }
+    for (int k = 0; k < nbox; ++k) {
+        if (mask_touches_ground(&box_mask[2 * k])) contacts += 4L * nplane;
+        for (int j = k + 1; j < nbox; ++j)
+            if (!related(box_body[size_t(k)], box_body[size_t(j)]) && masks_touch(&box_mask[2 * k], &box_mask[2 * j]))
+                contacts += 8;
+    }
+    for (int c = 0; c < ncap; ++c) {
+        if (moves[size_t(capsule_body[size_t(c)])] && mask_touches_ground(&capsule_mask[2 * c])) contacts += 2L * nplane;
+        for (int k = 0; k < nbox; ++k)
+            if (!related(capsule_body[size_t(c)], box_body[size_t(k)]) &&
+                masks_touch(&capsule_mask[2 * c], &box_mask[2 * k]))
+                contacts += 2;
+    }
+    contacts += long(pair_ss.size() / 2) + long(pair_sc.size() / 2) + 2L * long(pair_cc.size() / 2);
+    return 2 * static_cast<int>(limit_qadr.size()) + rows_per_contact * static_cast<int>(contacts);
 }
 
 ConstraintView ConstraintModel::view() const {

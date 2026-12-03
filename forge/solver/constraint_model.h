@@ -10,7 +10,9 @@
 // (Phase 10d) sphere vs sphere, sphere vs capsule, capsule vs capsule. No
 // capsule/box-heightfield contacts. Every pair obeys the shapes' contype /
 // conaffinity (MuJoCo's rule); shapes on the same body or on a parent and its child
-// never touch, and neither do two shapes that both cannot move.
+// never touch, and neither do two shapes that both cannot move. A shape with contype
+// 0 and conaffinity 0 (drawn only) is left out; max_rows counts only the pairs that
+// can touch (Phase 13).
 #include <vector>
 
 #include "forge/solver/heightfield.h"
@@ -106,6 +108,8 @@ public:
     float hf_cell = 0.0f, hf_x0 = 0.0f, hf_y0 = 0.0f;
     std::vector<float> hf_heights;
     std::vector<float> body_invweight0, dof_invweight0;
+    std::vector<int> parent_of;    // [nbody] the model's parents (max_rows' pair tests)
+    std::vector<char> moves;       // [nbody] 1: the body or an ancestor has a moving joint
     int nbody = 0, nv = 0;
 };
 

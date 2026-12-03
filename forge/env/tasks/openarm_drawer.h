@@ -1,0 +1,1163 @@
+#pragma once
+// openarm_drawer (Phase 14): OpenArm v2 cell, both arms. A small cabinet with two
+// stacked drawers stands on the left half of the table, drawer fronts facing the robot;
+// two whiteboard markers lie on the right half: one white with a blue cap, one black
+// with a red cap. The left hand opens the top drawer (drawer 1), the right hand puts the
+// blue marker in it, the left hand closes the drawer, both hands go home. The red
+// marker is a distractor (it must stay out of the drawer). No language: always the blue
+// marker, always drawer 1.
+//
+// The arms, actions, control, cameras and IK are openarm_handover's (the right arm is
+// the left's mirror image across y = 0), changed for this scene's reach: the TCP box goes
+// up to 0.34 m and down to y = -0.20 in the arm frame; the hand points down below 0.22 m
+// (approach_z_lo / hi 0.22 / 0.30); the IK's rest posture (the posture its null space pulls
+// to) is the arm with its TCP low in front (work_goal), not the start posture, so both
+// arms reach the cabinet and across the middle. Start (home): the TCP at (0.28, +-0.28,
+// 0.24), behind and above everything.
+//
+// The cabinet (the CAD model: 200 x 170 x 210 mm, handles 47 mm out of the drawer fronts;
+// drawn as its collision boxes for now) stands with its front face at x = 0.53, centered at
+// y = 0.12. It is a body on a slide joint held to +-0.1 mm (solver contacts need a body
+// that can move); each drawer is its child on a slide joint along -x (opening toward the
+// robot, 0 to 13 cm, damping 3 N s/m). Collision: boxes cut to the CAD sizes (the
+// cabinet's walls, bottom, shelf and top; each drawer's front, floor, walls and handle
+// bar, 10 x 10 x 90 mm). The cabinet and drawers touch the arms, the pads and the
+// markers, not the table and not each other (contype 8, conaffinity 2 | 4 | 16); the parts
+// nothing reaches (the cabinet's back, bottom and shelf, drawer 2's inside) do not collide. A
+// marker: 135 x 18 x 18 mm box (no rolling), 20 g, contype 1 | 16, conaffinity 1; drawn
+// as two non-colliding boxes: the body (95 mm) and the cap (40 mm, 19 mm thick).
+//
+//   action (10): openarm_handover's (per arm: TCP move dx dy dz = 0.02 m * a[0..2],
+//      turn of the closing axis about z = 0.1 rad * a[3], both cut to +-0.35;
+//      gripper a[4]: -1 open, +1 closed).
+//   obs (74): joint positions (18), joint velocities (18), per hand (left, right) TCP
+//      position (3), sin and cos of the turn (2), finger opening (1); the blue marker's
+//      position (3) and quaternion w x y z (4, w >= 0) (48-54), the red marker's (55-61),
+//      drawer 1's and drawer 2's opening (m, 62-63), last action (64-73).
+//   stages (stage(); task_state keeps the highest per episode, max_stage()):
+//      0 start, 1 drawer 1 open (>= 9 cm), 2 the right hand holds the blue marker, 3 the
+//      blue marker in drawer 1 (resting inside it, held by neither hand), 4 drawer 1
+//      closed (< 1 cm) with it inside, 5 done. Every stage is a state check.
+//   done: the blue marker in drawer 1, the red one not, drawer 1 closed, drawer 2 closed
+//      (< 2 cm), both hands open and back within 4 cm of home.
+//   episode: ends (terminated) when done; at most 1500 steps (30 s at 50 Hz).
+//   reward: success +20 at the done step; penalties per second, both arms: joint_limits,
+//      arms, table, push (a marker sliding on the table, not held), approach (a hand fast
+//      near a marker it does not hold), jerk, action_rate (openarm_handover's weights);
+//      wrong (-5 per second the red marker is in drawer 1). progress (dense,
+//      potential-based, w_progress 1): before the blue marker is in: up to 1 (the left
+//      hand at drawer 1's handle while it is closed) + up to 4 (drawer 1's opening) +
+//      the right hand's part: up to 1 (at the blue marker), +2 holding it, + up to 4
+//      (carried near the place point above the open drawer); once it is in: 20 + up to
+//      4 (drawer 1 closing) + up to 1 (the left hand at the handle while it is open) +
+//      up to 2 per hand (home, once closed). At most about 31.
+//   reset: both arms at the start posture (joints +-0.03 rad), fingers open, both
+//      drawers closed; the markers flat on the right half (in the right arm's work
+//      area, 6 cm or more apart), each long side within +-30 degrees of the right arm's
+//      preferred grip there; which one is nearer: random. Randomization: table friction
+//      0.6-1.2, marker mass x0.5-2.
+//   expert (scripted, true state; each arm in its arm frame). About 60 % of episodes end
+//      done (CPU test); collect demos with --only_success true. The tilted hand holds a
+//      thin marker by its lowest pads, so the marker can swing, drop or land on its end.
+//     left:  drawer 1 open less than 7.5 cm (or hooked and
+//            below open_goal - 1.5 cm), the marker not in -> fingers closed, hook the pads
+//                                                            behind the handle bar (from
+//                                                            above), pull to ~10 cm
+//            the marker in, the right hand clear           -> hook again, push it closed
+//            else                                          -> out from under the bar, up,
+//                                                            home
+//     right: holding the blue marker, the drawer open
+//            >= 7.5 cm and the left hand home              -> over the place point (the
+//                                                            marker along y), down until its
+//                                                            low end nears the floor, let go
+//            holding it, else                              -> carry it high (0.33 m) to the
+//                                                            wait point and wait
+//            the blue marker on the table                  -> pick it (its middle under
+//                                                            the lowest pads)
+//            else                                          -> back out, up, home
+#include <cmath>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "forge/dynamics/articulated.h"
+#include "forge/dynamics/robot_work.h"
+#include "forge/env/env_view.h"
+#include "forge/math/quat.h"
+#include "forge/robots/actuators.h"
+#include "forge/robots/ik.h"
+#include "forge/robots/urdf.h"
+#include "forge/solver/constraint_model.h"
+#include "forge/solver/constraints.h"
+#include "forge/util/rng.h"
+
+namespace forge {
+
+struct OpenArmDrawerTask {
+    static constexpr const char* kName = "openarm_drawer";
+    static constexpr const char* kUrdf = "robots/openarm/openarm_cell_bimanual.urdf";
+    static constexpr bool kFloating = false;
+    static constexpr int kArm = 7, kJoints = 9, kSides = 2, kPads = 6, kMaxQ = 40, kMaxCaps = 24;
+    static constexpr int kObsDim = 74, kActDim = 10, kMaxEpisodeSteps = 1500;
+    static constexpr int kObsMarker = 48, kObsDrawer = 62, kObsLast = 64;  // marker k at 48 + 7 k
+    static constexpr int kControlHz = 50;
+    // task_state: the arm joints' velocities before this step's physics (14, jerk), the
+    // progress potential after the last step (1), the highest stage this episode (1)
+    static constexpr int kTaskState = 16, kPhiSlot = 14, kStageSlot = 15;
+    static constexpr int kMarkers = 2, kBlue = 0, kRed = 1;
+    static constexpr float kMarkerHalfX = 0.0675f, kMarkerHalfYZ = 0.009f;  // the marker box's half sizes (long side: its x)
+    static constexpr int kDrawers = 2;
+    enum { kStart = 0, kOpened, kHeld, kInDrawer, kClosed, kDone, kStages };
+
+    // ---- the cabinet (cabinet frame: x 0 at the front face, back at 0.17; y 0 at the
+    // middle, +-0.1; z 0 on the table; the drawers' frames are the same at opening 0) ----
+    struct BoxDef {
+        float c[3], h[3];  // center, half sizes
+    };
+    static constexpr int kCabBoxes = 6, kDrawerBoxes = 6;
+    static constexpr float kDrawerDz = -0.1016f;  // drawer 2 (bottom) is drawer 1 moved down by this
+    FORGE_HD static BoxDef cabinet_box(int k) {
+        const BoxDef b[kCabBoxes] = {
+            {{0.085f, 0.09625f, 0.105f}, {0.085f, 0.00375f, 0.105f}},     // left wall (+y)
+            {{0.085f, -0.09625f, 0.105f}, {0.085f, 0.00375f, 0.105f}},    // right wall
+            {{0.16625f, 0.0f, 0.105f}, {0.00375f, 0.0925f, 0.105f}},      // back
+            {{0.08125f, 0.0f, 0.00325f}, {0.08125f, 0.0925f, 0.00325f}},  // bottom
+            {{0.08125f, 0.0f, 0.1057f}, {0.08125f, 0.0925f, 0.0025f}},    // shelf between the drawers
+            {{0.08125f, 0.0f, 0.2075f}, {0.08125f, 0.0925f, 0.0025f}},    // top
+        };
+        return b[k];
+    }
+    // drawer d (0: top, drawer 1; 1: bottom, drawer 2): box k in its frame
+    FORGE_HD static BoxDef drawer_box(int d, int k) {
+        const float dz = d == 0 ? 0.0f : kDrawerDz;
+        const BoxDef b[kDrawerBoxes] = {
+            {{-0.0015f, 0.0f, 0.1584f}, {0.006f, 0.1f, 0.0516f}},           // front (top drawer's)
+            {{0.0835f, 0.0f, 0.1076f + dz}, {0.079f, 0.0924f, 0.0025f}},    // floor (top 0.1101)
+            {{0.0835f, 0.0899f, 0.1562f + dz}, {0.079f, 0.0025f, 0.0461f}},  // left wall
+            {{0.0835f, -0.0899f, 0.1562f + dz}, {0.079f, 0.0025f, 0.0461f}},  // right wall
+            {{0.16f, 0.0f, 0.1562f + dz}, {0.0025f, 0.0874f, 0.0461f}},     // back wall
+            {{-0.0493f, 0.0f, 0.1546f + dz}, {0.005f, 0.045f, 0.005f}},     // handle bar
+        };
+        BoxDef r = b[k];
+        if (d == 1 && k == 0) r = BoxDef{{-0.0015f, 0.0f, 0.05235f}, {0.006f, 0.1f, 0.05235f}};  // bottom front
+        return r;
+    }
+    FORGE_HD static float floor_top(int d) { return 0.1101f + (d == 0 ? 0.0f : kDrawerDz); }
+    // the drawer's inside (its frame): x, y ranges inside its walls
+    static constexpr float kInsideX0 = 0.0045f, kInsideX1 = 0.1575f, kInsideY = 0.0874f;
+
+    struct Params {
+        int q[kSides][kJoints] = {}, d[kSides][kJoints] = {};
+        float sgn[kJoints] = {-1, -1, -1, 1, -1, -1, -1, -1, -1};  // right joint = sgn * the mirrored left joint
+        IkJoints ik;
+        float start[kJoints] = {};
+        int hand = 0, hand_r = 0;
+        int cab_body = 0, cab_q = 0;
+        int drawer_body[kDrawers] = {}, drawer_q[kDrawers] = {}, drawer_d[kDrawers] = {};
+        int marker_body[kMarkers] = {}, marker_q[kMarkers] = {}, marker_d[kMarkers] = {};
+        float tcp[3] = {-0.00143f, 0.0f, -0.1635f};
+        float home_tcp[3] = {};
+        float turn0 = 0.0f;
+        // the scene
+        float cab[3] = {0.53f, 0.12f, 0.0f};  // the cabinet frame's origin (world): front face, middle, table
+        float open_max = 0.13f;     // drawer travel
+        float open_goal = 0.098f;   // the expert opens drawer 1 this far
+        float open_ok = 0.09f;      // stage 1, and the right hand may place from here
+        float closed_ok = 0.01f, closed_other = 0.02f;  // done: drawer 1, drawer 2 closed
+        float place_x = 0.045f, place_y = 0.0f;  // the place point: drawer 1's frame (the open part; toward the right arm)
+        float inside_margin = 0.002f;
+        // the right arm's work area for the markers (arm frame; openarm_stack's area)
+        float area_x[2] = {0.30f, 0.48f}, area_y[2] = {0.06f, 0.32f};
+        float hole_x = 0.36f, hole_y[2] = {0.03f, 0.24f};
+        float corner_x = 0.45f, corner_y = -0.02f;
+        float marker_gap = 0.06f, spawn_yaw = 0.52f;
+        float box_lo[3] = {0.22f, -0.20f, 0.012f}, box_hi[3] = {0.60f, 0.45f, 0.34f};
+        float turn_c[3] = {-1.52f, 0.689f, 3.142f};
+        float max_turn = 1.0f;
+        bool keep_level = false;  // holding a marker: point the hand so it stays level (openarm_handover's rule)
+        float pick_down[2] = {1.0f, 1.25f};
+        float approach_z_lo = 0.22f, approach_z_hi = 0.30f;
+        float home_goal[3] = {0.28f, 0.28f, 0.24f};  // home TCP (left arm; the right's is its mirror): behind and above the cabinet's handles
+        float move = 0.02f, turn = 0.1f, finger_open = 0.5f, max_speed = 0.35f;
+        int ik_steps = 3;
+        float posture_gain = 0.2f, upright_gain = 0.5f;
+        float work_goal[3] = {0.42f, 0.10f, 0.16f};  // the IK's rest posture: the arm's TCP here (left arm frame)
+        float home_joint_noise = 0.03f, done_dist = 0.04f;
+        // reward (openarm_handover's)
+        float w_success = 20.0f, w_wrong = 5.0f;
+        float w_limits = 2.0f, limit_soft = 0.95f, w_arms = 2.0f, w_table = 10.0f, table_touch = 0.002f;
+        float w_push = 80.0f, w_approach = 4.0f, approach_speed = 0.15f, approach_dist = 0.06f;
+        float w_jerk = 1e-5f, w_rate = 1.0f;
+        float w_progress = 1.0f, phi_in = 20.0f, phi_reach = 1.0f, phi_grasp = 2.0f, phi_carry = 2.0f,
+              phi_drawer = 4.0f, phi_home = 2.0f;
+        float phi_reach_dist = 0.10f, phi_carry_far = 0.20f, phi_carry_near = 0.02f, phi_home_dist = 0.05f;
+        int ncap = 0;
+        int cap_body[kMaxCaps] = {}, cap_side[kMaxCaps] = {};
+        float cap_pos[kMaxCaps][3] = {}, cap_axis[kMaxCaps][3] = {}, cap_r[kMaxCaps] = {}, cap_hl[kMaxCaps] = {};
+        float lim_lo[kSides][kArm] = {}, lim_hi[kSides][kArm] = {};
+        float touch = 0.002f;
+        int pad_body[kSides][kPads] = {}, pad_side[kSides][kPads] = {};
+        float pad_pos[kSides][kPads][3] = {}, pad_r[kSides][kPads] = {};
+        // expert
+        // finger opening (finger joint, rad): the pads' gap is about 0.19 * opening (+ 0 at 0);
+        // an 18 mm marker fills it at about 0.094, the 10 mm handle bar at about 0.052
+        float exp_hold_lo = 0.04f, exp_hold_hi = 0.14f, exp_empty = 0.03f, exp_hold_dist = 0.06f;  // holding a marker
+        // the handle: the left hand's closed pads hook behind the bar (its middle + hook_dx,
+        // hook_dz: the gap between the bar and the drawer front is 37 mm), pointing forward
+        float hook_dx = 0.019f, hook_down_dx = 0.0045f, hook_dz = -0.016f, hook_tol = 0.010f, hook_lift = 0.0f, hook_turn = -0.15f, hook_dy = 0.03f;  // hook_turn: added to the preferred turn
+        float exp_xy = 0.006f, exp_turn = 0.08f, exp_z = 0.005f;
+        float grasp_z_min = 0.017f, pick_shift = 0.022f;           // the TCP's lowest grasp height (the pads clear the table)
+        float hover_dz = 0.06f, carry_z = 0.33f, return_z = 0.27f;
+        float place_xy = 0.008f, place_drift = 0.02f, place_gain = 0.25f, place_speed = 0.12f, carry_speed = 0.25f, tip_sign = 0.0f, release_dz = 0.012f, release_open = 0.16f;  // let go this far above the floor, open this much
+        float wait_dy = 0.22f;                // the wait point: the place point moved this far toward the right arm
+        float handle_hover = 0.08f;           // above the bar before going down to it
+        float drawer_tol = 0.004f;            // closing: the drawer this near 0: let go
+        float open_hyst = 0.015f;             // opening: pull again only below open_goal - this (letting go nudges it)
+        float meet_turn = -1.5707963f;        // closing axis along x: pinching the bar, placing the marker
+        float expert_speed = 0.4f, expert_return_speed = 0.3f, expert_land_speed = 0.1f, expert_pull_speed = 0.25f;
+        float slow_dist = 0.04f, slow_min = 0.1f;
+        float turn_near_lo = 0.04f, turn_near_hi = 0.10f;
+        float clear_dist = 0.12f, clear_z = 0.22f;  // the right hand clear of the drawer (to close it)
+        float clear_home = 0.05f;             // the left hand clear: this near home
+        float exp_reopen = 0.075f, exp_place_open = 0.075f;  // the left opens drawer 1 again below this; the right places above this
+        bool randomize = true;
+        float friction_lo = 0.6f, friction_hi = 1.2f, mass_lo = 0.5f, mass_hi = 2.0f;
+    };
+
+    // ---- host ----
+    static void urdf_options(UrdfOptions&) {}
+    static std::vector<int> joint_bodies(const RobotModel& m, int side) {
+        const std::string s = side == 0 ? "openarm_left_" : "openarm_right_";
+        std::vector<int> j;
+        for (int k = 1; k <= kArm; ++k) j.push_back(m.joint_index(s + "joint" + std::to_string(k)));
+        j.push_back(m.joint_index(s + "finger_joint1"));
+        j.push_back(m.joint_index(s + "finger_joint2"));
+        for (int b : j)
+            if (b < 0) throw std::runtime_error("openarm_drawer: needs " + s + "joint1-7 and finger_joint1-2");
+        return j;
+    }
+    // A body on a slide joint (axis in the parent frame), uniform box inertia; returns it.
+    static int add_slide_body(RobotModel& m, const std::string& name, int parent, Vec3 axis, Vec3 pos, float mass,
+                              Vec3 half, float lo, float hi) {
+        const int b = m.nbody();
+        m.body_name.push_back(name);
+        m.joint_name.push_back(name + "_slide");
+        m.parent.push_back(parent);
+        m.jtype.push_back(kJointPrismatic);
+        m.qadr.push_back(m.nq);
+        m.dadr.push_back(m.nv);
+        m.dof_body.push_back(b);
+        m.jaxis.insert(m.jaxis.end(), {axis.x, axis.y, axis.z});
+        m.body_pos.insert(m.body_pos.end(), {pos.x, pos.y, pos.z});
+        m.body_quat.insert(m.body_quat.end(), {0.0f, 0.0f, 0.0f, 1.0f});
+        m.mass.push_back(mass);
+        m.com.insert(m.com.end(), {0.0f, 0.0f, 0.0f});
+        const float x2 = half.x * half.x, y2 = half.y * half.y, z2 = half.z * half.z;
+        m.inertia.insert(m.inertia.end(), {mass * (y2 + z2) / 3.0f, 0.0f, 0.0f, 0.0f, mass * (x2 + z2) / 3.0f, 0.0f, 0.0f,
+                                           0.0f, mass * (x2 + y2) / 3.0f});
+        m.joint_lower.push_back(lo);
+        m.joint_upper.push_back(hi);
+        m.joint_effort.push_back(0.0f);
+        m.joint_damping.push_back(0.0f);
+        m.joint_limited.push_back(true);
+        if (!m.dof_armature.empty()) m.dof_armature.push_back(0.0f);
+        if (!m.dof_damping.empty()) m.dof_damping.push_back(0.0f);
+        m.nq += 1;
+        m.nv += 1;
+        return b;
+    }
+    static void edit_model(RobotModel& m) {
+        // collision filter (as openarm_handover): the arms touch each other, not themselves
+        auto side_mask = [&](int body, int& ct, int& ca) {
+            const std::string& n = m.body_name[size_t(body)];
+            if (n.find("openarm_left") != std::string::npos) ct = 3, ca = 4;
+            if (n.find("openarm_right") != std::string::npos) ct = 5, ca = 2;
+        };
+        for (auto& c : m.capsules) side_mask(c.body, c.contype, c.conaffinity);
+        for (auto& sp : m.spheres) side_mask(sp.body, sp.contype, sp.conaffinity);
+        const Params p0{};
+        // the cabinet, held in place by its joint's limits; the drawers on it
+        const int cab = add_slide_body(m, "cabinet", -1, {1, 0, 0}, {p0.cab[0], p0.cab[1], p0.cab[2]}, 3.0f,
+                                       {0.085f, 0.1f, 0.105f}, -1e-4f, 1e-4f);
+        // collide: false for the parts nothing can reach (the cabinet's back, bottom and shelf;
+        // the inside of drawer 2, which stays closed): drawn only, out of the solver
+        auto solid = [&](int body, const BoxDef& d, const float* rgb, bool collide = true) {
+            RobotModel::Box bx{body, {d.c[0], d.c[1], d.c[2]}, quat_identity(), {d.h[0], d.h[1], d.h[2]}};
+            bx.drawn = true;  // viewers draw the boxes (no mesh for the cabinet yet)
+            bx.contype = collide ? 8 : 0, bx.conaffinity = collide ? 2 | 4 | 16 : 0;
+            for (int i = 0; i < 3; ++i) bx.rgb[i] = rgb[i];
+            m.boxes.push_back(bx);
+        };
+        const float wood[3] = {0.72f, 0.56f, 0.38f}, front[3] = {0.80f, 0.66f, 0.47f}, inside[3] = {0.62f, 0.48f, 0.32f},
+                    bar[3] = {0.25f, 0.25f, 0.27f};
+        for (int k = 0; k < kCabBoxes; ++k) solid(cab, cabinet_box(k), wood, k == 0 || k == 1 || k == 5);  // walls, top
+        for (int d = 0; d < kDrawers; ++d) {
+            const int b = add_slide_body(m, d == 0 ? "drawer1" : "drawer2", cab, {-1, 0, 0}, {0, 0, 0}, 0.4f,
+                                         {0.08f, 0.1f, 0.05f}, 0.0f, p0.open_max);
+            for (int k = 0; k < kDrawerBoxes; ++k)
+                solid(b, drawer_box(d, k), k == 0 ? front : (k == 5 ? bar : inside), d == 0 || k == 0 || k == 5);
+        }
+        // the markers: a collision box each (not drawn) and two drawn boxes (body, cap)
+        const float body_rgb[kMarkers][3] = {{0.95f, 0.95f, 0.93f}, {0.06f, 0.06f, 0.07f}};
+        const float cap_rgb[kMarkers][3] = {{0.1f, 0.3f, 0.9f}, {0.85f, 0.1f, 0.1f}};
+        for (int k = 0; k < kMarkers; ++k) {
+            const int b = add_free_box(m, k == kBlue ? "marker_blue" : "marker_red",
+                                       {kMarkerHalfX, kMarkerHalfYZ, kMarkerHalfYZ}, 0.02f);
+            RobotModel::Box& col = m.boxes.back();
+            col.drawn = false;
+            col.contype = 1 | 16, col.conaffinity = 1;
+            const float body_len = 0.095f, cap_len = 0.04f;
+            RobotModel::Box vb{b, {-kMarkerHalfX + 0.5f * body_len, 0, 0}, quat_identity(),
+                               {0.5f * body_len, kMarkerHalfYZ, kMarkerHalfYZ}};
+            vb.contype = 0, vb.conaffinity = 0;
+            for (int i = 0; i < 3; ++i) vb.rgb[i] = body_rgb[k][i];
+            m.boxes.push_back(vb);
+            RobotModel::Box vc{b, {kMarkerHalfX - 0.5f * cap_len, 0, 0}, quat_identity(), {0.5f * cap_len, 0.0095f, 0.0095f}};
+            vc.contype = 0, vc.conaffinity = 0;
+            for (int i = 0; i < 3; ++i) vc.rgb[i] = cap_rgb[k][i];
+            m.boxes.push_back(vc);
+        }
+        m.validate();
+        m.dof_armature.assign(size_t(m.nv), 0.0f);
+        m.dof_damping.assign(size_t(m.nv), 0.0f);
+        const float arm[kJoints] = {0.016f, 0.016f, 0.030f, 0.030f, 0.002f, 0.002f, 0.002f, 0.002f, 0.002f};
+        const float damp[kJoints] = {1.0f, 1.0f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.6f, 0.6f};
+        for (int s = 0; s < kSides; ++s) {
+            const std::vector<int> j = joint_bodies(m, s);
+            for (int k = 0; k < kJoints; ++k) {
+                m.dof_armature[size_t(m.dadr[j[k]])] = arm[k];
+                m.dof_damping[size_t(m.dadr[j[k]])] = damp[k];
+            }
+        }
+        m.dof_armature[size_t(m.dadr[cab])] = 1.0f, m.dof_damping[size_t(m.dadr[cab])] = 500.0f;
+        for (int d = 0; d < kDrawers; ++d) {
+            const int b = m.body_index(d == 0 ? "drawer1" : "drawer2");
+            m.dof_armature[size_t(m.dadr[b])] = 0.05f, m.dof_damping[size_t(m.dadr[b])] = 3.0f;
+        }
+        m.visuals.push_back({{0.55f, 0.0f, -1.015f}, {0.75f, 0.6f, 0.01f}, {0.42f, 0.43f, 0.45f}, -1});  // room floor
+        m.name = "openarm_cell";  // viewers draw the arms and the cell with openarm_cell.cmesh
+        m.view_target = {0.42f, 0.05f, 0.10f};
+        m.view_distance = 1.2f, m.view_yaw = 0.0f, m.view_pitch = 0.55f;
+    }
+    static Params make_params(const RobotModel& m) {
+        Params p;
+        if (m.nq > kMaxQ) throw std::runtime_error("openarm_drawer: nq too large");
+        for (int s = 0; s < kSides; ++s) {
+            const std::vector<int> j = joint_bodies(m, s);
+            for (int k = 0; k < kJoints; ++k) p.q[s][k] = m.qadr[j[k]], p.d[s][k] = m.dadr[j[k]];
+            for (int k = 0; k < kArm; ++k) {
+                const int b = j[size_t(k)];
+                const float lo = m.joint_lower[size_t(b)], hi = m.joint_upper[size_t(b)];
+                const float mid = 0.5f * (lo + hi), half = 0.5f * (hi - lo) * p.limit_soft;
+                p.lim_lo[s][k] = m.joint_limited[size_t(b)] ? mid - half : -1e9f;
+                p.lim_hi[s][k] = m.joint_limited[size_t(b)] ? mid + half : 1e9f;
+            }
+        }
+        p.hand = m.body_index("openarm_left_ee_base_link");
+        p.hand_r = m.body_index("openarm_right_ee_base_link");
+        if (p.hand < 0 || p.hand_r < 0) throw std::runtime_error("openarm_drawer: needs both ee_base_links");
+        p.cab_body = m.body_index("cabinet");
+        if (p.cab_body < 0) throw std::runtime_error("openarm_drawer: needs the cabinet (edit_model)");
+        p.cab_q = m.qadr[p.cab_body];
+        for (int d = 0; d < kDrawers; ++d) {
+            const int b = m.body_index(d == 0 ? "drawer1" : "drawer2");
+            if (b < 0) throw std::runtime_error("openarm_drawer: needs drawer1 and drawer2 (edit_model)");
+            p.drawer_body[d] = b, p.drawer_q[d] = m.qadr[b], p.drawer_d[d] = m.dadr[b];
+        }
+        for (int k = 0; k < kMarkers; ++k) {
+            const int b = m.body_index(k == kBlue ? "marker_blue" : "marker_red");
+            if (b < 0) throw std::runtime_error("openarm_drawer: needs the markers (edit_model)");
+            p.marker_body[k] = b, p.marker_q[k] = m.qadr[b], p.marker_d[k] = m.dadr[b];
+        }
+        // start posture: IK from the cell's home joints to home_goal
+        const std::vector<int> armj = joint_bodies(m, 0);
+        const float home[kArm] = {0.0f, 0.0f, 0.0f, 1.5707963f, 0.0f, 0.0f, 0.0f};
+        std::vector<float> q(size_t(m.nq), 0.0f);
+        for (int b = 0; b < m.nbody(); ++b)
+            if (m.jtype[b] == kJointFree) q[size_t(m.qadr[b] + 3)] = 1.0f;
+        for (int k = 0; k < kArm; ++k) q[size_t(p.q[0][k])] = home[k];
+        Fk f;
+        forward_kinematics(m.view(), q.data(), f.w);
+        const Vec3 h0{p.home_goal[0], p.home_goal[1], p.home_goal[2]};
+        p.ik = make_ik_joints(m, std::vector<int>(armj.begin(), armj.begin() + kArm),
+                              std::vector<float>(home, home + kArm));
+        for (int it = 0; it < 200; ++it) ik_to(p, m.view(), h0, p.turn0, 1, q.data(), f, true, p.pick_down[0]);
+        for (int it = 0; it < 50; ++it) ik_to(p, m.view(), h0, p.turn0, 1, q.data(), f, false, p.pick_down[0]);
+        for (int k = 0; k < kArm; ++k) p.start[k] = q[size_t(p.q[0][k])];
+        forward_kinematics(m.view(), q.data(), f.w);
+        const Vec3 hs = tcp_pos(p, f);
+        p.home_tcp[0] = hs.x, p.home_tcp[1] = hs.y, p.home_tcp[2] = hs.z;
+        p.start[7] = p.start[8] = p.finger_open;
+        // the IK's rest posture: the arm at work_goal (in front, low), not the start: a pull to
+        // the start posture would cut the arms' reach toward the cabinet and across the middle
+        for (int it = 0; it < 200; ++it)
+            ik_to(p, m.view(), Vec3{p.work_goal[0], p.work_goal[1], p.work_goal[2]}, turn_pref(p, p.work_goal[0], p.work_goal[1]), 1,
+                  q.data(), f, true, p.pick_down[0]);
+        std::vector<float> rest(static_cast<size_t>(kArm));
+        for (int k = 0; k < kArm; ++k) rest[size_t(k)] = q[size_t(p.q[0][k])];
+        p.ik = make_ik_joints(m, std::vector<int>(armj.begin(), armj.begin() + kArm), rest);
+        int np[kSides] = {0, 0};
+        for (const auto& sp : m.spheres) {
+            const std::string& n = m.body_name[size_t(sp.body)];
+            const int s = n.find("openarm_left") != std::string::npos ? 0 : 1;
+            if (np[s] == kPads) throw std::runtime_error("openarm_drawer: expected 6 pads per hand");
+            const int k = np[s]++;
+            p.pad_body[s][k] = sp.body;
+            p.pad_side[s][k] = n.find("inner") != std::string::npos ? 0 : 1;
+            p.pad_pos[s][k][0] = sp.pos.x, p.pad_pos[s][k][1] = sp.pos.y, p.pad_pos[s][k][2] = sp.pos.z;
+            p.pad_r[s][k] = sp.radius;
+        }
+        if (np[0] != kPads || np[1] != kPads) throw std::runtime_error("openarm_drawer: expected 6 pads per hand");
+        for (const auto& c : m.capsules) {
+            const std::string& n = m.body_name[size_t(c.body)];
+            const int s = n.find("openarm_left") != std::string::npos ? 0 : (n.find("openarm_right") != std::string::npos ? 1 : -1);
+            bool moves = false;
+            for (int b = c.body; b >= 0; b = m.parent[size_t(b)]) moves = moves || m.jtype[size_t(b)] != kJointFixed;
+            if (s < 0 || !moves) continue;
+            if (p.ncap == kMaxCaps) throw std::runtime_error("openarm_drawer: too many capsules");
+            const int k = p.ncap++;
+            const Vec3 ax = rotate(c.rot, Vec3{0, 0, 1});
+            p.cap_body[k] = c.body, p.cap_side[k] = s;
+            p.cap_pos[k][0] = c.pos.x, p.cap_pos[k][1] = c.pos.y, p.cap_pos[k][2] = c.pos.z;
+            p.cap_axis[k][0] = ax.x, p.cap_axis[k][1] = ax.y, p.cap_axis[k][2] = ax.z;
+            p.cap_r[k] = c.radius, p.cap_hl[k] = c.half_length;
+        }
+        return p;
+    }
+    static Actuators make_actuators(const RobotModel& m) {
+        Actuators a;
+        const float kp[kJoints] = {230, 230, 190, 190, 30, 30, 30, 10, 10};
+        const float kv[kJoints] = {2.7f, 2.7f, 2.2f, 2.2f, 1.5f, 1.5f, 1.5f, 0.2f, 0.2f};
+        for (int s = 0; s < kSides; ++s) {
+            const std::vector<int> j = joint_bodies(m, s);
+            for (int k = 0; k < kJoints; ++k) a.add_position(m, m.joint_name[size_t(j[k])], kp[k], kv[k], 0.0f, 0.0f);
+        }
+        return a;
+    }
+    static void setup_constraints(ConstraintModel& c) {
+        c.opt.impratio = 10.0f;
+        c.add_ground();
+    }
+
+    // ---- cameras (host): openarm_handover's four: 0 head, 1 left wrist, 2 ceiling, 3 right wrist
+    struct Camera {
+        Vec3 eye, target, up;
+        float fovy;
+    };
+    static constexpr int kCameras = 4;
+    static void cameras(const Params& p, const ModelView& m, const float* qpos, DynamicsWork& w, Camera* out) {
+        const float deg = 0.01745329f;
+        out[0] = Camera{{0.223f, 0.0315f, 0.445f}, Vec3{0.223f, 0.0315f, 0.445f} + Vec3{0.46947f, 0.0f, -0.88295f},
+                        {0.88295f, 0.0f, 0.46947f}, 82.0f * deg};
+        out[2] = Camera{{0.245f, 0.0f, 0.795f}, {0.245f, 0.0f, -0.205f}, {1.0f, 0.0f, 0.0f}, 92.0f * deg};
+        forward_kinematics(m, qpos, w);
+        auto wrist = [&](int body, float side) {
+            const Vec3 h = load3(w.xpos + 3 * body);
+            const Mat3 R = quat_to_mat3(load_quat(w.xquat + 4 * body));
+            const Vec3 eye = h + R * Vec3{0.023f, side * 0.0182f, -0.10236f};
+            return Camera{eye, eye + R * Vec3{-0.22495f, -side * 0.34918f, -0.90965f},
+                          R * Vec3{0.97437f, -side * 0.08062f, -0.21001f}, 92.0f * deg};
+        };
+        out[1] = wrist(p.hand, 1.0f);
+        out[3] = wrist(p.hand_r, -1.0f);
+    }
+
+    // ---- per env: openarm_handover's arm-frame helpers ----
+    struct Fk {
+        float xpos[3 * kMaxBodies], xquat[4 * kMaxBodies];
+        SpatialVec S[kMaxDofs];
+        DynamicsWork w{xpos, xquat, S, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    };
+    FORGE_HD static float ms(int side) { return side == 0 ? 1.0f : -1.0f; }
+    FORGE_HD static Vec3 mirror(int side, Vec3 v) { return Vec3{v.x, ms(side) * v.y, v.z}; }
+    FORGE_HD static Vec3 tcp_vec(const Params& p) { return Vec3{p.tcp[0], p.tcp[1], p.tcp[2]}; }
+    FORGE_HD static Vec3 axis_for_turn(float t) { return Vec3{-sinf(t), cosf(t), 0.0f}; }
+    FORGE_HD static Vec3 dir_for_turn(float t) { return Vec3{cosf(t), sinf(t), 0.0f}; }  // pointing, level
+    FORGE_HD static Vec3 approach_for_turn(const Params& p, float t, float z, float down0) {
+        float s = fminf(fmaxf((z - p.approach_z_lo) / (p.approach_z_hi - p.approach_z_lo), 0.0f), 1.0f);
+        s = s * s * (3.0f - 2.0f * s);
+        const float down = (1.0f - s) * down0;
+        const float c = cosf(down);
+        return Vec3{c * cosf(t), c * sinf(t), -sinf(down)};
+    }
+    FORGE_HD static float wrap_pi(float a) {
+        while (a > 3.14159265f) a -= 6.2831853f;
+        while (a < -3.14159265f) a += 6.2831853f;
+        return a;
+    }
+    FORGE_HD static Vec3 tcp_pos(const Params& p, const Fk& f) {
+        return load3(f.xpos + 3 * p.hand) + rotate(load_quat(f.xquat + 4 * p.hand), tcp_vec(p));
+    }
+    FORGE_HD static float hand_turn(const Params& p, const Fk& f) {
+        const Vec3 a = rotate(load_quat(f.xquat + 4 * p.hand), Vec3{0, 1, 0});
+        const float t = atan2f(-a.x, a.y);
+        return p.turn0 + wrap_pi(t - p.turn0);
+    }
+    FORGE_HD static void arm_qpos(const Params& p, const EnvView& v, int e, int s, bool plan, float* qa) {
+        const float* q = v.qpos(e);
+        for (int i = 0; i < v.model.nq; ++i) qa[i] = q[i];
+        const float* ctrl = v.ctrl + size_t(e) * v.nu;
+        for (int k = 0; k < kJoints; ++k) {
+            const float x = plan && k < kArm ? ctrl[s * kJoints + k] : q[p.q[s][k]];
+            qa[p.q[0][k]] = s == 0 ? x : p.sgn[k] * x;
+        }
+    }
+    FORGE_HD static Vec3 marker_pos(const Params& p, const EnvView& v, int e, int k) {
+        return load3(v.qpos(e) + p.marker_q[k]);
+    }
+    FORGE_HD static Quat marker_quat(const Params& p, const EnvView& v, int e, int k) {
+        return normalize(load_quat_wxyz(v.qpos(e) + p.marker_q[k] + 3));
+    }
+    FORGE_HD static Vec3 marker_axis(const Params& p, const EnvView& v, int e, int k) {  // world: the long side
+        return rotate(marker_quat(p, v, e, k), Vec3{1, 0, 0});
+    }
+    FORGE_HD static float marker_yaw(const Params& p, const EnvView& v, int e, int k) {
+        const Vec3 a = marker_axis(p, v, e, k);
+        return atan2f(a.y, a.x);
+    }
+    FORGE_HD static float drawer_open(const Params& p, const EnvView& v, int e, int d) {
+        return v.qpos(e)[p.drawer_q[d]];
+    }
+    FORGE_HD static Vec3 cab_origin(const Params& p, const EnvView& v, int e) {
+        return Vec3{p.cab[0] + v.qpos(e)[p.cab_q], p.cab[1], p.cab[2]};
+    }
+    // a point of drawer d's frame in the world (the drawer pulled out by its opening)
+    FORGE_HD static Vec3 drawer_point(const Params& p, const EnvView& v, int e, int d, Vec3 local) {
+        return cab_origin(p, v, e) + Vec3{local.x - drawer_open(p, v, e, d), local.y, local.z};
+    }
+    FORGE_HD static Vec3 handle_point(const Params& p, const EnvView& v, int e, int d) {  // the bar's middle
+        const BoxDef b = drawer_box(d, 5);
+        return drawer_point(p, v, e, d, Vec3{b.c[0], b.c[1], b.c[2]});
+    }
+    // where the expert puts the blue marker (world, its center): drawer 1's open part
+    FORGE_HD static Vec3 place_point(const Params& p, const EnvView& v, int e) {
+        return drawer_point(p, v, e, 0, Vec3{p.place_x, p.place_y, floor_top(0) + kMarkerHalfYZ});
+    }
+    FORGE_HD static float opening(const Params& p, const EnvView& v, int e, int s) {
+        return ms(s) * 0.5f * (v.qpos(e)[p.q[s][7]] + v.qpos(e)[p.q[s][8]]);
+    }
+    FORGE_HD static Vec3 clamp_ws(const Params& p, Vec3 t) {
+        t.x = fminf(fmaxf(t.x, p.box_lo[0]), p.box_hi[0]);
+        t.y = fminf(fmaxf(t.y, p.box_lo[1]), p.box_hi[1]);
+        t.z = fminf(fmaxf(t.z, p.box_lo[2]), p.box_hi[2]);
+        return t;
+    }
+    FORGE_HD static float turn_pref(const Params& p, float x, float y) {
+        return p.turn_c[0] + p.turn_c[1] * x + p.turn_c[2] * y;
+    }
+    FORGE_HD static float clamp_turn(const Params& p, float x, float y, float t) {
+        const float c = turn_pref(p, x, y);
+        return fminf(fmaxf(t, c - p.max_turn), c + p.max_turn);
+    }
+    FORGE_HD static bool in_area(const Params& p, float x, float y) {  // arm frame
+        if (x < p.area_x[0] || x > p.area_x[1] || y < p.area_y[0] || y > p.area_y[1]) return false;
+        if (x < p.hole_x && y > p.hole_y[0] && y < p.hole_y[1]) return false;
+        return !(x > p.corner_x && y < p.corner_y);
+    }
+    FORGE_HD static void ik_to(const Params& p, const ModelView& m, Vec3 t, float turn, int steps, float* qa, Fk& f,
+                               bool pull_all = false, float down0 = 1.5707963f, const Vec3* level = nullptr) {
+        IkOptions o;
+        IkResult r;
+        for (int k = 0; k < steps; ++k) {
+            const bool pull = pull_all || k == 0 || k < steps - 2;
+            o.posture_gain = pull ? p.posture_gain : 0.0f;
+            forward_kinematics(m, qa, f.w);
+            ik_step_axis(m, f.w, p.hand, tcp_vec(p), t, Vec3{0, 1, 0}, axis_for_turn(turn), Vec3{0, 0, -1},
+                         level ? *level : approach_for_turn(p, turn, t.z, down0),
+                         pull || level ? p.upright_gain : 0.0f, p.ik, qa, o, r);
+        }
+    }
+    FORGE_HD static void hand_state(const Params& p, const EnvView& v, int e, int s, bool plan, Vec3& h, float& turn) {
+        float qa[kMaxQ];
+        arm_qpos(p, v, e, s, plan, qa);
+        Fk f;
+        forward_kinematics(v.model, qa, f.w);
+        h = mirror(s, tcp_pos(p, f));
+        turn = ms(s) * hand_turn(p, f);
+    }
+    FORGE_HD static Vec3 home_of(const Params& p, int s) {
+        return mirror(s, Vec3{p.home_tcp[0], p.home_tcp[1], p.home_tcp[2]});
+    }
+
+    // Hand s holds marker k (fingers in the holding range, the marker between the pads):
+    // the expert's test (the pads' contacts lag the closing fingers).
+    FORGE_HD static bool holding(const Params& p, const EnvView& v, int e, int s, int k) {
+        const float op = opening(p, v, e, s);
+        if (op < p.exp_hold_lo || op > p.exp_hold_hi) return false;
+        float qa[kMaxQ];
+        arm_qpos(p, v, e, s, false, qa);
+        Fk fm;
+        forward_kinematics(v.model, qa, fm.w);
+        // the fingers stopped on something (an empty hand closes to 0) and the marker is near the TCP
+        return length(mirror(s, marker_pos(p, v, e, k)) - tcp_pos(p, fm)) < p.exp_hold_dist;
+    }
+    // Holding a marker, the pointing that keeps it level (openarm_handover's rule: the
+    // planned pointing turned by the marker's tilt). Arm frame. False otherwise.
+    FORGE_HD static bool level_pointing(const Params& p, const EnvView& v, int e, int s, const Fk& fp, Vec3& out) {
+        int k = -1;
+        for (int m = 0; m < kMarkers && k < 0; ++m)
+            if (holding(p, v, e, s, m)) k = m;
+        if (k < 0) return false;
+        const Vec3 pt = rotate(load_quat(fp.xquat + 4 * p.hand), Vec3{0, 0, -1});
+        const Mat3 R = quat_to_mat3(marker_quat(p, v, e, k));
+        Vec3 u = mirror(s, col(R, 1));
+        {
+            const Vec3 c = mirror(s, col(R, 2));
+            if (fabsf(c.z) > fabsf(u.z)) u = c;
+        }
+        if (u.z < 0.0f) u = u * -1.0f;
+        const Vec3 ax = cross(u, Vec3{0, 0, 1});
+        const float sn = length(ax), cs = u.z;
+        if (sn < 1e-6f) {
+            out = pt;
+            return true;
+        }
+        const Vec3 kk = ax / sn;
+        out = pt * cs + cross(kk, pt) * sn + kk * (dot(kk, pt) * (1.0f - cs));
+        return true;
+    }
+
+    FORGE_HD static void apply_action(const Params& p, const EnvView& v, int e, const float* a) {
+        float* ctrl = v.ctrl + size_t(e) * v.nu;
+        for (int s = 0; s < kSides; ++s) {
+            const float* as = a + 5 * s;
+            float qa[kMaxQ];
+            arm_qpos(p, v, e, s, true, qa);
+            Fk f;
+            forward_kinematics(v.model, qa, f.w);
+            const Vec3 h = tcp_pos(p, f);
+            float m[4];
+            for (int k = 0; k < 4; ++k) m[k] = fminf(fmaxf(as[k], -p.max_speed), p.max_speed);
+            const Vec3 t = clamp_ws(p, Vec3{h.x + p.move * m[0], h.y + p.move * ms(s) * m[1], h.z + p.move * m[2]});
+            const float turn = clamp_turn(p, t.x, t.y, hand_turn(p, f) + p.turn * ms(s) * m[3]);
+            Vec3 level;
+            const bool hold = p.keep_level && level_pointing(p, v, e, s, f, level);
+            ik_to(p, v.model, t, turn, p.ik_steps, qa, f, false, p.pick_down[s], hold ? &level : nullptr);
+            for (int k = 0; k < kArm; ++k) ctrl[s * kJoints + k] = s == 0 ? qa[p.q[0][k]] : p.sgn[k] * qa[p.q[0][k]];
+            const float g = fminf(fmaxf(as[4], -1.0f), 1.0f);
+            ctrl[s * kJoints + 7] = ctrl[s * kJoints + 8] = ms(s) * p.finger_open * 0.5f * (1.0f - g);
+        }
+        Fk f;
+        forward_kinematics(v.model, v.qpos(e), f.w);
+        gravity_torques(v.model, f.w, 0, v.tau(e));
+        if (v.task_state)
+            for (int s = 0; s < kSides; ++s)
+                for (int k = 0; k < kArm; ++k) v.task_state[size_t(e) * kTaskState + s * kArm + k] = v.qvel(e)[p.d[s][k]];
+    }
+
+    FORGE_HD static void observe(const Params& p, const EnvView& v, int e, float* o) {
+        const float* q = v.qpos(e);
+        const float* qd = v.qvel(e);
+        for (int s = 0; s < kSides; ++s)
+            for (int k = 0; k < kJoints; ++k) {
+                o[s * kJoints + k] = q[p.q[s][k]];
+                o[18 + s * kJoints + k] = qd[p.d[s][k]];
+            }
+        for (int s = 0; s < kSides; ++s) {
+            Vec3 h;
+            float turn;
+            hand_state(p, v, e, s, false, h, turn);
+            float* os = o + 36 + 6 * s;
+            os[0] = h.x, os[1] = h.y, os[2] = h.z;
+            os[3] = sinf(turn), os[4] = cosf(turn);
+            os[5] = opening(p, v, e, s);
+        }
+        for (int k = 0; k < kMarkers; ++k) {
+            const Vec3 x = marker_pos(p, v, e, k);
+            Quat mq = marker_quat(p, v, e, k);
+            if (mq.w < 0.0f) mq = Quat{-mq.x, -mq.y, -mq.z, -mq.w};
+            float* om = o + kObsMarker + 7 * k;
+            om[0] = x.x, om[1] = x.y, om[2] = x.z;
+            om[3] = mq.w, om[4] = mq.x, om[5] = mq.y, om[6] = mq.z;
+        }
+        for (int d = 0; d < kDrawers; ++d) o[kObsDrawer + d] = drawer_open(p, v, e, d);
+        for (int k = 0; k < kActDim; ++k) o[kObsLast + k] = v.last_action[size_t(e) * kActDim + k];
+    }
+
+    // hand s (world FK of the real qpos in f) holds marker k: pads of both fingers touch it
+    FORGE_HD static bool grasped(const Params& p, const EnvView& v, int e, const Fk& f, int s, int k) {
+        const Vec3 x = marker_pos(p, v, e, k);
+        const Mat3 R = quat_to_mat3(marker_quat(p, v, e, k));
+        bool side[2] = {false, false};
+        for (int i = 0; i < kPads; ++i) {
+            const int b = p.pad_body[s][i];
+            const Vec3 sc = load3(f.xpos + 3 * b) + rotate(load_quat(f.xquat + 4 * b),
+                                                            Vec3{p.pad_pos[s][i][0], p.pad_pos[s][i][1], p.pad_pos[s][i][2]});
+            float dist;
+            Vec3 n;
+            if (sphere_box(sc, p.pad_r[s][i] + p.touch, x, R, Vec3{kMarkerHalfX, kMarkerHalfYZ, kMarkerHalfYZ}, dist, n))
+                side[p.pad_side[s][i]] = true;
+        }
+        return side[0] && side[1];
+    }
+    // Marker k resting inside drawer d (its center within the drawer's walls, low on the
+    // floor, the long side level), held by neither hand.
+    FORGE_HD static bool in_drawer(const Params& p, const EnvView& v, int e, const Fk& f, int k, int d) {
+        const Vec3 x = marker_pos(p, v, e, k);
+        const Vec3 o = drawer_point(p, v, e, d, Vec3{0, 0, 0});
+        const Vec3 l = x - o;  // drawer frame (it does not turn)
+        const float m = kMarkerHalfYZ + p.inside_margin;
+        if (l.x < kInsideX0 + m || l.x > kInsideX1 - m || fabsf(l.y) > kInsideY - m) return false;
+        if (l.z < floor_top(d) || l.z > floor_top(d) + 0.035f) return false;
+        return !grasped(p, v, e, f, 0, k) && !grasped(p, v, e, f, 1, k);
+    }
+    FORGE_HD static bool hand_home(const Params& p, const EnvView& v, int e, int s) {
+        Vec3 h;
+        float turn;
+        hand_state(p, v, e, s, false, h, turn);
+        return opening(p, v, e, s) > p.finger_open - 0.1f && length(h - home_of(p, s)) < p.done_dist;
+    }
+    FORGE_HD static bool done(const Params& p, const EnvView& v, int e, const Fk& f) {
+        return drawer_open(p, v, e, 0) < p.closed_ok && drawer_open(p, v, e, 1) < p.closed_other &&
+               in_drawer(p, v, e, f, kBlue, 0) && !in_drawer(p, v, e, f, kRed, 0) && hand_home(p, v, e, 0) &&
+               hand_home(p, v, e, 1);
+    }
+    // The stage of a state (header). f: forward kinematics of the env's qpos.
+    FORGE_HD static int stage(const Params& p, const EnvView& v, int e, const Fk& f) {
+        if (done(p, v, e, f)) return kDone;
+        const bool in = in_drawer(p, v, e, f, kBlue, 0);
+        if (in) return drawer_open(p, v, e, 0) < p.closed_ok ? kClosed : kInDrawer;
+        if (grasped(p, v, e, f, 1, kBlue)) return kHeld;
+        return drawer_open(p, v, e, 0) >= p.open_ok ? kOpened : kStart;
+    }
+    // the highest stage of the env's episode so far (task_state; -1 without it)
+    FORGE_HD static int max_stage(const EnvView& v, int e) {
+        return v.task_state ? int(v.task_state[size_t(e) * kTaskState + kStageSlot]) : -1;
+    }
+    FORGE_HD static bool failed(const Params& p, const EnvView& v, int e) {
+        Fk f;
+        forward_kinematics(v.model, v.qpos(e), f.w);
+        return done(p, v, e, f);
+    }
+    FORGE_HD static bool success(const Params& p, const EnvView& v, int e) { return failed(p, v, e); }
+
+    // ---- reward ----
+    static constexpr int kRewardTerms = 10;
+    static const char* reward_term_name(int k) {
+        static const char* const n[kRewardTerms] = {"success", "wrong",    "joint_limits", "arms",        "table",
+                                                    "push",    "approach", "jerk",         "action_rate", "progress"};
+        return n[k];
+    }
+    FORGE_HD static float potential(const Params& p, const EnvView& v, int e, const Fk& f) {
+        Vec3 h[kSides];
+        for (int s = 0; s < kSides; ++s) {
+            float turn;
+            hand_state(p, v, e, s, false, h[s], turn);
+        }
+        const float q1 = fminf(fmaxf(drawer_open(p, v, e, 0) / p.open_goal, 0.0f), 1.0f);
+        const float dh = length(h[0] - handle_point(p, v, e, 0));
+        const float reach_handle = p.phi_reach * (1.0f - tanhf(dh / p.phi_reach_dist));
+        if (in_drawer(p, v, e, f, kBlue, 0)) {
+            float phi = p.phi_in + p.phi_drawer * (1.0f - q1);
+            if (drawer_open(p, v, e, 0) >= p.closed_ok)
+                phi += reach_handle;
+            else
+                for (int s = 0; s < kSides; ++s)
+                    phi += p.phi_home * (1.0f - tanhf(length(h[s] - home_of(p, s)) / p.phi_home_dist));
+            return phi;
+        }
+        float phi = p.phi_drawer * q1 + (q1 < 1.0f ? reach_handle * (1.0f - q1) : 0.0f);
+        const Vec3 x = marker_pos(p, v, e, kBlue);
+        if (grasped(p, v, e, f, 1, kBlue)) {
+            const float d = length(x - place_point(p, v, e));
+            phi += p.phi_reach + p.phi_grasp + p.phi_carry * (1.0f - tanhf(d / p.phi_carry_far)) +
+                   p.phi_carry * (1.0f - tanhf(d / p.phi_carry_near));
+        } else {
+            phi += p.phi_reach * (1.0f - tanhf(length(x - h[1]) / p.phi_reach_dist));
+        }
+        return phi;
+    }
+    FORGE_HD static float combine_terms(const Params&, const float* t) {
+        float r = 0.0f;
+        for (int k = 0; k < kRewardTerms; ++k) r += t[k];
+        return r;
+    }
+    FORGE_HD static float segment_dist2(Vec3 p1, Vec3 q1, Vec3 p2, Vec3 q2) {
+        float w[4];
+        seg_weights(p1, q1, p2, q2, w);
+        const Vec3 d = (p1 + (q1 - p1) * w[0]) - (p2 + (q2 - p2) * w[1]);
+        return dot(d, d);
+    }
+    FORGE_HD static void capsule_ends(const Params& p, const Fk& f, int k, Vec3& a, Vec3& b) {
+        const int bd = p.cap_body[k];
+        const Quat q = load_quat(f.xquat + 4 * bd);
+        const Vec3 c = load3(f.xpos + 3 * bd) + rotate(q, Vec3{p.cap_pos[k][0], p.cap_pos[k][1], p.cap_pos[k][2]});
+        const Vec3 ax = rotate(q, Vec3{p.cap_axis[k][0], p.cap_axis[k][1], p.cap_axis[k][2]}) * p.cap_hl[k];
+        a = c - ax, b = c + ax;
+    }
+    FORGE_HD static void reward_terms(const Params& p, const EnvView& v, int e, const float* act, float* t) {
+        const float dt = 1.0f / float(kControlHz);
+        const float* q = v.qpos(e);
+        const float* qd = v.qvel(e);
+        Fk f;
+        forward_kinematics(v.model, q, f.w);
+        for (int k = 0; k < kRewardTerms; ++k) t[k] = 0.0f;
+        if (done(p, v, e, f)) t[0] = p.w_success;
+        if (in_drawer(p, v, e, f, kRed, 0)) t[1] = -p.w_wrong * dt;
+        float over = 0.0f;
+        for (int s = 0; s < kSides; ++s)
+            for (int k = 0; k < kArm; ++k) {
+                const float j = q[p.q[s][k]];
+                over += fmaxf(p.lim_lo[s][k] - j, 0.0f) + fmaxf(j - p.lim_hi[s][k], 0.0f);
+            }
+        t[2] = -p.w_limits * over * dt;
+        bool arms = false, table = false;
+        for (int i = 0; i < p.ncap; ++i) {
+            Vec3 a1, b1;
+            capsule_ends(p, f, i, a1, b1);
+            table = table || fminf(a1.z, b1.z) - p.cap_r[i] <= p.table_touch;
+            if (p.cap_side[i] != 0) continue;
+            for (int j = 0; j < p.ncap && !arms; ++j) {
+                if (p.cap_side[j] != 1) continue;
+                Vec3 a2, b2;
+                capsule_ends(p, f, j, a2, b2);
+                const float rr = p.cap_r[i] + p.cap_r[j];
+                arms = segment_dist2(a1, b1, a2, b2) < rr * rr;
+            }
+        }
+        for (int s = 0; s < kSides && !table; ++s)
+            for (int k = 0; k < kPads && !table; ++k) {
+                const int b = p.pad_body[s][k];
+                const Vec3 sc = load3(f.xpos + 3 * b) + rotate(load_quat(f.xquat + 4 * b),
+                                                                Vec3{p.pad_pos[s][k][0], p.pad_pos[s][k][1], p.pad_pos[s][k][2]});
+                table = sc.z - p.pad_r[s][k] <= p.table_touch;
+            }
+        t[3] = arms ? -p.w_arms * dt : 0.0f;
+        t[4] = table ? -p.w_table * dt : 0.0f;
+        for (int k = 0; k < kMarkers; ++k) {
+            const Vec3 x = marker_pos(p, v, e, k);
+            const bool held = grasped(p, v, e, f, 0, k) || grasped(p, v, e, f, 1, k);
+            const float* bv = qd + p.marker_d[k];
+            if (!held && x.z < kMarkerHalfYZ + 0.01f) t[5] -= p.w_push * sqrtf(bv[0] * bv[0] + bv[1] * bv[1]) * dt;
+            for (int s = 0; s < kSides; ++s) {
+                if (grasped(p, v, e, f, s, k)) continue;
+                Vec3 h;
+                float turn;
+                hand_state(p, v, e, s, false, h, turn);
+                if (length(x - h) >= p.approach_dist) continue;
+                const float lead = 0.01f;
+                float qa[kMaxQ];
+                arm_qpos(p, v, e, s, false, qa);
+                for (int j = 0; j < kArm; ++j) qa[p.q[0][j]] += lead * (s == 0 ? 1.0f : p.sgn[j]) * qd[p.d[s][j]];
+                Fk fa;
+                forward_kinematics(v.model, qa, fa.w);
+                const float speed = length(mirror(s, tcp_pos(p, fa)) - h) / lead;
+                t[6] -= p.w_approach * fmaxf(0.0f, speed - p.approach_speed) * dt;
+            }
+        }
+        if (v.task_state) {
+            const float* q0 = v.task_state + size_t(e) * kTaskState;
+            float s2 = 0.0f;
+            for (int s = 0; s < kSides; ++s)
+                for (int k = 0; k < kArm; ++k) {
+                    const float acc = (qd[p.d[s][k]] - q0[s * kArm + k]) / dt;
+                    s2 += acc * acc;
+                }
+            t[7] = -p.w_jerk * s2 * dt;
+        }
+        const float* prev = v.prev_action + size_t(e) * kActDim;
+        float r2 = 0.0f;
+        for (int s = 0; s < kSides; ++s)
+            for (int k = 0; k < 4; ++k) r2 += (act[5 * s + k] - prev[5 * s + k]) * (act[5 * s + k] - prev[5 * s + k]);
+        t[8] = -p.w_rate * r2 * dt;
+        if (v.task_state) {
+            float* ts = v.task_state + size_t(e) * kTaskState;
+            if (p.w_progress != 0.0f) {
+                const float phi = potential(p, v, e, f);
+                t[9] = p.w_progress * (phi - ts[kPhiSlot]);
+                ts[kPhiSlot] = phi;
+            }
+            ts[kStageSlot] = fmaxf(ts[kStageSlot], float(stage(p, v, e, f)));
+        }
+    }
+    FORGE_HD static float reward(const Params& p, const EnvView& v, int e, const float* a) {
+        float t[kRewardTerms];
+        reward_terms(p, v, e, a, t);
+        return combine_terms(p, t);
+    }
+
+    // ---- reset ----
+    // The two markers' segments (centers c, unit long sides a, half length hl): their
+    // closest points' distance.
+    FORGE_HD static float marker_gap(Vec3 c1, Vec3 a1, Vec3 c2, Vec3 a2) {
+        const float hl = kMarkerHalfX;
+        return sqrtf(segment_dist2(c1 - a1 * hl, c1 + a1 * hl, c2 - a2 * hl, c2 + a2 * hl));
+    }
+    FORGE_HD static void reset(const Params& p, const EnvView& v, int e, Rng& rng) {
+        float* q = v.qpos(e);
+        float* ctrl = v.ctrl + size_t(e) * v.nu;
+        // the markers: in the right arm's area (arm frame: y >= area_y[0]), each long side
+        // along the right hand's pointing at its preferred turn there (+- spawn_yaw), the
+        // two apart by marker_gap or more
+        Vec3 c[kMarkers], ax[kMarkers];
+        for (int k = 0; k < kMarkers; ++k) {
+            c[k] = Vec3{0.40f, k == 0 ? 0.12f : 0.25f, 0.0f};
+            ax[k] = dir_for_turn(turn_pref(p, c[k].x, c[k].y));
+            for (int tries = 0; tries < 128; ++tries) {
+                const float cx = rng.uniform(p.area_x[0], p.area_x[1]);
+                const float cy = rng.uniform(p.area_y[0], p.area_y[1]);
+                const float t = turn_pref(p, cx, cy) + rng.uniform(-p.spawn_yaw, p.spawn_yaw);
+                const Vec3 a = dir_for_turn(t);
+                if (!in_area(p, cx, cy)) continue;
+                if (k == 1 && marker_gap(Vec3{cx, cy, 0}, a, c[0], ax[0]) < p.marker_gap) continue;
+                c[k] = Vec3{cx, cy, 0.0f}, ax[k] = a;
+                break;
+            }
+        }
+        for (int k = 0; k < kMarkers; ++k) {
+            // arm frame -> world: the right arm's mirror (y -> -y); the yaw likewise
+            const float yaw = atan2f(-ax[k].y, ax[k].x);
+            float* mq = q + p.marker_q[k];
+            mq[0] = c[k].x, mq[1] = -c[k].y, mq[2] = kMarkerHalfYZ;
+            mq[3] = cosf(0.5f * yaw), mq[4] = 0.0f, mq[5] = 0.0f, mq[6] = sinf(0.5f * yaw);
+        }
+        q[p.cab_q] = 0.0f;
+        for (int d = 0; d < kDrawers; ++d) q[p.drawer_q[d]] = 0.0f;
+        for (int s = 0; s < kSides; ++s) {
+            for (int k = 0; k < kArm; ++k) {
+                const float j = p.start[k] + rng.uniform(-p.home_joint_noise, p.home_joint_noise);
+                q[p.q[s][k]] = s == 0 ? j : p.sgn[k] * j;
+            }
+            q[p.q[s][7]] = q[p.q[s][8]] = ms(s) * p.finger_open;
+            for (int k = 0; k < kJoints; ++k) ctrl[s * kJoints + k] = q[p.q[s][k]];
+        }
+        if (v.task_state) {
+            float* ts = v.task_state + size_t(e) * kTaskState;
+            Fk f;
+            forward_kinematics(v.model, q, f.w);
+            ts[kPhiSlot] = potential(p, v, e, f);
+            ts[kStageSlot] = 0.0f;
+        }
+        if (!p.randomize) return;
+        if (v.rand_friction) v.rand_friction[e] = rng.uniform(p.friction_lo, p.friction_hi);
+        if (v.rand_body_scale) {
+            float* sc = v.rand_body_scale + size_t(v.model.nbody) * e;
+            for (int b = 0; b < v.model.nbody; ++b) sc[b] = 1.0f;
+            for (int k = 0; k < kMarkers; ++k) sc[p.marker_body[k]] = rng.uniform(p.mass_lo, p.mass_hi);
+        }
+    }
+
+    // ---- expert ----
+    // one axis of the expert's move (openarm_stack's approach())
+    FORGE_HD static float approach(const Params& p, float d, float cap) {
+        if (p.slow_dist <= 0.0f) return fminf(fmaxf(d / p.move, -cap), cap);
+        const float ad = fabsf(d);
+        const float sv = fminf(fmaxf(cap * ad / p.slow_dist, fminf(cap, p.slow_min)), cap);
+        return copysignf(fminf(ad / p.move, sv), d);
+    }
+    // The turn (arm frame) for picking a marker (long-side yaw 'yaw'): closing across the
+    // long side, the one of the two nearest 'pref' (openarm_handover's)
+    FORGE_HD static float grip_turn(const Params& p, float yaw, float pref) {
+        float d = wrap_pi(yaw - pref);
+        d -= 3.14159265f * rintf(d / 3.14159265f);
+        float want = pref + d;
+        while (want > pref + p.max_turn) want -= 3.14159265f;
+        while (want < pref - p.max_turn) want += 3.14159265f;
+        return want;
+    }
+    // finger action for an opening (ctrl = finger_open * (1 - g) / 2)
+    FORGE_HD static float grip_for(const Params& p, float op) { return 1.0f - 2.0f * op / p.finger_open; }
+    // Hand s's planned TCP and turn (arm frame), measured TCP and turn.
+    struct ArmNow {
+        Vec3 h, hm;
+        float plan_turn, turn_m, open;
+    };
+    FORGE_HD static ArmNow arm_now(const Params& p, const EnvView& v, int e, int s) {
+        ArmNow n;
+        float qa[kMaxQ];
+        arm_qpos(p, v, e, s, true, qa);
+        Fk f;
+        forward_kinematics(v.model, qa, f.w);
+        n.h = tcp_pos(p, f), n.plan_turn = hand_turn(p, f);
+        arm_qpos(p, v, e, s, false, qa);
+        forward_kinematics(v.model, qa, f.w);
+        n.hm = tcp_pos(p, f), n.turn_m = hand_turn(p, f);
+        n.open = opening(p, v, e, s);
+        return n;
+    }
+    FORGE_HD static void write_action(const Params& p, int s, const ArmNow& n, Vec3 goal, float turn_goal, float grip,
+                                      float speed, float speed_z, float* a) {
+        a[0] = approach(p, goal.x - n.h.x, speed);
+        a[1] = ms(s) * approach(p, goal.y - n.h.y, speed);
+        a[2] = approach(p, goal.z - n.h.z, speed_z);
+        a[3] = ms(s) * fminf(fmaxf(wrap_pi(turn_goal - n.plan_turn) / p.turn, -speed), speed);
+        a[4] = grip;
+    }
+    // Home (arm frame): let go first (fingers open past 'open_lo'), out of the drawer or
+    // off the handle straight up (to 'up_z' when the hand is low within 'near' of 'by',
+    // arm frame), then up to return_z, over home, down to home.
+    // grip_near: the fingers while lifting out (the left keeps them closed behind the handle:
+    // opening them there pushes the drawer).
+    FORGE_HD static void go_home(const Params& p, int s, const ArmNow& n, float open_lo, Vec3 by, float up_z, float* a,
+                                 float grip_near = -1.0f, float exit_dx = 0.0f, float exit_zone = 0.01f) {
+        const Vec3 home{p.home_tcp[0], p.home_tcp[1], p.home_tcp[2]};
+        Vec3 goal = n.h;
+        float turn_goal = n.plan_turn;
+        const float dhome = sqrtf((n.h.x - home.x) * (n.h.x - home.x) + (n.h.y - home.y) * (n.h.y - home.y));
+        const bool near = fabsf(n.hm.x - by.x) < 0.06f && fabsf(n.hm.y - by.y) < 0.10f && n.hm.z < up_z - 0.01f;
+        float grip = -1.0f;
+        const float want_x = by.x + exit_dx;  // exit_dx != 0: first move along x to here (out from under the handle / the cabinet top)
+        const bool exit_x = exit_dx > 0.0f ? n.hm.x < want_x - 0.003f : n.hm.x > want_x + 0.003f;
+        if (near && exit_dx != 0.0f && exit_x && n.hm.z < by.z + exit_zone)
+            goal = Vec3{n.h.x + (want_x - n.hm.x), n.h.y, n.h.z}, grip = grip_near;
+        else if (near && grip_near > 0.0f)
+            goal = Vec3{n.h.x, n.h.y, up_z}, grip = grip_near;
+        else if (n.open < open_lo)
+            goal = n.h;
+        else if (near)
+            goal = Vec3{n.h.x, n.h.y, up_z};
+        else if (dhome > 0.04f && n.h.z < p.return_z - 0.005f)
+            goal = Vec3{n.h.x, n.h.y, p.return_z};
+        else if (dhome > 0.04f) {
+            goal = Vec3{home.x, home.y, p.return_z};
+            const float tp = turn_pref(p, n.h.x, n.h.y);  // keep a comfortable turn on the way
+            turn_goal = dhome > 0.10f ? fminf(fmaxf(n.plan_turn, tp - 0.4f), tp + 0.4f) : p.turn0;
+        }
+        else
+            goal = home, turn_goal = p.turn0;
+        write_action(p, s, n, goal, turn_goal, grip, p.expert_return_speed, p.expert_return_speed, a);
+    }
+    // The left hand on drawer 1's handle: fingers closed, pointing forward and down, it
+    // hooks the pads behind the bar (between the bar and the drawer front), then slides
+    // the drawer to 'want' (m): pulling the bar to open, pushing the front to close.
+    FORGE_HD static Vec3 hook_point(const Params& p, const EnvView& v, int e) {
+        return handle_point(p, v, e, 0) + Vec3{p.hook_dx, p.hook_dy, p.hook_dz};  // toward the bar's +y end: the fingers clear it
+    }
+    // the left hand's TCP (measured, arm frame = world) behind the bar (between it and
+    // the drawer front), at its height
+    FORGE_HD static bool hooked_at(const Params& p, const EnvView& v, int e, Vec3 hm) {
+        const Vec3 hb = handle_point(p, v, e, 0);
+        const float tol = drawer_open(p, v, e, 0) > 0.005f ? p.hook_tol : 0.004f;  // start the pull only at the right height
+        return hm.x > hb.x - 0.002f && hm.x < hb.x + 0.040f && fabsf(hm.y - hb.y - p.hook_dy) < 0.03f && fabsf(hm.z - hb.z - p.hook_dz) < tol;
+    }
+    FORGE_HD static void drawer_job(const Params& p, const EnvView& v, int e, float want, float* a) {
+        const ArmNow n = arm_now(p, v, e, 0);
+        const Vec3 g = hook_point(p, v, e);
+        const float cur = drawer_open(p, v, e, 0);
+        const float dx = n.hm.x - g.x - p.hook_down_dx, dy = n.hm.y - g.y, dz = n.hm.z - g.z;
+        const float dxy = sqrtf(dx * dx + dy * dy);
+        const float hturn = turn_pref(p, g.x, g.y) + p.hook_turn;  // the hand's natural turn there
+        const float dturn = fabsf(wrap_pi(hturn - n.turn_m));
+        const bool hooked = hooked_at(p, v, e, n.hm);
+        Vec3 goal{g.x + p.hook_down_dx, g.y, g.z + p.handle_hover};
+        float speed = p.expert_speed, sz = p.expert_speed;
+        if (hooked) {
+            // slide the drawer a little past 'want' (the outer rule lets go there); stay once past
+            const bool opening = want > 0.0f;
+            const bool past = opening ? cur >= want : cur <= p.drawer_tol;
+            const float d = (opening ? want + 0.01f : -0.01f) - cur;  // the drawer opens along -x
+            goal = past ? n.h : Vec3{n.h.x - d, g.y, g.z + p.hook_lift};
+            speed = p.expert_pull_speed;
+        } else if ((dxy < p.exp_xy && dturn < p.exp_turn) || (dz < p.handle_hover - 0.01f && dxy < 2.0f * p.exp_xy)) {
+            // down a little toward the drawer front (the lowest pads clear the bar), in at the bottom
+            goal = Vec3{g.x + (fabsf(dz) < 0.008f ? 0.0f : p.hook_down_dx), g.y, g.z};
+            sz = 2.0f * p.expert_land_speed;
+        }
+        write_action(p, 0, n, goal, hturn, 1.0f, speed, sz, a);
+    }
+    // The right hand picks the blue marker at its middle (openarm_handover's pick).
+    FORGE_HD static void pick_job(const Params& p, const EnvView& v, int e, float* a) {
+        const int s = 1;
+        const ArmNow n = arm_now(p, v, e, s);
+        const Vec3 c = mirror(s, marker_pos(p, v, e, kBlue));
+        const float pref = turn_pref(p, c.x, c.y);
+        const Vec3 ax = mirror(s, marker_axis(p, v, e, kBlue));
+        const float want = grip_turn(p, atan2f(ax.y, ax.x), pref);
+        const float grasp_z = fmaxf(c.z, p.grasp_z_min);
+        // the tilted hand's lowest pads (the ones that touch the marker) sit behind the TCP: put
+        // them at the marker's middle, so it does not swing in the grip
+        const Vec3 cg = Vec3{c.x, c.y, c.z} + dir_for_turn(want) * p.pick_shift;
+        const float dxy = sqrtf((cg.x - n.hm.x) * (cg.x - n.hm.x) + (cg.y - n.hm.y) * (cg.y - n.hm.y));
+        const float dturn = fabsf(wrap_pi(want - n.turn_m));
+        const float dz = n.hm.z - grasp_z;
+        Vec3 goal{cg.x, cg.y, grasp_z + p.hover_dz};
+        float w = fminf(fmaxf((p.turn_near_hi - dxy) / (p.turn_near_hi - p.turn_near_lo), 0.0f), 1.0f);
+        w = w * w * (3.0f - 2.0f * w);
+        float turn_goal = pref + w * (want - pref), grip = -1.0f;
+        if (n.open <= p.exp_empty) {  // closed on nothing: up, open
+            goal = Vec3{n.h.x, n.h.y, fmaxf(n.h.z, grasp_z + p.hover_dz)}, turn_goal = n.plan_turn;
+        } else if ((dxy < p.exp_xy && dturn < p.exp_turn && fabsf(dz) < p.exp_z) ||
+                   (n.open < p.finger_open - 0.05f && fabsf(dz) < 2.0f * p.exp_z && dxy < 2.0f * p.exp_xy)) {
+            goal = n.h, grip = 1.0f, turn_goal = n.plan_turn;
+        } else if ((dxy < p.exp_xy && dturn < p.exp_turn) ||
+                   (dz < p.hover_dz - 0.01f && dxy < 2.0f * p.exp_xy && dturn < 2.0f * p.exp_turn)) {
+            goal = Vec3{cg.x, cg.y, grasp_z};
+        }
+        write_action(p, s, n, goal, turn_goal, grip, p.expert_speed, p.expert_speed, a);
+    }
+    // The right hand holding the blue marker: carry it (at carry_z) to the wait point
+    // (beside the drawer) or, 'place', over the place point, down, let go.
+    FORGE_HD static void place_job(const Params& p, const EnvView& v, int e, bool place, float* a) {
+        const int s = 1;
+        const ArmNow n = arm_now(p, v, e, s);
+        const Vec3 c = mirror(s, marker_pos(p, v, e, kBlue));
+        const Vec3 pp = mirror(s, place_point(p, v, e));
+        Vec3 tc = place ? pp : pp + Vec3{0.0f, p.wait_dy, 0.0f};  // arm frame: +y is away from the drawer
+        {
+            // the marker hangs tilted: let go of it so that, once its low end lands and it tips
+            // flat, its middle is at the place point
+            Vec3 ax = mirror(s, marker_axis(p, v, e, kBlue));
+            if (ax.z < 0.0f) ax = ax * -1.0f;  // low end -> high end
+            const float hx = sqrtf(ax.x * ax.x + ax.y * ax.y);
+            if (place && hx > 1e-3f) tc = tc + p.tip_sign * Vec3{ax.x / hx, ax.y / hx, 0.0f} * (kMarkerHalfX * (1.0f - hx));
+        }
+        const Vec3 off = n.hm - c;
+        const float ex = tc.x - c.x, ey = tc.y - c.y, dt = sqrtf(ex * ex + ey * ey);
+        const float carry = p.carry_z;  // the TCP's height while carrying
+        Vec3 goal = n.h;
+        float grip = 1.0f, sz = p.expert_speed, turn_goal = n.plan_turn;
+        const bool lifted = n.hm.z > carry - 0.03f;
+        if (lifted) turn_goal = p.meet_turn;  // turn once up (the marker along y)
+        // near the target: move the planned TCP by the marker's measured error (no steady offset)
+        const Vec3 fine{n.h.x + p.place_gain * ex, n.h.y + p.place_gain * ey, 0.0f};
+        const bool descending = place && !lifted && dt < p.place_drift;
+        // the marker's lowest point (it hangs tilted in the grip)
+        const float low = c.z - kMarkerHalfX * fabsf(marker_axis(p, v, e, kBlue).z) - kMarkerHalfYZ;
+        if (dt > 0.03f && !descending) {
+            goal = lifted ? Vec3{tc.x + off.x, tc.y + off.y, carry} : Vec3{n.h.x, n.h.y, carry};  // up first
+        } else if (!place || (lifted && dt > p.place_xy) || (!lifted && !descending)) {
+            goal = Vec3{fine.x, fine.y, carry};
+        } else if (low > floor_top(0) + p.release_dz) {  // down until the marker's low end nears the floor
+            goal = Vec3{fine.x, fine.y, n.h.z - (low - floor_top(0) - 0.5f * p.release_dz)};
+            sz = low < floor_top(0) + 0.04f ? p.expert_land_speed : p.expert_speed;
+            turn_goal = p.meet_turn;
+        } else {
+            goal = n.h, grip = grip_for(p, p.release_open);
+        }
+        write_action(p, s, n, goal, turn_goal, grip, dt < 0.03f ? p.place_speed : p.carry_speed, fminf(sz, p.carry_speed), a);
+    }
+    FORGE_HD static void expert(const Params& p, const EnvView& v, int e, float* a) {
+        Fk f;
+        forward_kinematics(v.model, v.qpos(e), f.w);
+        const float d1 = drawer_open(p, v, e, 0);
+        const bool in = in_drawer(p, v, e, f, kBlue, 0);
+        const bool hr = holding(p, v, e, 1, kBlue);
+        Vec3 hand[kSides];
+        for (int s = 0; s < kSides; ++s) {
+            float t;
+            hand_state(p, v, e, s, false, hand[s], t);
+        }
+        const bool left_home = length(hand[0] - home_of(p, 0)) < p.clear_home;
+        const Vec3 pp = place_point(p, v, e);
+        const bool right_clear = length(hand[1] - pp) > p.clear_dist && hand[1].z > p.clear_z;
+        // left
+        const Vec3 handle = handle_point(p, v, e, 0);
+        const bool hooked = hooked_at(p, v, e, hand[0]);
+        if (!in && (d1 < p.exp_reopen || (hooked && d1 < p.open_goal - p.open_hyst)))
+            drawer_job(p, v, e, p.open_goal, a);
+        else if (in && d1 > 0.5f * p.closed_ok && right_clear)
+            drawer_job(p, v, e, 0.0f, a);
+        else
+            go_home(p, 0, arm_now(p, v, e, 0), -1.0f, handle, handle.z + p.handle_hover, a, 1.0f, p.hook_dx + p.hook_down_dx);
+        // right
+        const Vec3 blue = marker_pos(p, v, e, kBlue);
+        if (hr)
+            place_job(p, v, e, d1 >= p.exp_place_open && left_home, a + 5);
+        else if (!in && blue.z < kMarkerHalfYZ + 0.01f)
+            pick_job(p, v, e, a + 5);
+        else
+            go_home(p, 1, arm_now(p, v, e, 1), p.release_open - 0.02f, mirror(1, pp), p.carry_z, a + 5, -1.0f, -0.03f, 0.12f);
+    }
+};
+
+}  // namespace forge
