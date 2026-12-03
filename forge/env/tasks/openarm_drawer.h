@@ -12,9 +12,12 @@
 // up to 0.34 m and down to y = -0.20 in the arm frame; the hand points down below 0.22 m
 // (approach_z_lo / hi 0.22 / 0.30); the IK's rest posture (the posture its null space pulls
 // to) is the arm with its TCP low in front (work_goal), not the start posture, so both
-// arms reach the cabinet and across the middle; within 4-10 cm of home it blends to the
-// start posture (gain 0.5), so a hand sent home ends in the start pose. Start (home): the TCP at (0.28, +-0.28,
-// 0.24), behind and above everything.
+// arms reach the cabinet and across the middle; within 3-8 cm of home it blends to the
+// start posture (gain 0.5; the hand's axis and pointing blend to the start pose's too), so
+// a hand sent home ends in the start pose. Start (home): the real robot's start, from the
+// NIATphysicalAI/openarm_marker_drawer_3cam demos (204 episodes; the mean of the left arm
+// and the mirrored right arm): elbow at 1.83 rad, the hand forward and level, the TCP at
+// (0.452, +-0.334, 0.156), 4.5 cm from drawer 1's handle when the drawer is open.
 //
 // The cabinet (the CAD model: 200 x 170 x 210 mm, handles 47 mm out of the drawer fronts;
 // drawn from its STL parts, nothing left out: tools/drawer_to_cmesh.py makes
@@ -189,6 +192,7 @@ struct OpenArmDrawerTask {
         int marker_body[kMarkers] = {}, marker_q[kMarkers] = {}, marker_d[kMarkers] = {};
         float tcp[3] = {-0.00143f, 0.0f, -0.1635f};
         float home_tcp[3] = {};
+        float home_axis[3] = {}, home_point[3] = {};  // the start pose's hand axis (y) and pointing (z), left arm, world
         float turn0 = 0.0f;
         // the scene
         float cab[3] = {0.53f, 0.12f, 0.0f};  // the cabinet frame's origin (world): front face, middle, table
@@ -211,11 +215,14 @@ struct OpenArmDrawerTask {
         bool keep_level = false;  // holding a marker: point the hand so it stays level (openarm_handover's rule)
         float pick_down[2] = {1.0f, 1.25f};
         float approach_z_lo = 0.22f, approach_z_hi = 0.30f;
-        float home_goal[3] = {0.50f, 0.28f, 0.32f};  // home TCP (left arm; the right's is its mirror): beside and above the cabinet, the elbow under the shoulder
+        // start joints (left arm; the right's are sgn x these): the real robot's mean start
+        // in NIATphysicalAI/openarm_marker_drawer_3cam (left 0.303 -0.159 -0.698 1.716 -0.483
+        // -0.009 -0.408, right -0.349 0.117 0.671 1.937 0.300 0.056 0.458; mirrored, averaged)
+        float start_q[7] = {0.326f, -0.138f, -0.6845f, 1.8265f, -0.3915f, -0.0325f, -0.433f};
         float move = 0.02f, turn = 0.1f, finger_open = 0.5f, max_speed = 0.35f;
         int ik_steps = 3;
         float posture_gain = 0.2f, upright_gain = 0.5f;
-        float home_posture_gain = 0.5f, home_near = 0.04f, home_far = 0.10f;  // near home: pull to the start posture
+        float home_posture_gain = 0.5f, home_near = 0.03f, home_far = 0.08f;  // near home: pull to the start posture
         float work_goal[3] = {0.42f, 0.10f, 0.16f};  // the IK's rest posture: the arm's TCP here (left arm frame)
         float home_joint_noise = 0.03f, done_dist = 0.04f, done_joint = 0.10f;  // done: TCP this near home, each arm joint this near (rad) the start
         // reward (openarm_handover's)
@@ -415,24 +422,26 @@ struct OpenArmDrawerTask {
             if (b < 0) throw std::runtime_error("openarm_drawer: needs the markers (edit_model)");
             p.marker_body[k] = b, p.marker_q[k] = m.qadr[b], p.marker_d[k] = m.dadr[b];
         }
-        // start posture: IK from the cell's home joints to home_goal
+        // start posture: the real robot's (start_q); home_tcp, the hand's axis and pointing from it
         const std::vector<int> armj = joint_bodies(m, 0);
         const float home[kArm] = {0.0f, 0.0f, 0.0f, 1.5707963f, 0.0f, 0.0f, 0.0f};
         std::vector<float> q(size_t(m.nq), 0.0f);
         for (int b = 0; b < m.nbody(); ++b)
             if (m.jtype[b] == kJointFree) q[size_t(m.qadr[b] + 3)] = 1.0f;
-        for (int k = 0; k < kArm; ++k) q[size_t(p.q[0][k])] = home[k];
+        for (int k = 0; k < kArm; ++k) q[size_t(p.q[0][k])] = p.start[k] = p.start_q[k];
         Fk f;
-        forward_kinematics(m.view(), q.data(), f.w);
-        const Vec3 h0{p.home_goal[0], p.home_goal[1], p.home_goal[2]};
-        p.ik = make_ik_joints(m, std::vector<int>(armj.begin(), armj.begin() + kArm),
-                              std::vector<float>(home, home + kArm));
-        for (int it = 0; it < 200; ++it) ik_to(p, m.view(), h0, p.turn0, 1, q.data(), f, true, p.pick_down[0]);
-        for (int it = 0; it < 50; ++it) ik_to(p, m.view(), h0, p.turn0, 1, q.data(), f, false, p.pick_down[0]);
-        for (int k = 0; k < kArm; ++k) p.start[k] = q[size_t(p.q[0][k])];
         forward_kinematics(m.view(), q.data(), f.w);
         const Vec3 hs = tcp_pos(p, f);
         p.home_tcp[0] = hs.x, p.home_tcp[1] = hs.y, p.home_tcp[2] = hs.z;
+        {
+            const Mat3 R = quat_to_mat3(load_quat(f.w.xquat + 4 * p.hand));
+            const Vec3 ax = R * Vec3{0, 1, 0}, pt = R * Vec3{0, 0, -1};
+            p.home_axis[0] = ax.x, p.home_axis[1] = ax.y, p.home_axis[2] = ax.z;
+            p.home_point[0] = pt.x, p.home_point[1] = pt.y, p.home_point[2] = pt.z;
+        }
+        p.ik = make_ik_joints(m, std::vector<int>(armj.begin(), armj.begin() + kArm),
+                              std::vector<float>(home, home + kArm));
+        for (int k = 0; k < kArm; ++k) q[size_t(p.q[0][k])] = home[k];
         p.start[7] = p.start[8] = p.finger_open;
         // the IK's rest posture: the arm at work_goal (in front, low), not the start: a pull to
         // the start posture would cut the arms' reach toward the cabinet and across the middle
@@ -615,9 +624,13 @@ struct OpenArmDrawerTask {
             const bool pull = pull_all || k == 0 || k < steps - 2;
             o.posture_gain = pull || home_w > 0.0f ? gain : 0.0f;
             forward_kinematics(m, qa, f.w);
-            ik_step_axis(m, f.w, p.hand, tcp_vec(p), t, Vec3{0, 1, 0}, axis_for_turn(turn), Vec3{0, 0, -1},
-                         level ? *level : approach_for_turn(p, turn, t.z, down0),
-                         pull || level ? p.upright_gain : 0.0f, jt, qa, o, r);
+            // near home the hand's axis and pointing go to the start pose's (home_w 1: exactly
+            // the start joints' targets, so the arm settles in the start pose)
+            const Vec3 ax0 = axis_for_turn(turn), pt0 = level ? *level : approach_for_turn(p, turn, t.z, down0);
+            const Vec3 ax = home_w > 0.0f ? normalize(ax0 + home_w * (Vec3{p.home_axis[0], p.home_axis[1], p.home_axis[2]} - ax0)) : ax0;
+            const Vec3 pt = home_w > 0.0f ? normalize(pt0 + home_w * (Vec3{p.home_point[0], p.home_point[1], p.home_point[2]} - pt0)) : pt0;
+            ik_step_axis(m, f.w, p.hand, tcp_vec(p), t, Vec3{0, 1, 0}, ax, Vec3{0, 0, -1}, pt,
+                         pull || level || home_w > 0.0f ? p.upright_gain : 0.0f, jt, qa, o, r);
         }
     }
     FORGE_HD static void hand_state(const Params& p, const EnvView& v, int e, int s, bool plan, Vec3& h, float& turn) {
