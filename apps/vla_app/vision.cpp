@@ -30,7 +30,7 @@
 // --flow_steps N: Euler steps (default: the model's; RL fine-tuning uses fewer).
 //   ./vla_app --task openarm_handover --vla runs/ho_vla_st_e20.vla --eval_envs 500
 // ACT (Phase 13): --act FILE (act_train_app's checkpoint) on temper, the envs in slices
-// of --act_batch (128) rows. ACT's temporal ensembling (--ensemble k, default 0.01 with
+// of --act_batch (64) rows. ACT's temporal ensembling (--ensemble k, default 0.01 with
 // --act): the model plans at every step, and the action is the weighted mean of every
 // plan's action for this step, weight exp(-k i), i = 0 for the oldest plan (ACT's
 // temporal_agg). --ensemble -1: off (run --exec actions of each chunk, as the VLA).
@@ -281,7 +281,7 @@ void print(const VisionTask& task, const char* who, const Result& r) {
 
 int run_vision(forge::Config& cfg, const VisionTask& task) {
     const std::string vla_path = cfg.get_string("vla", ""), act_path = cfg.get_string("act", "");
-    const int flow_steps = cfg.get_int("flow_steps", 0), act_batch = cfg.get_int("act_batch", 128);
+    const int flow_steps = cfg.get_int("flow_steps", 0), act_batch = cfg.get_int("act_batch", 64);
     const float ensemble = cfg.get_float("ensemble", act_path.empty() ? -1.0f : 0.01f);
     const std::string onnx = cfg.get_string("onnx", vla_path.empty() && act_path.empty() ? "vla.onnx" : "");
     const std::string model_path = !act_path.empty() ? act_path : (vla_path.empty() ? onnx : vla_path);

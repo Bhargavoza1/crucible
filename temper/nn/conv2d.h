@@ -8,7 +8,15 @@
 // Exact FP32 math (CUDNN_FMA_MATH: no TF32), deterministic algorithms (chosen by
 // cuDNN's heuristics among the deterministic ones, per batch size). The CPU answer
 // key is temper::ref::conv2d_forward / conv2d_backward.
+//
+// Memory (Phase 13, ResNet-18): by default each conv keeps its own workspace, sized for
+// the fastest forward and backward algorithms. Many convs that run one after another on
+// one stream can share one workspace (share_workspace); set_workspace_limit makes the
+// choice the first deterministic algorithm needing at most that much (else the one that
+// needs least); set_forward_only skips the backward algorithms (running a trained net).
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 
 #include <cudnn.h>
 
@@ -32,6 +40,9 @@ public:
     int out_width() const { return Wo_; }
     void forward(const float* x, float* y, int batch, cudaStream_t stream) override;
     void backward(const float* dy, float* dx, int batch, cudaStream_t stream) override;
+    void share_workspace(std::shared_ptr<forge::DeviceBuffer<char>> ws);
+    void set_workspace_limit(size_t bytes);
+    void set_forward_only(bool on);
     void params(std::vector<Tensor*>& p, std::vector<Tensor*>& g) override {
         p.push_back(&W);
         p.push_back(&b);
@@ -43,6 +54,7 @@ public:
 
 private:
     void set_batch(int batch);  // descriptors and algorithms for this batch size
+    forge::DeviceBuffer<char>& ws() { return shared_ws_ ? *shared_ws_ : workspace_; }
 
     int C_, H_, W_, K_, k_, stride_, pad_, Ho_, Wo_;
     int batch_ = 0;
@@ -54,6 +66,9 @@ private:
     cudnnConvolutionBwdDataAlgo_t bwd_data_algo_{};
     cudnnConvolutionBwdFilterAlgo_t bwd_filter_algo_{};
     forge::DeviceBuffer<char> workspace_;
+    std::shared_ptr<forge::DeviceBuffer<char>> shared_ws_;
+    size_t ws_limit_ = ~size_t(0);
+    bool forward_only_ = false;
 };
 
 // One cuDNN handle per thread (made on first use), set to 'stream' on each call.

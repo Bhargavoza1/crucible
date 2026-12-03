@@ -17,6 +17,21 @@ void cudnn_check(cudnnStatus_t s, const char* what) {
 }
 #define CUDNN_CHECK(x) cudnn_check((x), #x)
 
+// cuDNN's heuristic order: the first deterministic algorithm that works and needs at
+// most 'limit' workspace bytes; none within the limit: the deterministic one needing
+// least. -1: none.
+template <typename Perf>
+int pick(const std::vector<Perf>& perf, int on, size_t limit) {
+    int least = -1;
+    for (int i = 0; i < on; ++i) {
+        const Perf& p = perf[size_t(i)];
+        if (p.status != CUDNN_STATUS_SUCCESS || p.determinism != CUDNN_DETERMINISTIC) continue;
+        if (p.memory <= limit) return i;
+        if (least < 0 || p.memory < perf[size_t(least)].memory) least = i;
+    }
+    return least;
+}
+
 }  // namespace
 
 cudnnHandle_t cudnn_handle(cudaStream_t stream) {
@@ -84,42 +99,45 @@ void Conv2d::set_batch(int batch) {
         CUDNN_CHECK(cudnnGetConvolutionForwardAlgorithmMaxCount(h, &n));
         std::vector<cudnnConvolutionFwdAlgoPerf_t> perf(n);
         CUDNN_CHECK(cudnnGetConvolutionForwardAlgorithm_v7(h, xdesc_, wdesc_, conv_, ydesc_, n, &on, perf.data()));
-        bool found = false;
-        for (int i = 0; i < on && !found; ++i)
-            if (perf[i].status == CUDNN_STATUS_SUCCESS && perf[i].determinism == CUDNN_DETERMINISTIC) {
-                fwd_algo_ = perf[i].algo;
-                ws = std::max(ws, perf[i].memory);
-                found = true;
-            }
-        if (!found) throw std::runtime_error("Conv2d: no deterministic cuDNN forward algorithm");
+        const int i = pick(perf, on, ws_limit_);
+        if (i < 0) throw std::runtime_error("Conv2d: no deterministic cuDNN forward algorithm");
+        fwd_algo_ = perf[size_t(i)].algo;
+        ws = std::max(ws, perf[size_t(i)].memory);
     }
-    {
+    if (!forward_only_) {
         CUDNN_CHECK(cudnnGetConvolutionBackwardDataAlgorithmMaxCount(h, &n));
         std::vector<cudnnConvolutionBwdDataAlgoPerf_t> perf(n);
         CUDNN_CHECK(cudnnGetConvolutionBackwardDataAlgorithm_v7(h, wdesc_, ydesc_, conv_, xdesc_, n, &on, perf.data()));
-        bool found = false;
-        for (int i = 0; i < on && !found; ++i)
-            if (perf[i].status == CUDNN_STATUS_SUCCESS && perf[i].determinism == CUDNN_DETERMINISTIC) {
-                bwd_data_algo_ = perf[i].algo;
-                ws = std::max(ws, perf[i].memory);
-                found = true;
-            }
-        if (!found) throw std::runtime_error("Conv2d: no deterministic cuDNN backward-data algorithm");
+        const int i = pick(perf, on, ws_limit_);
+        if (i < 0) throw std::runtime_error("Conv2d: no deterministic cuDNN backward-data algorithm");
+        bwd_data_algo_ = perf[size_t(i)].algo;
+        ws = std::max(ws, perf[size_t(i)].memory);
     }
-    {
+    if (!forward_only_) {
         CUDNN_CHECK(cudnnGetConvolutionBackwardFilterAlgorithmMaxCount(h, &n));
         std::vector<cudnnConvolutionBwdFilterAlgoPerf_t> perf(n);
         CUDNN_CHECK(cudnnGetConvolutionBackwardFilterAlgorithm_v7(h, xdesc_, ydesc_, conv_, wdesc_, n, &on, perf.data()));
-        bool found = false;
-        for (int i = 0; i < on && !found; ++i)
-            if (perf[i].status == CUDNN_STATUS_SUCCESS && perf[i].determinism == CUDNN_DETERMINISTIC) {
-                bwd_filter_algo_ = perf[i].algo;
-                ws = std::max(ws, perf[i].memory);
-                found = true;
-            }
-        if (!found) throw std::runtime_error("Conv2d: no deterministic cuDNN backward-filter algorithm");
+        const int i = pick(perf, on, ws_limit_);
+        if (i < 0) throw std::runtime_error("Conv2d: no deterministic cuDNN backward-filter algorithm");
+        bwd_filter_algo_ = perf[size_t(i)].algo;
+        ws = std::max(ws, perf[size_t(i)].memory);
     }
-    if (ws > workspace_.size()) workspace_.resize(ws);
+    if (ws > this->ws().size()) this->ws().resize(ws);
+}
+
+void Conv2d::share_workspace(std::shared_ptr<forge::DeviceBuffer<char>> w) {
+    shared_ws_ = std::move(w);
+    batch_ = 0;  // choose again (and size the shared workspace) on the next call
+}
+
+void Conv2d::set_workspace_limit(size_t bytes) {
+    ws_limit_ = bytes;
+    batch_ = 0;
+}
+
+void Conv2d::set_forward_only(bool on) {
+    forward_only_ = on;
+    batch_ = 0;
 }
 
 void Conv2d::forward(const float* x, float* y, int batch, cudaStream_t stream) {
@@ -127,21 +145,22 @@ void Conv2d::forward(const float* x, float* y, int batch, cudaStream_t stream) {
     x_ = x;
     cudnnHandle_t h = cudnn_handle(stream);
     const float one = 1.0f, zero = 0.0f;
-    CUDNN_CHECK(cudnnConvolutionForward(h, &one, xdesc_, x, wdesc_, W.data(), conv_, fwd_algo_, workspace_.data(),
-                                        workspace_.size(), &zero, ydesc_, y));
+    CUDNN_CHECK(cudnnConvolutionForward(h, &one, xdesc_, x, wdesc_, W.data(), conv_, fwd_algo_, ws().data(),
+                                        ws().size(), &zero, ydesc_, y));
     CUDNN_CHECK(cudnnAddTensor(h, &one, bdesc_, b.data(), &one, ydesc_, y));
 }
 
 void Conv2d::backward(const float* dy, float* dx, int batch, cudaStream_t stream) {
+    if (forward_only_) throw std::runtime_error("Conv2d: set to forward only");
     set_batch(batch);
     cudnnHandle_t h = cudnn_handle(stream);
     const float one = 1.0f, zero = 0.0f;
     CUDNN_CHECK(cudnnConvolutionBackwardBias(h, &one, ydesc_, dy, &zero, bdesc_, db.data()));
     CUDNN_CHECK(cudnnConvolutionBackwardFilter(h, &one, xdesc_, x_, ydesc_, dy, conv_, bwd_filter_algo_,
-                                               workspace_.data(), workspace_.size(), &zero, wdesc_, dW.data()));
+                                               ws().data(), ws().size(), &zero, wdesc_, dW.data()));
     if (dx)
         CUDNN_CHECK(cudnnConvolutionBackwardData(h, &one, wdesc_, W.data(), ydesc_, dy, conv_, bwd_data_algo_,
-                                                 workspace_.data(), workspace_.size(), &zero, xdesc_, dx));
+                                                 ws().data(), ws().size(), &zero, xdesc_, dx));
 }
 
 }  // namespace temper

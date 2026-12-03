@@ -101,9 +101,13 @@ struct ResNet18::Unit {
     Tensor yc, yb, ya, g_yb, g_yc;
 
     Unit(std::string cname, std::string bname, int C, int H, int W, int K, int k, int stride, int pad, bool with_relu,
-         int max_batch, bool train, uint64_t seed)
+         int max_batch, bool train, uint64_t seed, const std::shared_ptr<forge::DeviceBuffer<char>>& ws)
         : conv_name(std::move(cname)), bn_name(std::move(bname)) {
         conv = std::make_unique<Conv2d>(C, H, W, K, k, stride, pad, seed);
+        // the 20 convs run one after another: one workspace, algorithms within 256 MB of it
+        conv->share_workspace(ws);
+        conv->set_workspace_limit(size_t(256) << 20);
+        conv->set_forward_only(!train);
         // torchvision: kaiming_normal_(mode="fan_out", nonlinearity="relu"); no bias
         std::mt19937_64 rng(seed * 7919 + 17);
         std::normal_distribution<float> nd(0.0f, std::sqrt(2.0f / float(K * k * k)));
@@ -168,15 +172,16 @@ struct ResNet18::Block {
     Tensor out, g, ga, gd, gin;
     int in_dim = 0;
 
-    Block(const std::string& name, int C, int H, int W, int K, int stride, int max_batch, bool train, uint64_t seed) {
+    Block(const std::string& name, int C, int H, int W, int K, int stride, int max_batch, bool train, uint64_t seed,
+          const std::shared_ptr<forge::DeviceBuffer<char>>& ws) {
         u1 = std::make_unique<Unit>(name + ".conv1", name + ".bn1", C, H, W, K, 3, stride, 1, true, max_batch, train,
-                                    seed);
+                                    seed, ws);
         const int Ho = u1->conv->out_height(), Wo = u1->conv->out_width();
         u2 = std::make_unique<Unit>(name + ".conv2", name + ".bn2", K, Ho, Wo, K, 3, 1, 1, false, max_batch, train,
-                                    seed + 1);
+                                    seed + 1, ws);
         if (stride != 1 || C != K)
             down = std::make_unique<Unit>(name + ".downsample.0", name + ".downsample.1", C, H, W, K, 1, stride, 0,
-                                          false, max_batch, train, seed + 2);
+                                          false, max_batch, train, seed + 2, ws);
         in_dim = C * H * W;
         out.resize(max_batch, u2->out_dim());
         if (train) {
@@ -217,7 +222,8 @@ struct ResNet18::Block {
 
 ResNet18::ResNet18(int S, int max_batch, bool train, uint64_t seed) : S_(S), max_batch_(max_batch), train_(train) {
     if (S < 32 || max_batch <= 0) throw std::runtime_error("ResNet18: images of at least 32 x 32, max_batch > 0");
-    stem_ = std::make_unique<Unit>("conv1", "bn1", 3, S, S, 64, 7, 2, 3, true, max_batch, train, seed);
+    auto ws = std::make_shared<forge::DeviceBuffer<char>>();
+    stem_ = std::make_unique<Unit>("conv1", "bn1", 3, S, S, 64, 7, 2, 3, true, max_batch, train, seed, ws);
     const int h1 = stem_->conv->out_height(), w1 = stem_->conv->out_width();
     pool_ = std::make_unique<MaxPool2d>(64, h1, w1, 3, 2, 1);
     pool_->reserve(max_batch);
@@ -230,7 +236,7 @@ ResNet18::ResNet18(int S, int max_batch, bool train, uint64_t seed) : S_(S), max
         for (int b = 0; b < 2; ++b) {
             const int stride = (L > 0 && b == 0) ? 2 : 1;
             auto blk = std::make_unique<Block>("layer" + std::to_string(L + 1) + "." + std::to_string(b), C, H, W,
-                                               widths[L], stride, max_batch, train, sd);
+                                               widths[L], stride, max_batch, train, sd, ws);
             sd += 10;
             C = widths[L], H = blk->out_h(), W = blk->out_w();
             blocks_.push_back(std::move(blk));
