@@ -142,19 +142,6 @@ TEST(OpenArmDrawer, ExpertDoesTask) {
         env->step(a.data());
         env->download(h);
         const auto s = stages(*env, p, h, N);
-        if (t == 700) {  // a done episode takes ~430 steps: say where the others are
-            const int nq = env->model().nq;
-            for (int e = 0; e < N && e < 6; ++e) {
-                if (ended[e]) continue;
-                const float* o = h.obs.data() + size_t(e) * 74;
-                float jl = 0.0f;
-                for (int k = 0; k < 7; ++k) jl = std::fmax(jl, std::fabs(h.qpos[size_t(e) * nq + p.q[0][k]] - p.start[k]));
-                std::printf("  step 700 env %d stage %d: drawer 1 %.3f, L tcp (%.3f %.3f %.3f) %.3f from home, joints %.2f "
-                            "from start, open %.2f | R tcp (%.3f %.3f %.3f) open %.2f | marker (%.3f %.3f %.3f)\n",
-                            e, s[size_t(e)], o[62], o[36], o[37], o[38], length(at(o, 36) - T::home_of(p, 0)), jl, o[41],
-                            o[42], o[43], o[44], o[47], o[48], o[49], o[50]);
-            }
-        }
         for (int e = 0; e < N; ++e) {
             done_all += h.terminated[e];
             if (ended[e]) continue;
