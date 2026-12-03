@@ -441,7 +441,13 @@ struct OpenArmDrawerTask {
         }
         p.ik = make_ik_joints(m, std::vector<int>(armj.begin(), armj.begin() + kArm),
                               std::vector<float>(home, home + kArm));
+        // the work posture below is solved from the same seed as before p14g (the cell's home
+        // joints moved by IK to (0.50, 0.28, 0.32)): the same IK rest posture, the same reach
         for (int k = 0; k < kArm; ++k) q[size_t(p.q[0][k])] = home[k];
+        forward_kinematics(m.view(), q.data(), f.w);
+        const Vec3 seed{0.50f, 0.28f, 0.32f};
+        for (int it = 0; it < 200; ++it) ik_to(p, m.view(), seed, p.turn0, 1, q.data(), f, true, p.pick_down[0]);
+        for (int it = 0; it < 50; ++it) ik_to(p, m.view(), seed, p.turn0, 1, q.data(), f, false, p.pick_down[0]);
         p.start[7] = p.start[8] = p.finger_open;
         // the IK's rest posture: the arm at work_goal (in front, low), not the start: a pull to
         // the start posture would cut the arms' reach toward the cabinet and across the middle
