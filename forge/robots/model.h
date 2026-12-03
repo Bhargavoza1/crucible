@@ -77,6 +77,7 @@ struct RobotModel {
         Vec3 pos;  // in the body frame
         float radius;
         int contype = 1, conaffinity = 1;
+        float friction = 1.0f;  // friction factor (Phase 14): a contact uses the larger of its two shapes'
     };
     std::vector<Sphere> spheres;
     // Collision boxes (Phase 9a): touch planes and spheres of other bodies.
@@ -88,6 +89,7 @@ struct RobotModel {
         bool drawn = true;  // viewers draw it (false: a task draws it its own way)
         int contype = 1, conaffinity = 1;
         float rgb[3] = {0.95f, 0.45f, 0.1f};  // viewers' color (Phase 11: openarm_stack's cubes)
+        float friction = 1.0f;  // friction factor (as Sphere)
     };
     std::vector<Box> boxes;
     // Collision capsules (Phase 10): a segment along the local z axis from -half_length
@@ -100,6 +102,7 @@ struct RobotModel {
         float radius;
         float half_length;  // of the segment (the cylinder part), >= 0
         int contype = 1, conaffinity = 1;
+        float friction = 1.0f;  // friction factor (as Sphere)
     };
     std::vector<Capsule> capsules;
     // Visual-only boxes in the world (Phase 10: a task's table, tray, stand). Not

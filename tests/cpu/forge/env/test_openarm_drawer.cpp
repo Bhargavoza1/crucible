@@ -62,7 +62,7 @@ TEST(OpenArmDrawer, ShapesAndStart) {
         EXPECT_LT(length(at(o, kTcp[1]) - T::home_of(p, 1)), 0.03f) << "env " << e;
         for (int k = 0; k < T::kMarkers; ++k) {
             const Vec3 x = at(o, T::kObsMarker + 7 * k);
-            EXPECT_NEAR(x.z, T::kMarkerHalfYZ, 1e-4f);
+            EXPECT_NEAR(x.z, T::kMarkerR, 1e-4f);
             EXPECT_LT(x.y, -0.03f) << "env " << e << " marker " << k;
         }
         EXPECT_GT(length(at(o, T::kObsMarker) - at(o, T::kObsMarker + 7)), 0.05f);

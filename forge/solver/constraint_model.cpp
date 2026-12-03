@@ -138,6 +138,7 @@ ConstraintModel::ConstraintModel(const RobotModel& m, const ConstraintOptions& o
         sphere_pos.insert(sphere_pos.end(), {s.pos.x, s.pos.y, s.pos.z});
         sphere_radius.push_back(s.radius);
         sphere_mask.insert(sphere_mask.end(), {s.contype, s.conaffinity});
+        sphere_friction.push_back(s.friction);
     }
     for (const auto& bx : m.boxes) {
         if (!body_moves(m, bx.body)) continue;
@@ -147,6 +148,7 @@ ConstraintModel::ConstraintModel(const RobotModel& m, const ConstraintOptions& o
         box_quat.insert(box_quat.end(), {bx.rot.x, bx.rot.y, bx.rot.z, bx.rot.w});
         box_half.insert(box_half.end(), {bx.half.x, bx.half.y, bx.half.z});
         box_mask.insert(box_mask.end(), {bx.contype, bx.conaffinity});
+        box_friction.push_back(bx.friction);
     }
     for (const auto& cp : m.capsules) {  // all: one welded to the world still touches free boxes
         if (touches_nothing(cp.contype, cp.conaffinity)) continue;
@@ -155,6 +157,7 @@ ConstraintModel::ConstraintModel(const RobotModel& m, const ConstraintOptions& o
         capsule_quat.insert(capsule_quat.end(), {cp.rot.x, cp.rot.y, cp.rot.z, cp.rot.w});
         capsule_size.insert(capsule_size.end(), {cp.radius, cp.half_length});
         capsule_mask.insert(capsule_mask.end(), {cp.contype, cp.conaffinity});
+        capsule_friction.push_back(cp.friction);
     }
     // Phase 10d: the sphere and capsule pairs that may touch
     auto may_touch = [&](int b1, const int* m1, int b2, const int* m2) {
@@ -183,12 +186,13 @@ ConstraintModel::ConstraintModel(const RobotModel& m, const ConstraintOptions& o
     compute_invweight0(m, body_invweight0, dof_invweight0);
 }
 
-void ConstraintModel::add_plane(Vec3 n, Vec3 p) {
+void ConstraintModel::add_plane(Vec3 n, Vec3 p, float friction) {
     const float len = length(n);
     if (!(len > 0.0f)) throw std::runtime_error("add_plane: zero normal");
     n = n / len;
     plane_normal.insert(plane_normal.end(), {n.x, n.y, n.z});
     plane_point.insert(plane_point.end(), {p.x, p.y, p.z});
+    plane_friction.push_back(friction);
 }
 
 void ConstraintModel::set_heightfield(int nx, int ny, float cell, float x0, float y0, std::vector<float> heights) {
@@ -270,6 +274,10 @@ ConstraintView ConstraintModel::view() const {
     v.sphere_mask = sphere_mask.data();
     v.box_mask = box_mask.data();
     v.capsule_mask = capsule_mask.data();
+    v.sphere_friction = sphere_friction.data();
+    v.box_friction = box_friction.data();
+    v.capsule_friction = capsule_friction.data();
+    v.plane_friction = plane_friction.data();
     v.npair_ss = int(pair_ss.size() / 2);
     v.npair_sc = int(pair_sc.size() / 2);
     v.npair_cc = int(pair_cc.size() / 2);

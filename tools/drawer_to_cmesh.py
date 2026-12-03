@@ -1,0 +1,160 @@
+"""openarm_drawer.cmesh (Phase 14): the OpenArm cell's links (openarm_cell.cmesh) plus the
+drawer task's cabinet, its two drawers (with their handles) and the two markers, for the
+viewers and cameras (forge/env/tasks/openarm_drawer.h names the bodies: cabinet, drawer1,
+drawer2, marker_blue, marker_red).
+
+The cabinet and drawers come from the CAD model's STL parts (Onshape "Part Studio 1",
+meters), all triangles kept: Part 1 the cabinet, Part 4 / Part 5 the top drawer and its
+handle, Part 2 / Part 3 the bottom drawer and its handle. CAD frame -> the cabinet's body
+frame (x 0 at the front face, back at +0.17; y 0 at the middle; z 0 on the table):
+x = y_cad + 0.0144, y = -(x_cad + 0.073), z = z_cad (a turn about z, no mirror). The
+drawers' body frames are the cabinet's at opening 0. A marker: a cylinder 18 mm thick,
+the body 95 mm (white or black), the cap 40 mm, 19 mm thick (blue or red), long side its x.
+LOD 1 (camera images): the cabinet and drawers as their bounding boxes per part, the
+markers with 8 sides.
+
+  conda activate crucible-tools
+  python tools/drawer_to_cmesh.py --stl_dir ~/Downloads/drawer_stl \
+      --out assets/robots/openarm/openarm_drawer.cmesh
+"""
+import argparse
+import os
+import struct
+import zlib
+
+import numpy as np
+
+from cmesh import write_cmesh
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CELL = os.path.join(HERE, "..", "assets", "robots", "openarm", "openarm_cell.cmesh")
+
+CABINET = (0.88, 0.88, 0.86)
+FRONT = (0.80, 0.66, 0.47)
+HANDLE = (0.25, 0.25, 0.27)
+MARKER = {"marker_blue": ((0.95, 0.95, 0.93), (0.10, 0.30, 0.90)),
+          "marker_red": ((0.06, 0.06, 0.07), (0.85, 0.10, 0.10))}
+
+
+def read_stl(path):
+    b = open(path, "rb").read()
+    if b[:5] == b"solid" and b"facet" in b[:400]:
+        raise SystemExit(f"{path}: ASCII STL, export it as binary")
+    n = struct.unpack("<I", b[80:84])[0]
+    a = np.frombuffer(b[84:84 + n * 50], dtype=np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")]))
+    return a["v"].astype(np.float64).copy()
+
+
+def to_cabinet(tri):
+    out = np.empty_like(tri)
+    out[..., 0] = tri[..., 1] + 0.0144
+    out[..., 1] = -(tri[..., 0] + 0.073)
+    out[..., 2] = tri[..., 2]
+    return out
+
+
+def read_cmesh(path):
+    """flux/robot_mesh.h -> names, per LOD, per link (triangles, colors)."""
+    raw = open(path, "rb").read()
+    if raw[:8] != b"CRUMESH2":
+        raise SystemExit(f"{path}: not a CRUMESH2 file")
+    d = zlib.decompress(raw[12:])
+    o = 0
+
+    def u32():
+        nonlocal o
+        v = struct.unpack_from("<I", d, o)[0]
+        o += 4
+        return v
+
+    names = []
+    for _ in range(u32()):
+        n = u32()
+        names.append(d[o:o + n].decode())
+        o += n
+    vdt = np.dtype([("p", "<3f4"), ("n", "<3f4"), ("c", "u1", 4), ("l", "<u4")])
+    lods = []
+    for _ in range(u32()):
+        nv, ni = u32(), u32()
+        v = np.frombuffer(d, vdt, nv, o)
+        o += nv * vdt.itemsize
+        idx = np.frombuffer(d, "<u4", ni, o).reshape(-1, 3)
+        o += ni * 4
+        per = []
+        for li in range(len(names)):
+            t = idx[v["l"][idx[:, 0]] == li]
+            per.append((v["p"][t].astype(np.float64), v["c"][t[:, 0], :3].astype(np.uint8)))
+        lods.append(per)
+    return names, lods
+
+
+def box_tris(lo, hi):
+    c = np.array([[lo[0] if i & 1 == 0 else hi[0], lo[1] if i & 2 == 0 else hi[1], lo[2] if i & 4 == 0 else hi[2]]
+                  for i in range(8)])
+    quads = [(0, 2, 6, 4), (1, 5, 7, 3), (0, 4, 5, 1), (2, 3, 7, 6), (0, 1, 3, 2), (4, 6, 7, 5)]
+    return np.array([[c[a], c[b], c[cc]] for q in quads for a, b, cc in ((q[0], q[1], q[2]), (q[0], q[2], q[3]))])
+
+
+def cylinder(x0, x1, r, sides):
+    """Along x from x0 to x1, closed ends, outward winding."""
+    t = np.linspace(0.0, 2.0 * np.pi, sides + 1)[:-1]
+    ring = np.stack([np.zeros(sides), r * np.cos(t), r * np.sin(t)], 1)
+    a, b = ring + [x0, 0, 0], ring + [x1, 0, 0]
+    tris = []
+    for i in range(sides):
+        j = (i + 1) % sides
+        tris += [[a[i], a[j], b[j]], [a[i], b[j], b[i]]]
+        tris += [[[x0, 0, 0], a[j], a[i]], [[x1, 0, 0], b[i], b[j]]]
+    return np.array(tris)
+
+
+def colored(tri, rgb):
+    return tri, np.tile(np.round(np.array(rgb) * 255).astype(np.uint8), (len(tri), 1))
+
+
+def join(*parts):
+    parts = [p for p in parts if len(p[0])]
+    return np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts])
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--stl_dir", required=True, help="folder with 'Part Studio 1 - Part 1..5.stl'")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--cell", default=CELL)
+    a = ap.parse_args()
+
+    part = {k: to_cabinet(read_stl(os.path.join(a.stl_dir, f"Part Studio 1 - Part {k}.stl"))) for k in range(1, 6)}
+    names, cell = read_cmesh(a.cell)
+
+    def lod1_box(tri, rgb):  # one bounding box per part
+        return colored(box_tris(tri.reshape(-1, 3).min(0), tri.reshape(-1, 3).max(0)), rgb)
+
+    links = {
+        "cabinet": (colored(part[1], CABINET), lod1_box(part[1], CABINET)),
+        "drawer1": (join(colored(part[4], FRONT), colored(part[5], HANDLE)),
+                    join(lod1_box(part[4], FRONT), lod1_box(part[5], HANDLE))),
+        "drawer2": (join(colored(part[2], FRONT), colored(part[3], HANDLE)),
+                    join(lod1_box(part[2], FRONT), lod1_box(part[3], HANDLE))),
+    }
+    for name, (body, cap) in MARKER.items():
+        lod = []
+        for sides in (24, 8):
+            lod.append(join(colored(cylinder(-0.0675, 0.0275, 0.009, sides), body),
+                            colored(cylinder(0.0275, 0.0675, 0.0095, sides), cap)))
+        links[name] = tuple(lod)
+
+    all_names = list(names) + list(links)
+    per_link = [[cell[0][i], cell[1][i]] for i in range(len(names))]
+    per_link += [[links[n][0], links[n][1]] for n in links]
+    write_cmesh(a.out, all_names, per_link)
+    n0 = sum(len(p[0][0]) for p in per_link)
+    print(f"{a.out}: {len(all_names)} links ({', '.join(links)} added), LOD 0 {n0} triangles")
+    for k, t in part.items():
+        p = t.reshape(-1, 3)
+        print(f"  Part {k}: x {p[:, 0].min():.4f}..{p[:, 0].max():.4f} y {p[:, 1].min():.4f}..{p[:, 1].max():.4f}"
+              f" z {p[:, 2].min():.4f}..{p[:, 2].max():.4f}")
+
+
+if __name__ == "__main__":
+    main()

@@ -714,7 +714,7 @@ FORGE_HD int contact_rows_per(const ConstraintView& c) { return c.friction > 0.0
 
 FORGE_HD void contact_rows(const ModelView& m, const ConstraintView& c, const float* qvel, const DynamicsWork& w,
                            ConstraintWork& cw, int r, int b1, int b2, Vec3 point, Vec3 n, float dist, int id,
-                           Vec3 tangent) {
+                           Vec3 tangent, float fmul = 1.0f) {
     const int nv = m.nv;
     const bool frictional = c.friction > 0.0f;
     const int nrow = frictional ? 4 : 1;
@@ -740,7 +740,7 @@ FORGE_HD void contact_rows(const ModelView& m, const ConstraintView& c, const fl
         jrow(n, Jn);
         jrow(t1, Ja);
         jrow(t2, Jb);
-        const float mu = c.friction;
+        const float mu = c.friction * fmul;  // fmul: the pair's friction factor (max of the two shapes')
         float* J1 = cw.J + (r + 1) * nv;
         for (int i = 0; i < nv; ++i) {
             const float jn = Jn[i], ja = Ja[i], jb = Jb[i];
@@ -768,6 +768,9 @@ FORGE_HD void contact_rows(const ModelView& m, const ConstraintView& c, const fl
     }
 }
 
+// A shape's friction factor (Phase 14: per shape, null = 1); a pair uses the larger (MuJoCo).
+FORGE_HD float shape_friction(const float* f, int i) { return f ? f[i] : 1.0f; }
+
 // The contact tests are cut into "slots", numbered in the order of the rows: one
 // slot per (sphere, plane), (sphere, heightfield), (sphere, box), then (box, plane),
 // (capsule, plane), (capsule, box), (box k, box j), then each host pair (sphere-sphere,
@@ -791,7 +794,7 @@ FORGE_HD ContactSlots contact_slots(const ConstraintView& c) {
     return s;
 }
 
-// Runs one slot: emit(b1, b2, point, n, dist, id, tangent) for each of its contacts,
+// Runs one slot: emit(b1, b2, point, n, dist, id, tangent, fmul) for each of its contacts,
 // in order (dist may be > 0: the caller drops those, as MuJoCo's margin 0).
 template <typename Emit>
 FORGE_HD void contact_slot(const ModelView& m, const ConstraintView& c, const DynamicsWork& w, const ContactSlots& S,
@@ -806,10 +809,10 @@ FORGE_HD void contact_slot(const ModelView& m, const ConstraintView& c, const Dy
     const int id_sc = id_ss + c.npair_ss;
     const int id_cc = id_sc + c.npair_sc;
     // Sphere vs a plane (n, plane_point): plane = geom 1 (the world).
-    auto sphere_plane = [&](int b, Vec3 center, float radius, Vec3 n, Vec3 plane_point, int id) {
+    auto sphere_plane = [&](int b, Vec3 center, float radius, Vec3 n, Vec3 plane_point, int id, float fmul) {
         const float dist = dot(center - plane_point, n) - radius;
         if (dist > 0.0f) return;
-        emit(-1, b, center - n * (0.5f * dist + radius), n, dist, id, zero);  // midway in the overlap (MuJoCo)
+        emit(-1, b, center - n * (0.5f * dist + radius), n, dist, id, zero, fmul);  // midway in the overlap (MuJoCo)
     };
     auto sphere_at = [&](int s, Vec3& center, Vec3& z) {
         const int b = c.sphere_body[s];
@@ -836,7 +839,7 @@ FORGE_HD void contact_slot(const ModelView& m, const ConstraintView& c, const Dy
         if (q < c.nplane) {
             if (ground)
                 sphere_plane(b, center, radius, load3(c.plane_normal + 3 * q), load3(c.plane_point + 3 * q),
-                             s * c.nplane + q);
+                             s * c.nplane + q, fmaxf(shape_friction(c.sphere_friction, s), shape_friction(c.plane_friction, q)));
             return;
         }
         q -= c.nplane;
@@ -845,7 +848,7 @@ FORGE_HD void contact_slot(const ModelView& m, const ConstraintView& c, const Dy
                 if (!ground) return;
                 Vec3 hp, hn;
                 hfield_plane(c.hfield, center.x, center.y, hp, hn);
-                sphere_plane(b, center, radius, hn, hp, c.nsphere * c.nplane + s);
+                sphere_plane(b, center, radius, hn, hp, c.nsphere * c.nplane + s, shape_friction(c.sphere_friction, s));
                 return;
             }
             --q;
@@ -865,7 +868,8 @@ FORGE_HD void contact_slot(const ModelView& m, const ConstraintView& c, const Dy
         Vec3 n_out;
         if (!sphere_box(center, radius, bc, R, h, dist, n_out)) return;
         const Vec3 n = -n_out;  // sphere (geom 1) -> box (geom 2)
-        emit(b, bb, center + n * (0.5f * dist + radius), n, dist, id_sphere_box + s * c.nbox + k, zero);
+        emit(b, bb, center + n * (0.5f * dist + radius), n, dist, id_sphere_box + s * c.nbox + k, zero,
+             fmaxf(shape_friction(c.sphere_friction, s), shape_friction(c.box_friction, k)));
         return;
     }
     if (slot < S.capsule) {  // ---- box k, plane p: up to 4 corners below the plane ----
@@ -882,7 +886,8 @@ FORGE_HD void contact_slot(const ModelView& m, const ConstraintView& c, const Dy
             const Vec3 corner = bc + R * Vec3{i & 1 ? h.x : -h.x, i & 2 ? h.y : -h.y, i & 4 ? h.z : -h.z};
             const float dist = dot(corner - pp, n);
             if (dist > 0.0f) continue;
-            emit(-1, bb, corner - n * (0.5f * dist), n, dist, id_box_plane + (k * c.nplane + p) * 8 + i, zero);
+            emit(-1, bb, corner - n * (0.5f * dist), n, dist, id_box_plane + (k * c.nplane + p) * 8 + i, zero,
+                 fmaxf(shape_friction(c.box_friction, k), shape_friction(c.plane_friction, p)));
             ++found;
         }
         return;
@@ -907,7 +912,8 @@ FORGE_HD void contact_slot(const ModelView& m, const ConstraintView& c, const Dy
                 const Vec3 end = pc + a * (e == 0 ? hl : -hl);
                 const float dist = dot(end - pp, n) - radius;
                 if (dist > 0.0f) continue;
-                emit(-1, b, end - n * (0.5f * dist + radius), n, dist, id_cap_plane + (k * c.nplane + p) * 2 + e, a);
+                emit(-1, b, end - n * (0.5f * dist + radius), n, dist, id_cap_plane + (k * c.nplane + p) * 2 + e, a,
+                     fmaxf(shape_friction(c.capsule_friction, k), shape_friction(c.plane_friction, p)));
             }
             return;
         }
@@ -930,7 +936,8 @@ FORGE_HD void contact_slot(const ModelView& m, const ConstraintView& c, const Dy
             Vec3 n_out;
             if (!sphere_box(center, radius, bc, R, h, dist, n_out)) continue;
             const Vec3 n = -n_out;  // capsule (geom 1) -> box (geom 2)
-            emit(b, bb, center + n * (0.5f * dist + radius), n, dist, id_cap_box + (k * c.nbox + j) * 2 + i, zero);
+            emit(b, bb, center + n * (0.5f * dist + radius), n, dist, id_cap_box + (k * c.nbox + j) * 2 + i, zero,
+                 fmaxf(shape_friction(c.capsule_friction, k), shape_friction(c.box_friction, j)));
         }
         return;
     }
@@ -953,7 +960,9 @@ FORGE_HD void contact_slot(const ModelView& m, const ConstraintView& c, const Dy
         BoxBoxContacts bb;
         const int nc = box_box(c1, R1, h1, c2, R2, h2, bb);
         for (int i = 0; i < nc; ++i)
-            if (bb.dist[i] <= 0.0f) emit(b1, b2, bb.pos[i], bb.n, bb.dist[i], id_box_box + (k * c.nbox + j) * 8 + i, zero);
+            if (bb.dist[i] <= 0.0f)
+                emit(b1, b2, bb.pos[i], bb.n, bb.dist[i], id_box_box + (k * c.nbox + j) * 8 + i, zero,
+                     fmaxf(shape_friction(c.box_friction, k), shape_friction(c.box_friction, j)));
         return;
     }
     // ---- Phase 10d: the host's pair lists (filters applied there) ----
@@ -965,7 +974,8 @@ FORGE_HD void contact_slot(const ModelView& m, const ConstraintView& c, const Dy
         sphere_at(s2, c2, z2);
         PrimContact pc;
         if (sphere_sphere(c1, c.sphere_radius[s1], z1, c2, c.sphere_radius[s2], z2, pc))
-            emit(c.sphere_body[s1], c.sphere_body[s2], pc.pos, pc.n, pc.dist, id_ss + i, zero);
+            emit(c.sphere_body[s1], c.sphere_body[s2], pc.pos, pc.n, pc.dist, id_ss + i, zero,
+                 fmaxf(shape_friction(c.sphere_friction, s1), shape_friction(c.sphere_friction, s2)));
         return;
     }
     if (slot < S.cc) {
@@ -978,7 +988,8 @@ FORGE_HD void contact_slot(const ModelView& m, const ConstraintView& c, const Dy
         if (dot(cc - cs, cc - cs) > reach * reach) return;  // bounding spheres apart
         PrimContact pc;
         if (sphere_capsule(cs, c.sphere_radius[s], zs, cc, ac, c.capsule_size[2 * k], c.capsule_size[2 * k + 1], pc))
-            emit(c.sphere_body[s], c.capsule_body[k], pc.pos, pc.n, pc.dist, id_sc + i, zero);
+            emit(c.sphere_body[s], c.capsule_body[k], pc.pos, pc.n, pc.dist, id_sc + i, zero,
+                 fmaxf(shape_friction(c.sphere_friction, s), shape_friction(c.capsule_friction, k)));
         return;
     }
     if (slot < S.total) {
@@ -994,7 +1005,8 @@ FORGE_HD void contact_slot(const ModelView& m, const ConstraintView& c, const Dy
         const int n = capsule_capsule(p1, a1, c.capsule_size[2 * k1], c.capsule_size[2 * k1 + 1], p2, a2,
                                       c.capsule_size[2 * k2], c.capsule_size[2 * k2 + 1], pc);
         for (int e = 0; e < n; ++e)
-            emit(c.capsule_body[k1], c.capsule_body[k2], pc[e].pos, pc[e].n, pc[e].dist, id_cc + 2 * i + e, zero);
+            emit(c.capsule_body[k1], c.capsule_body[k2], pc[e].pos, pc[e].n, pc[e].dist, id_cc + 2 * i + e, zero,
+                 fmaxf(shape_friction(c.capsule_friction, k1), shape_friction(c.capsule_friction, k2)));
     }
 }
 
@@ -1032,9 +1044,9 @@ FORGE_HD void make_constraints(const ModelView& m, const ConstraintView& c, cons
     int r = limit_rows(c, m.nv, qpos, qvel, cw);
     const int nrow = contact_rows_per(c);
     const ContactSlots S = contact_slots(c);
-    auto emit = [&](int b1, int b2, Vec3 point, Vec3 n, float dist, int id, Vec3 tangent) {
+    auto emit = [&](int b1, int b2, Vec3 point, Vec3 n, float dist, int id, Vec3 tangent, float fmul) {
         if (dist > 0.0f || r + nrow > c.max_rows) return;  // MuJoCo: contact when dist <= margin (0)
-        contact_rows(m, c, qvel, w, cw, r, b1, b2, point, n, dist, id, tangent);
+        contact_rows(m, c, qvel, w, cw, r, b1, b2, point, n, dist, id, tangent, fmul);
         r += nrow;
     };
     for (int s = 0; s < S.total; ++s) contact_slot(m, c, w, S, s, emit);

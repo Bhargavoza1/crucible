@@ -62,6 +62,12 @@ struct ConstraintView {
     const int* sphere_mask = nullptr;
     const int* box_mask = nullptr;
     const int* capsule_mask = nullptr;
+    // friction factor per shape (Phase 14), [n]; null = 1. A contact's friction is
+    // friction (the env's) times the larger factor of its two shapes (MuJoCo: max).
+    const float* sphere_friction = nullptr;
+    const float* box_friction = nullptr;
+    const float* capsule_friction = nullptr;
+    const float* plane_friction = nullptr;  // [nplane]
     // Phase 10d: the pairs that may touch (filtered on the host), 2 indices each:
     // sphere-sphere (sphere k < j), sphere-capsule (sphere, capsule), capsule-capsule (k < j)
     int npair_ss = 0, npair_sc = 0, npair_cc = 0;
@@ -82,9 +88,9 @@ class ConstraintModel {
 public:
     ConstraintModel(const RobotModel& m, const ConstraintOptions& opt = {});
 
-    // Adds a plane (normal is normalized). Call before view().
-    void add_plane(Vec3 normal, Vec3 point);
-    void add_ground() { add_plane({0, 0, 1}, {0, 0, 0}); }  // z = 0, Z up
+    // Adds a plane (normal is normalized; friction: its friction factor). Call before view().
+    void add_plane(Vec3 normal, Vec3 point, float friction = 1.0f);
+    void add_ground(float friction = 1.0f) { add_plane({0, 0, 1}, {0, 0, 0}, friction); }  // z = 0, Z up
     // Heightfield terrain (see heightfield.h): heights[j * nx + i] at (x0 + i cell, y0 + j cell).
     // Every sphere can touch it (one contact per sphere). Use instead of add_ground().
     void set_heightfield(int nx, int ny, float cell, float x0, float y0, std::vector<float> heights);
@@ -103,6 +109,7 @@ public:
     std::vector<int> capsule_body;
     std::vector<float> capsule_pos, capsule_quat, capsule_size;
     std::vector<int> sphere_mask, box_mask, capsule_mask;  // contype, conaffinity per shape
+    std::vector<float> sphere_friction, box_friction, capsule_friction, plane_friction;  // factors (Phase 14)
     std::vector<int> pair_ss, pair_sc, pair_cc;
     int hf_nx = 0, hf_ny = 0;
     float hf_cell = 0.0f, hf_x0 = 0.0f, hf_y0 = 0.0f;

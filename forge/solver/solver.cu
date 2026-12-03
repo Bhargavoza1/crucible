@@ -143,7 +143,7 @@ __device__ inline void make_constraints_warp(int lane, const ModelView& m, const
         const int slot = base + lane;
         int n = 0;
         if (slot < S.total)
-            contact_slot(m, c, w, S, slot, [&](int, int, Vec3, Vec3, float dist, int, Vec3) { n += !(dist > 0.0f); });
+            contact_slot(m, c, w, S, slot, [&](int, int, Vec3, Vec3, float dist, int, Vec3, float) { n += !(dist > 0.0f); });
         int inc = n;  // inclusive prefix sum of n over the lanes
         for (int o = 1; o < 32; o <<= 1) {
             const int v = __shfl_up_sync(kAll, inc, o);
@@ -151,9 +151,9 @@ __device__ inline void make_constraints_warp(int lane, const ModelView& m, const
         }
         int k = done + inc - n;  // index of this lane's first contact
         if (n > 0)
-            contact_slot(m, c, w, S, slot, [&](int b1, int b2, Vec3 p, Vec3 nn, float dist, int id, Vec3 t) {
+            contact_slot(m, c, w, S, slot, [&](int b1, int b2, Vec3 p, Vec3 nn, float dist, int id, Vec3 t, float fm) {
                 if (dist > 0.0f) return;
-                if (k < room) contact_rows(m, c, qvel, w, cw, r0 + k * nrow, b1, b2, p, nn, dist, id, t);
+                if (k < room) contact_rows(m, c, qvel, w, cw, r0 + k * nrow, b1, b2, p, nn, dist, id, t, fm);
                 ++k;
             });
         done += __shfl_sync(kAll, inc, 31);
@@ -361,6 +361,10 @@ ConstraintModelDevice::ConstraintModelDevice(const ConstraintModel& c) {
     sphere_mask_.upload(c.sphere_mask);
     box_mask_.upload(c.box_mask);
     capsule_mask_.upload(c.capsule_mask);
+    sphere_friction_.upload(c.sphere_friction);
+    box_friction_.upload(c.box_friction);
+    capsule_friction_.upload(c.capsule_friction);
+    plane_friction_.upload(c.plane_friction);
     pair_ss_.upload(c.pair_ss);
     pair_sc_.upload(c.pair_sc);
     pair_cc_.upload(c.pair_cc);
@@ -388,6 +392,10 @@ ConstraintModelDevice::ConstraintModelDevice(const ConstraintModel& c) {
     view_.sphere_mask = sphere_mask_.data();
     view_.box_mask = box_mask_.data();
     view_.capsule_mask = capsule_mask_.data();
+    view_.sphere_friction = sphere_friction_.data();
+    view_.box_friction = box_friction_.data();
+    view_.capsule_friction = capsule_friction_.data();
+    view_.plane_friction = plane_friction_.data();
     view_.pair_ss = pair_ss_.data();
     view_.pair_sc = pair_sc_.data();
     view_.pair_cc = pair_cc_.data();
