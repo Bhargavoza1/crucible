@@ -12,7 +12,7 @@
 // up to 0.34 m and down to y = -0.20 in the arm frame; the hand points down below 0.22 m
 // (approach_z_lo / hi 0.22 / 0.30); the IK's rest posture (the posture its null space pulls
 // to) is the arm with its TCP low in front (work_goal), not the start posture, so both
-// arms reach the cabinet and across the middle; within 3-12 cm of home it blends to the
+// arms reach the cabinet and across the middle; within 3-8 cm of home it blends to the
 // start posture (gain 0.5; the hand's axis and pointing blend to the start pose's too), so
 // a hand sent home ends in the start pose. Start (home): the real robot's start, from the
 // NIATphysicalAI/openarm_marker_drawer_3cam demos (204 episodes; the mean of the left arm
@@ -222,7 +222,7 @@ struct OpenArmDrawerTask {
         float move = 0.02f, turn = 0.1f, finger_open = 0.5f, max_speed = 0.35f;
         int ik_steps = 3;
         float posture_gain = 0.2f, upright_gain = 0.5f;
-        float home_posture_gain = 0.5f, home_near = 0.03f, home_far = 0.12f;  // near home: pull to the start posture (far: from 0.27 m over home the hand must already turn toward the start pose, pointing down it stops at 0.25 m)
+        float home_posture_gain = 0.5f, home_near = 0.03f, home_far = 0.08f;  // near home: pull to the start posture
         float work_goal[3] = {0.42f, 0.10f, 0.16f};  // the IK's rest posture: the arm's TCP here (left arm frame)
         float home_joint_noise = 0.03f, done_dist = 0.04f, done_joint = 0.10f;  // done: TCP this near home, each arm joint this near (rad) the start
         // reward (openarm_handover's)
