@@ -76,4 +76,28 @@ TEST(CapsuleBox, MatchesMujoco) {
     EXPECT_EQ(cases, 400);
 }
 
+// A capsule lying sunk into a box's top face (its segment 5 mm under it): MuJoCo's rule gives
+// one end only; capsule_box_contact_points adds the other end, so both ends push it out
+// and it cannot turn about one end into the box (Phase 14: a marker dropped into a drawer).
+TEST(CapsuleBox, SunkCapsuleGetsBothEnds) {
+    const Mat3 R = quat_to_mat3(Quat{0, 0, 0, 1});
+    const Vec3 bc{0, 0, 0}, h{0.079f, 0.0924f, 0.03f};  // a drawer's floor (as the drawer task's, deeper)
+    const float hl = 0.0585f, r = 0.009f;
+    const Vec3 pc{-0.036f, 0.018f, h.z - 0.005f}, a{0, 1, 0};  // the segment 5 mm under the face
+    float sp[2];
+    ASSERT_EQ(capsule_box_points(pc, a, hl, r, bc, R, h, sp), 1);  // MuJoCo's rule
+    ASSERT_EQ(capsule_box_contact_points(pc, a, hl, r, bc, R, h, sp), 2);
+    EXPECT_FLOAT_EQ(sp[0], -sp[1]);
+    for (int i = 0; i < 2; ++i) {
+        float dist;
+        Vec3 n_out;
+        ASSERT_TRUE(sphere_box(pc + a * (hl * sp[i]), r, bc, R, h, dist, n_out));
+        EXPECT_NEAR(dist, -0.014f, 1e-4f);
+        EXPECT_NEAR(n_out.z, 1.0f, 1e-5f);  // out through the top
+    }
+    // resting on the face (not sunk): MuJoCo's two points, unchanged
+    const Vec3 up{0.0f, 0.01f, h.z + r - 0.001f};
+    EXPECT_EQ(capsule_box_points(up, a, hl, r, bc, R, h, sp), capsule_box_contact_points(up, a, hl, r, bc, R, h, sp));
+}
+
 }  // namespace

@@ -30,8 +30,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CELL = os.path.join(HERE, "..", "assets", "robots", "openarm", "openarm_cell.cmesh")
 
 CABINET = (0.88, 0.88, 0.86)
-FRONT = (0.80, 0.66, 0.47)
-HANDLE = (0.25, 0.25, 0.27)
+FRONT = (0.07, 0.07, 0.08)   # the drawers: black
+HANDLE = (0.10, 0.62, 0.22)  # their handles: green
 MARKER = {"marker_blue": ((0.95, 0.95, 0.93), (0.10, 0.30, 0.90)),
           "marker_red": ((0.06, 0.06, 0.07), (0.85, 0.10, 0.10))}
 

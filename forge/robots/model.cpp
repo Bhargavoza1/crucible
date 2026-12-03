@@ -54,6 +54,8 @@ void RobotModel::validate() const {
     if (!dof_damping.empty() && static_cast<int>(dof_damping.size()) != nv) fail("dof_damping must have nv entries");
     for (float a : dof_armature) if (!(a >= 0.0f)) fail("armature must be >= 0");
     for (float d : dof_damping) if (!(d >= 0.0f)) fail("damping must be >= 0");
+    if (!dof_frictionloss.empty() && static_cast<int>(dof_frictionloss.size()) != nv) fail("dof_frictionloss must have nv entries");
+    for (float d : dof_frictionloss) if (!(d >= 0.0f)) fail("frictionloss must be >= 0");
     if (nv > kMaxDofs) fail("more than kMaxDofs dofs");
     const size_t un = static_cast<size_t>(n);
     if (jtype.size() != un || qadr.size() != un || dadr.size() != un || jaxis.size() != 3 * un ||
@@ -114,6 +116,7 @@ int add_free_box(RobotModel& m, const std::string& name, Vec3 half, float mass) 
     m.joint_limited.push_back(false);
     if (!m.dof_armature.empty()) m.dof_armature.insert(m.dof_armature.end(), 6, 0.0f);
     if (!m.dof_damping.empty()) m.dof_damping.insert(m.dof_damping.end(), 6, 0.0f);
+    if (!m.dof_frictionloss.empty()) m.dof_frictionloss.insert(m.dof_frictionloss.end(), 6, 0.0f);
     m.nq += 7;
     m.nv += 6;
     m.boxes.push_back({b, {0, 0, 0}, quat_identity(), half});

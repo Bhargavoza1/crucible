@@ -131,6 +131,12 @@ ConstraintModel::ConstraintModel(const RobotModel& m, const ConstraintOptions& o
             limit_upper.push_back(m.joint_upper[b]);
         }
     }
+    if (!m.dof_frictionloss.empty())
+        for (int d = 0; d < m.nv; ++d)
+            if (m.dof_frictionloss[size_t(d)] > 0.0f) {
+                friction_dadr.push_back(d);
+                friction_loss.push_back(m.dof_frictionloss[size_t(d)]);
+            }
     for (const auto& s : m.spheres) {
         if (!body_moves(m, s.body)) continue;  // welded to the world: MuJoCo skips it too
         if (touches_nothing(s.contype, s.conaffinity)) continue;
@@ -242,7 +248,8 @@ int ConstraintModel::max_rows() const {
                 contacts += 2;
     }
     contacts += long(pair_ss.size() / 2) + long(pair_sc.size() / 2) + 2L * long(pair_cc.size() / 2);
-    return 2 * static_cast<int>(limit_qadr.size()) + rows_per_contact * static_cast<int>(contacts);
+    return static_cast<int>(friction_dadr.size()) + 2 * static_cast<int>(limit_qadr.size()) +
+           rows_per_contact * static_cast<int>(contacts);
 }
 
 ConstraintView ConstraintModel::view() const {
@@ -256,6 +263,9 @@ ConstraintView ConstraintModel::view() const {
     v.limit_upper = limit_upper.data();
     v.nsphere = static_cast<int>(sphere_radius.size());
     v.sphere_body = sphere_body.data();
+    v.nfriction = int(friction_dadr.size());
+    v.friction_dadr = friction_dadr.data();
+    v.friction_loss = friction_loss.data();
     v.sphere_pos = sphere_pos.data();
     v.sphere_radius = sphere_radius.data();
     v.nplane = static_cast<int>(plane_point.size() / 3);
@@ -303,6 +313,7 @@ ConstraintView ConstraintModel::view() const {
     v.B = 2.0f / std::max(1e-15f, dmax * timeconst);
     v.friction = opt.friction;
     v.impratio = opt.impratio;
+    v.capsule_box_both_ends = opt.capsule_box_both_ends ? 1 : 0;
     v.max_rows = max_rows();
     v.max_iterations = opt.max_iterations;
     return v;

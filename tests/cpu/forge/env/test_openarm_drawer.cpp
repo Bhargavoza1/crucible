@@ -101,7 +101,7 @@ TEST(OpenArmDrawer, SceneAtRest) {
     EXPECT_LT(worst_c, 0.0003f);
 }
 
-// The scripted expert's left hand hooks drawer 1's handle and pulls it open (7.5 cm or
+// The scripted expert's left hand pinches drawer 1's handle and pulls it open (10 cm or
 // more) in 90% or more of the envs within 6 s.
 TEST(OpenArmDrawer, ExpertOpensDrawer) {
     const int N = 32;
@@ -123,8 +123,8 @@ TEST(OpenArmDrawer, ExpertOpensDrawer) {
     EXPECT_GE(open, N * 9 / 10);
 }
 
-// The scripted expert does the whole task (drawer open, blue marker in, drawer closed,
-// hands home) in 40% or more of the envs (about 60% in a long run; demos keep only the
+// The scripted expert does the whole task (drawer open, blue marker dropped in, drawer
+// closed, hands home) in 70% or more of the envs (29 / 32 here; demos keep only the
 // successful episodes: collect_app --only_success true); every stage is counted.
 TEST(OpenArmDrawer, ExpertDoesTask) {
     const int N = 32;
@@ -172,7 +172,35 @@ TEST(OpenArmDrawer, ExpertDoesTask) {
     for (size_t k = 0; k < m.size(); ++k)
         std::printf(" %s %.2f", names[k].c_str(), m[k] * T::kMaxEpisodeSteps * N / std::max(1, done_all));
     std::printf("; return %.2f\n", ret / std::max(1, done));
-    EXPECT_GE(done, N * 4 / 10);
+    EXPECT_GE(done, N * 7 / 10);
+}
+
+// Drawer 1, pulled open by the expert and let go, stays where it is (dry joint friction,
+// 4 N): it moves less than 3 mm while the right hand carries the marker over (steps
+// 120-190, before the marker is dropped in).
+TEST(OpenArmDrawer, DrawerStaysOpenWhenLetGo) {
+    const int N = 16;
+    auto env = make_env_cpu(drawer_opts(N));
+    const T::Params p = T::make_params(env->model());
+    std::vector<float> a(N * 10);
+    std::vector<float> d0(N, 0.0f);
+    Env::HostCopy h;
+    const int nq = env->model().nq;
+    float worst = 0.0f;
+    int open = 0;
+    for (int t = 0; t <= 190; ++t) {
+        env->expert_actions(a.data());
+        env->step(a.data());
+        env->download(h);
+        for (int e = 0; e < N; ++e) {
+            const float d = h.qpos[size_t(e) * nq + p.drawer_q[0]];
+            if (t == 120) d0[size_t(e)] = d, open += d > p.open_ok;
+            if (t > 120 && d0[size_t(e)] > p.open_ok) worst = std::fmax(worst, std::fabs(d - d0[size_t(e)]));
+        }
+    }
+    std::printf("openarm_drawer: %d / %d drawers open at step 120; moved at most %.4f m after\n", open, N, worst);
+    EXPECT_GE(open, N * 9 / 10);
+    EXPECT_LT(worst, 0.003f);
 }
 
 // Holding still earns no progress (the potential only moves with the state).

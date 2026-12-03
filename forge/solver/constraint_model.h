@@ -4,6 +4,8 @@
 // constants. Built once on the host; ConstraintView is the pointer struct the
 // FORGE_HD code reads (host or device memory).
 //
+// Dry joint friction (Phase 14): one row per dof with RobotModel::dof_frictionloss > 0
+// (MuJoCo's friction loss rows, before the limits).
 // Contacts: collision spheres vs planes and the heightfield (Phase 6, 8d),
 // (Phase 9a) boxes vs planes and spheres vs boxes of other bodies, (Phase 10)
 // capsules vs planes and boxes of other bodies, (Phase 10b) box vs box, and
@@ -31,6 +33,10 @@ struct ConstraintOptions {
     float friction = 1.0f;   // sliding friction sphere vs plane (MuJoCo: max of the two geoms). 0 = frictionless
     float impratio = 1.0f;   // friction-to-normal impedance ratio (MuJoCo opt.impratio)
     int max_iterations = 50; // Newton iterations; it usually stops after 1-5
+    // capsule vs box (Phase 14): also collide the capsule's other end when MuJoCo's rule
+    // gives one end whose center is inside the box (capsule_box_contact_points). Off: MuJoCo's
+    // points exactly. On for light capsules dropped onto thin boxes (openarm_drawer).
+    bool capsule_box_both_ends = false;
 };
 
 struct ConstraintView {
@@ -40,6 +46,9 @@ struct ConstraintView {
     const int* limit_dadr = nullptr;       // [nlimit]
     const float* limit_lower = nullptr;    // [nlimit]
     const float* limit_upper = nullptr;    // [nlimit]
+    int nfriction = 0;                     // dofs with dry friction (Phase 14, MuJoCo frictionloss)
+    const int* friction_dadr = nullptr;    // [nfriction]
+    const float* friction_loss = nullptr;  // [nfriction] the most force the row holds (N or N m)
     int nsphere = 0;                       // spheres on bodies that can move
     const int* sphere_body = nullptr;      // [nsphere]
     const float* sphere_pos = nullptr;     // [3 * nsphere] in the body frame
@@ -80,6 +89,7 @@ struct ConstraintView {
     float K = 0, B = 0;      // aref = -B * vel - K * imp * pos
     float solimp[5] = {};
     float friction = 0, impratio = 1;
+    int capsule_box_both_ends = 0;  // ConstraintOptions
     int max_rows = 0;        // most rows one env can have
     int max_iterations = 0;
 };
@@ -101,6 +111,8 @@ public:
     ConstraintOptions opt;
     std::vector<int> limit_qadr, limit_dadr;
     std::vector<float> limit_lower, limit_upper;
+    std::vector<int> friction_dadr;
+    std::vector<float> friction_loss;
     std::vector<int> sphere_body;
     std::vector<float> sphere_pos, sphere_radius;
     std::vector<float> plane_normal, plane_point;

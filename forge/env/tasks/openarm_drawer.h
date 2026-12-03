@@ -20,7 +20,7 @@
 // openarm_drawer.cmesh) stands with its front face at x = 0.53, centered at y = 0.12. It
 // is a body on a slide joint held to +-0.1 mm (solver contacts need a body that can
 // move); each drawer is its child on a slide joint along -x (opening toward the robot, 0
-// to 13 cm, damping 3 N s/m). Collision: boxes cut to the CAD sizes (the cabinet's walls,
+// to 13 cm, dry friction 4 N, damping 5 N s/m). Collision: boxes cut to the CAD sizes (the cabinet's walls,
 // bottom, shelf and top; each drawer's front, floor, walls and its D-shaped handle: the
 // grip bar and both legs). The cabinet and drawers touch the arms, the pads and the
 // markers, not the table and not each other (contype 8, conaffinity 2 | 4 | 16); the parts
@@ -40,7 +40,7 @@
 //      position (3) and quaternion w x y z (4, w >= 0) (48-54), the red marker's (55-61),
 //      drawer 1's and drawer 2's opening (m, 62-63), last action (64-73).
 //   stages (stage(); task_state keeps the highest per episode, max_stage()):
-//      0 start, 1 drawer 1 open (>= 9 cm), 2 the right hand holds the blue marker, 3 the
+//      0 start, 1 drawer 1 open (>= 10 cm), 2 the right hand holds the blue marker, 3 the
 //      blue marker in drawer 1 (resting inside it, held by neither hand), 4 drawer 1
 //      closed (< 1 cm) with it inside, 5 done. Every stage is a state check.
 //   done: the blue marker in drawer 1, the red one not, drawer 1 closed, drawer 2 closed
@@ -61,20 +61,23 @@
 //      area, 6 cm or more apart), each long side within +-30 degrees of the right arm's
 //      preferred grip there; which one is nearer: random. Randomization: table friction
 //      0.6-1.2, marker mass x0.5-2.
-//   expert (scripted, true state; each arm in its arm frame). About half of the episodes
-//      end done (CPU test); collect demos with --only_success true. The tilted hand holds
-//      the round marker by its lowest pads, so the marker can swing, drop or land on its end.
-//     left:  drawer 1 open less than 7.5 cm (or holding the
+//   expert (scripted, true state; each arm in its arm frame). About 9 in 10 episodes end
+//      done (CPU, 32 envs: 29); collect demos with --only_success true. The tilted hand holds
+//      the round marker by its lowest pads, so it can slip out while being picked up.
+//     left:  drawer 1 open less than 10 cm (or holding the
 //            bar and below open_goal), the marker not in   -> fingers part open, over the
 //                                                            grip bar, down (one finger in
 //                                                            the handle's opening), pinch
-//                                                            the bar, pull to ~10 cm, let go
+//                                                            the bar, pull to ~12 cm, let go
 //            the marker in, the right hand clear           -> pinch it again, push it closed
 //            else                                          -> part open, straight up, home
 //     right: holding the blue marker, the drawer open
-//            >= 7.5 cm and the left hand home              -> over the place point (the
-//                                                            marker along y), down until its
-//                                                            low end nears the floor, let go
+//            >= 10 cm and the left hand home               -> high (0.33 m) over the drop
+//                                                            point (the marker along y); once
+//                                                            it hangs still, its low end over
+//                                                            the walls: fingers wide open, it
+//                                                            falls in (the hand never goes
+//                                                            down into the drawer)
 //            holding it, else                              -> carry it high (0.33 m) to the
 //                                                            wait point and wait
 //            the blue marker on the table                  -> pick it (its middle under
@@ -112,6 +115,10 @@ struct OpenArmDrawerTask {
     static constexpr int kMarkers = 2, kBlue = 0, kRed = 1;
     static constexpr float kMarkerHalfX = 0.0675f, kMarkerR = 0.009f;  // the marker: half length (its x), radius
     static constexpr int kDrawers = 2;
+    // the drawers' sliding resistance: dry friction (frictionloss, N; it holds still under a
+    // smaller push) plus damping
+    static constexpr float kDrawerFriction = 4.0f;  // N
+    static constexpr float kDrawerDamping = 5.0f;   // N s / m
     static constexpr float kFingerKp = 30.0f;  // a firmer grip than openarm_handover's 10 (a thin, round marker)
     static constexpr float kMarkerRollDamping = 5e-5f;  // N m s / rad, on each turning dof of a marker
     // friction factors per material (Phase 14; a contact: the env's friction x the larger of its
@@ -143,7 +150,10 @@ struct OpenArmDrawerTask {
         const float dz = d == 0 ? 0.0f : kDrawerDz;
         const BoxDef b[kDrawerBoxes] = {
             {{-0.0015f, 0.0f, 0.1584f}, {0.006f, 0.1f, 0.0516f}},           // front (top drawer's)
-            {{0.0835f, 0.0f, 0.1076f + dz}, {0.079f, 0.0924f, 0.0025f}},    // floor (top 0.1101)
+            // floor (top 0.1101). The CAD floor is 5 mm thick; the box goes 25 mm down (into the
+            // empty space over the drawer below; drawers do not touch each other): a dropped
+            // marker sinks ~1.5 cm into it for a moment, and a thin box would let it through
+            {{0.0835f, 0.0f, 0.0976f + dz}, {0.079f, 0.0924f, 0.0125f}},
             {{0.0835f, 0.0899f, 0.1562f + dz}, {0.079f, 0.0025f, 0.0461f}},  // left wall
             {{0.0835f, -0.0899f, 0.1562f + dz}, {0.079f, 0.0025f, 0.0461f}},  // right wall
             {{0.16f, 0.0f, 0.1562f + dz}, {0.0025f, 0.0874f, 0.0461f}},     // back wall
@@ -177,8 +187,8 @@ struct OpenArmDrawerTask {
         // the scene
         float cab[3] = {0.53f, 0.12f, 0.0f};  // the cabinet frame's origin (world): front face, middle, table
         float open_max = 0.13f;     // drawer travel
-        float open_goal = 0.098f;   // the expert opens drawer 1 this far
-        float open_ok = 0.09f;      // stage 1, and the right hand may place from here
+        float open_goal = 0.12f;    // the expert opens drawer 1 this far
+        float open_ok = 0.10f;      // stage 1, and the right hand may place from here
         float closed_ok = 0.01f, closed_other = 0.02f;  // done: drawer 1, drawer 2 closed
         float place_x = 0.045f, place_y = 0.0f;  // the place point: drawer 1's frame (the open part; toward the right arm)
         float inside_margin = 0.002f;
@@ -226,7 +236,8 @@ struct OpenArmDrawerTask {
         float exp_xy = 0.006f, exp_turn = 0.08f, exp_z = 0.005f;
         float grasp_z_min = 0.017f, pick_shift = 0.022f;           // the TCP's lowest grasp height (the pads clear the table)
         float hover_dz = 0.06f, carry_z = 0.33f, return_z = 0.27f;
-        float place_xy = 0.008f, place_drift = 0.02f, place_gain = 0.25f, place_speed = 0.12f, carry_speed = 0.25f, place_tcp_min = 0.06f, tip_sign = 0.0f, release_dz = 0.02f, release_open = 0.16f;  // let go this far above the floor, open this much
+        float place_xy = 0.008f, place_gain = 0.25f, place_speed = 0.12f, carry_speed = 0.25f, release_open = 0.16f;
+        float drop_clear = 0.22f, drop_still = 0.03f;  // drop the marker when its low end is this high (world z) and it moves slower than this (m/s)
         float wait_dy = 0.22f;                // the wait point: the place point moved this far toward the right arm
         float handle_hover = 0.08f;           // above the bar before going down to it
         float drawer_tol = 0.004f;            // closing: the drawer this near 0: let go
@@ -236,7 +247,7 @@ struct OpenArmDrawerTask {
         float turn_near_lo = 0.04f, turn_near_hi = 0.10f;
         float clear_dist = 0.12f, clear_z = 0.22f;  // the right hand clear of the drawer (to close it)
         float clear_home = 0.05f;             // the left hand clear: this near home
-        float exp_reopen = 0.075f, exp_place_open = 0.075f;  // the left opens drawer 1 again below this; the right places above this
+        float exp_reopen = 0.10f, exp_place_open = 0.10f;  // the left opens drawer 1 again below this; the right places above this
         bool randomize = true;
         float friction_lo = 0.8f, friction_hi = 1.2f, mass_lo = 0.5f, mass_hi = 2.0f;
     };
@@ -346,8 +357,12 @@ struct OpenArmDrawerTask {
         m.dof_armature[size_t(m.dadr[cab])] = 1.0f, m.dof_damping[size_t(m.dadr[cab])] = 500.0f;
         for (int d = 0; d < kDrawers; ++d) {
             const int b = m.body_index(d == 0 ? "drawer1" : "drawer2");
-            m.dof_armature[size_t(m.dadr[b])] = 0.05f, m.dof_damping[size_t(m.dadr[b])] = 3.0f;
+            m.dof_armature[size_t(m.dadr[b])] = 0.05f, m.dof_damping[size_t(m.dadr[b])] = kDrawerDamping;
         }
+        // dry friction on each drawer's slide: it stays where it is let go and does not drift
+        m.dof_frictionloss.assign(size_t(m.nv), 0.0f);
+        for (int d = 0; d < kDrawers; ++d)
+            m.dof_frictionloss[size_t(m.dadr[m.body_index(d == 0 ? "drawer1" : "drawer2")])] = kDrawerFriction;
         // a marker rolls, but not far: damping on its turning (no rolling friction in the solver)
         for (int k = 0; k < kMarkers; ++k) {
             const int b = m.body_index(k == kBlue ? "marker_blue" : "marker_red");
@@ -455,6 +470,7 @@ struct OpenArmDrawerTask {
     }
     static void setup_constraints(ConstraintModel& c) {
         c.opt.impratio = 10.0f;
+        c.opt.capsule_box_both_ends = true;  // a dropped marker sinks into the drawer's floor for a moment
         c.add_ground(kFrictionTable);
     }
 
@@ -1107,47 +1123,35 @@ struct OpenArmDrawerTask {
         }
         write_action(p, s, n, goal, turn_goal, grip, p.expert_speed, p.expert_speed, a);
     }
-    // The right hand holding the blue marker: carry it (at carry_z) to the wait point
-    // (beside the drawer) or, 'place', over the place point, down, let go.
+    // The right hand holding the blue marker: carry it high (carry_z) to the wait point (beside
+    // the drawer) or, 'place', over the drop point, then open the fingers wide and let it fall
+    // in. The hand never goes down into the drawer (it cannot catch on it or drag it).
     FORGE_HD static void place_job(const Params& p, const EnvView& v, int e, bool place, float* a) {
         const int s = 1;
         const ArmNow n = arm_now(p, v, e, s);
         const Vec3 c = mirror(s, marker_pos(p, v, e, kBlue));
         const Vec3 pp = mirror(s, place_point(p, v, e));
-        Vec3 tc = place ? pp : pp + Vec3{0.0f, p.wait_dy, 0.0f};  // arm frame: +y is away from the drawer
-        {
-            // the marker hangs tilted: let go of it so that, once its low end lands and it tips
-            // flat, its middle is at the place point
-            Vec3 ax = mirror(s, marker_axis(p, v, e, kBlue));
-            if (ax.z < 0.0f) ax = ax * -1.0f;  // low end -> high end
-            const float hx = sqrtf(ax.x * ax.x + ax.y * ax.y);
-            if (place && hx > 1e-3f) tc = tc + p.tip_sign * Vec3{ax.x / hx, ax.y / hx, 0.0f} * (kMarkerHalfX * (1.0f - hx));
-        }
+        const Vec3 tc = place ? pp : pp + Vec3{0.0f, p.wait_dy, 0.0f};  // arm frame: +y is away from the drawer
         const Vec3 off = n.hm - c;
         const float ex = tc.x - c.x, ey = tc.y - c.y, dt = sqrtf(ex * ex + ey * ey);
-        const float carry = p.carry_z;  // the TCP's height while carrying
+        const float carry = p.carry_z;  // the TCP's height while carrying and when letting go
         Vec3 goal = n.h;
-        float grip = 1.0f, sz = p.expert_speed, turn_goal = n.plan_turn;
+        float grip = 1.0f, turn_goal = n.plan_turn;
         const bool lifted = n.hm.z > carry - 0.03f;
         if (lifted) turn_goal = p.meet_turn;  // turn once up (the marker along y)
-        // near the target: move the planned TCP by the marker's measured error (no steady offset)
-        const Vec3 fine{n.h.x + p.place_gain * ex, n.h.y + p.place_gain * ey, 0.0f};
-        const bool descending = place && !lifted && dt < p.place_drift;
-        // the marker's lowest point (it hangs tilted in the grip)
+        // the marker's lowest point (it hangs tilted in the grip): let go only when it is clear of the drawer
         const float low = c.z - kMarkerHalfX * fabsf(marker_axis(p, v, e, kBlue).z) - kMarkerR;
-        if (dt > 0.03f && !descending) {
-            goal = lifted ? Vec3{tc.x + off.x, tc.y + off.y, carry} : Vec3{n.h.x, n.h.y, carry};  // up first
-        } else if (!place || (lifted && dt > p.place_xy) || (!lifted && !descending)) {
-            goal = Vec3{fine.x, fine.y, carry};
-        } else if (low > floor_top(0) + p.release_dz && n.hm.z > floor_top(0) + p.place_tcp_min) {
-            // down until the marker's low end nears the floor (the hand stays above the drawer's walls)
-            goal = Vec3{fine.x, fine.y, fmaxf(n.h.z - (low - floor_top(0) - 0.5f * p.release_dz), floor_top(0) + p.place_tcp_min - 0.005f)};
-            sz = low < floor_top(0) + 0.04f ? p.expert_land_speed : p.expert_speed;
-            turn_goal = p.meet_turn;
-        } else {
-            goal = n.h, grip = grip_for(p, p.release_open);
-        }
-        write_action(p, s, n, goal, turn_goal, grip, dt < 0.03f ? p.place_speed : p.carry_speed, fminf(sz, p.carry_speed), a);
+        const float* mv = v.qvel(e) + p.marker_d[kBlue];  // the marker's velocity: let go once it stops swinging
+        const bool clear = low > p.drop_clear && sqrtf(mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2]) < p.drop_still;
+        if (!lifted && dt > 0.03f)
+            goal = Vec3{n.h.x, n.h.y, carry};  // up first
+        else if (dt > 0.03f)
+            goal = Vec3{tc.x + off.x, tc.y + off.y, carry};
+        else if (!place || dt > p.place_xy || !clear)  // near: move by the marker's measured error
+            goal = Vec3{n.h.x + p.place_gain * ex, n.h.y + p.place_gain * ey, carry};
+        else
+            goal = n.h, grip = -1.0f;  // drop: fingers wide open
+        write_action(p, s, n, goal, turn_goal, grip, dt < 0.03f ? p.place_speed : p.carry_speed, p.carry_speed, a);
     }
     FORGE_HD static void expert(const Params& p, const EnvView& v, int e, float* a) {
         Fk f;

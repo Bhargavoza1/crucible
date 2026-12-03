@@ -64,6 +64,9 @@ struct RobotModel {
     std::vector<float> joint_lower, joint_upper, joint_effort, joint_damping;  // per body (unused for free/fixed)
     std::vector<bool> joint_limited;
     std::vector<float> dof_armature, dof_damping;  // [nv] each, or empty (= 0)
+    // Dry friction per dof (Phase 14, MuJoCo's dof_frictionloss): the solver's friction rows
+    // hold the dof still up to this force (N or N m); [nv] or empty (= 0)
+    std::vector<float> dof_frictionloss;
 
     // Collision spheres (Phase 5 collides only spheres and planes).
     // Collision filter of every sphere, box and capsule (Phase 10d, MuJoCo's rule):

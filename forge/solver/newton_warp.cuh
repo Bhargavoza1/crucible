@@ -14,6 +14,7 @@
 // Results can differ from the CPU in the last bits: the Cholesky here updates
 // column by column (right-looking), the CPU version row by row.
 #include "forge/solver/constraints.h"
+#include "forge/solver/newton.h"  // next_switch, cross_switch (friction rows)
 
 namespace forge {
 
@@ -102,7 +103,7 @@ __device__ inline bool newton_solve_warp(int lane, int nv, const float* M, Const
             float s = -cw.aref[r];
             for (int i = 0; i < nv; ++i) s += J[i] * qacc[i];
             cw.jar[r] = s;
-            cw.state[r] = s < 0.0f ? 1 : 0;
+            cw.state[r] = row_zone(cw, r, s);
         }
         __syncwarp();
         // M a and the gradient (one dof per lane); grad holds -gradient.
@@ -111,8 +112,12 @@ __device__ inline bool newton_solve_warp(int lane, int nv, const float* M, Const
             for (int j = 0; j < nv; ++j) s += M[i * nv + j] * qacc[j];
             cw.Ma[i] = s;
             float g = s - cw.qfrc_smooth[i];
-            for (int r = 0; r < ne; ++r)
-                if (cw.state[r]) g += cw.J[r * nv + i] * (cw.D[r] * cw.jar[r]);
+            for (int r = 0; r < ne; ++r) {
+                if (cw.state[r] == 1)
+                    g += cw.J[r * nv + i] * (cw.D[r] * cw.jar[r]);
+                else if (cw.type[r] == kRowFriction)
+                    g += cw.J[r * nv + i] * (cw.state[r] == 0 ? -cw.pos[r] : cw.pos[r]);
+            }
             cw.grad[i] = -g;
         }
         // H, lower triangle (one entry per lane).
@@ -121,7 +126,7 @@ __device__ inline bool newton_solve_warp(int lane, int nv, const float* M, Const
             if (j > i) continue;
             float h = M[k];
             for (int r = 0; r < ne; ++r)
-                if (cw.state[r]) h += cw.D[r] * cw.J[r * nv + i] * cw.J[r * nv + j];
+                if (cw.state[r] == 1) h += cw.D[r] * cw.J[r * nv + i] * cw.J[r * nv + j];
             cw.H[k] = h;
         }
         __syncwarp();
@@ -156,20 +161,21 @@ __device__ inline bool newton_solve_warp(int lane, int nv, const float* M, Const
         int switches = 0;
         if (lane == 0) {
             float s1 = 0.0f, s2 = 0.0f;
-            for (int r = 0; r < ne; ++r)
-                if (cw.state[r]) {
+            for (int r = 0; r < ne; ++r) {
+                if (cw.state[r] == 1) {
                     s1 += cw.D[r] * cw.Jd[r] * cw.jar[r];
                     s2 += cw.D[r] * cw.Jd[r] * cw.Jd[r];
+                } else if (cw.type[r] == kRowFriction) {
+                    s1 += (cw.state[r] == 0 ? -cw.pos[r] : cw.pos[r]) * cw.Jd[r];
                 }
+            }
             for (;;) {
                 const float t_min_piece = -(g0 + s1) / (dMd + s2);
                 int next = -1;
                 float t_next = 0.0f;
                 for (int r = 0; r < ne; ++r) {
-                    if (cw.state[r] & 2) continue;
-                    const bool on = cw.state[r] & 1;
-                    if (on ? !(cw.Jd[r] > 0.0f) : !(cw.Jd[r] < 0.0f)) continue;
-                    const float tr = -cw.jar[r] / cw.Jd[r];
+                    const float tr = next_switch(cw, r);
+                    if (tr < 0.0f) continue;
                     if (next < 0 || tr < t_next) {
                         next = r;
                         t_next = tr;
@@ -179,15 +185,7 @@ __device__ inline bool newton_solve_warp(int lane, int nv, const float* M, Const
                     t = t_min_piece;
                     break;
                 }
-                const float Dj = cw.D[next] * cw.Jd[next];
-                if (cw.state[next] & 1) {
-                    s1 -= Dj * cw.jar[next];
-                    s2 -= Dj * cw.Jd[next];
-                } else {
-                    s1 += Dj * cw.jar[next];
-                    s2 += Dj * cw.Jd[next];
-                }
-                cw.state[next] = ((cw.state[next] & 1) ^ 1) | 2;
+                cross_switch(cw, next, s1, s2);
                 t = t_next;
                 ++switches;
             }
@@ -205,8 +203,8 @@ __device__ inline bool newton_solve_warp(int lane, int nv, const float* M, Const
         float s = -cw.aref[r];
         for (int i = 0; i < nv; ++i) s += J[i] * qacc[i];
         cw.jar[r] = s;
-        cw.state[r] = s < 0.0f ? 1 : 0;
-        cw.force[r] = s < 0.0f ? -cw.D[r] * s : 0.0f;
+        cw.state[r] = row_zone(cw, r, s);
+        cw.force[r] = row_force(cw, r, s);
     }
     __syncwarp();
     return true;

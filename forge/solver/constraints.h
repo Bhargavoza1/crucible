@@ -56,7 +56,9 @@
 
 namespace forge {
 
-enum ConstraintRowType : int { kRowLimit = 0, kRowContact = 1 };
+// kRowFriction (Phase 14): a dof's dry friction (MuJoCo's friction loss): two-sided, its
+// force is at most pos (= the friction loss) either way: Huber cost in the Newton solver.
+enum ConstraintRowType : int { kRowLimit = 0, kRowContact = 1, kRowFriction = 2 };
 
 // Scratch and results for one env. Sized by ConstraintView::max_rows and nv.
 struct ConstraintWork {
@@ -71,7 +73,7 @@ struct ConstraintWork {
     float* D;          // [max_rows]
     float* jar;        // [max_rows] J qacc - aref
     float* Jd;         // [max_rows] J * search direction
-    float* force;      // [max_rows] result, >= 0
+    float* force;      // [max_rows] result, >= 0 (friction rows: either sign)
     int* state;        // [max_rows] 1 = active (jar < 0)
     float* qfrc_smooth;  // [nv] tau + actuators - bias
     float* qacc_smooth;  // [nv] M^-1 qfrc_smooth (no constraints)
@@ -369,6 +371,21 @@ FORGE_HD int capsule_box_points(Vec3 pc, Vec3 a, float hl, float r, Vec3 bc, con
         return 2;
     }
     return 1;
+}
+
+// The points the solver collides (Phase 14): capsule_box_points, plus the capsule's other
+// end when MuJoCo's rule gives only one end and that end's center is inside the box (else
+// exactly MuJoCo's points). With one end inside the box (a fast or heavy
+// capsule pressed in), MuJoCo returns that end alone; a capsule lying sunk into a face then
+// gets one contact at one end, turns about it and goes through the box. The added end is
+// only a contact when it touches the box (the caller's sphere_box test).
+FORGE_HD int capsule_box_contact_points(Vec3 pc, Vec3 a, float hl, float r, Vec3 bc, const Mat3& R, Vec3 h, float* s) {
+    int n = capsule_box_points(pc, a, hl, r, bc, R, h, s);
+    if (n == 1 && fabsf(s[0]) == 1.0f && hl > 0.0f) {
+        const Vec3 e = transpose(R) * (pc + a * (hl * s[0]) - bc);  // that end, box frame
+        if (fabsf(e.x) < h.x && fabsf(e.y) < h.y && fabsf(e.z) < h.z) s[1] = -s[0], n = 2;  // inside the box
+    }
+    return n;
 }
 
 // Collision filter (MuJoCo): shapes a and b may touch when (contype_a & conaffinity_b)
@@ -705,6 +722,22 @@ FORGE_HD int box_box(Vec3 c1, const Mat3& R1, Vec3 h1, Vec3 c2, const Mat3& R2, 
     return na;
 }
 
+// ---- Newton cost of one row (Phase 14: friction rows) -----------------------------------
+// The zone of a row at residual x = J qacc - aref: one-sided rows: 1 active (x < 0, cost
+// 1/2 D x^2), 0 off. Friction rows (floss = cw.pos): 1 quadratic (|x| < R floss), 0 the
+// linear side x <= -R floss (force +floss), 2 the linear side x >= R floss (force -floss).
+FORGE_HD int row_zone(const ConstraintWork& cw, int r, float x) {
+    if (cw.type[r] != kRowFriction) return x < 0.0f ? 1 : 0;
+    const float b = cw.R[r] * cw.pos[r];
+    return x <= -b ? 0 : (x >= b ? 2 : 1);
+}
+// The row's force for the residual x (the cost's -derivative).
+FORGE_HD float row_force(const ConstraintWork& cw, int r, float x) {
+    const int z = row_zone(cw, r, x);
+    if (cw.type[r] != kRowFriction) return z ? -cw.D[r] * x : 0.0f;
+    return z == 1 ? -cw.D[r] * x : (z == 0 ? cw.pos[r] : -cw.pos[r]);
+}
+
 // ---- contact rows (Phase 11: shared by make_constraints and the warp solver) ----------
 
 // The rows of one contact, written at rows r .. r + nrow - 1 (nrow: contact_rows_per()):
@@ -929,7 +962,8 @@ FORGE_HD void contact_slot(const ModelView& m, const ConstraintView& c, const Dy
         if (dot(bc - pc, bc - pc) > reach * reach) return;
         const Mat3 R = quat_to_mat3(qbb * load_quat(c.box_quat + 4 * j));
         float sp[2];
-        const int np = capsule_box_points(pc, a, hl, radius, bc, R, h, sp);
+        const int np = c.capsule_box_both_ends ? capsule_box_contact_points(pc, a, hl, radius, bc, R, h, sp)
+                                               : capsule_box_points(pc, a, hl, radius, bc, R, h, sp);
         for (int i = 0; i < np; ++i) {
             const Vec3 center = pc + a * (hl * sp[i]);
             float dist;
@@ -1010,9 +1044,26 @@ FORGE_HD void contact_slot(const ModelView& m, const ConstraintView& c, const Dy
     }
 }
 
-// Joint limit rows (first: MuJoCo's order) from row 0; returns the number of rows.
+// Dry friction rows, then joint limit rows (MuJoCo's order) from row 0; returns the
+// number of rows. A friction row (mj_instantiateFriction): J = the dof, pos 0, so imp =
+// dmin and aref = -B vel; R from dof_invweight0; cw.pos holds the friction loss.
 FORGE_HD int limit_rows(const ConstraintView& c, int nv, const float* qpos, const float* qvel, ConstraintWork& cw) {
     int r = 0;
+    for (int k = 0; k < c.nfriction && r < c.max_rows; ++k) {
+        const int d = c.friction_dadr[k];
+        float* J = cw.J + r * nv;
+        for (int i = 0; i < nv; ++i) J[i] = 0.0f;
+        J[d] = 1.0f;
+        const float imp = constraint_impedance(c.solimp, 0.0f);
+        const float R = fmaxf(1e-15f, (1.0f - imp) * c.dof_invweight0[d] / imp);
+        cw.type[r] = kRowFriction;
+        cw.id[r] = k;
+        cw.pos[r] = c.friction_loss[k];
+        cw.R[r] = R;
+        cw.D[r] = 1.0f / R;
+        cw.aref[r] = -c.B * qvel[d];
+        ++r;
+    }
     for (int l = 0; l < c.nlimit; ++l) {
         const float q = qpos[c.limit_qadr[l]];
         for (int side = -1; side <= 1; side += 2) {

@@ -342,6 +342,8 @@ ConstraintModelDevice::ConstraintModelDevice(const ConstraintModel& c) {
     limit_dadr_.upload(c.limit_dadr);
     limit_lower_.upload(c.limit_lower);
     limit_upper_.upload(c.limit_upper);
+    friction_dadr_.upload(c.friction_dadr);
+    friction_loss_.upload(c.friction_loss);
     sphere_body_.upload(c.sphere_body);
     sphere_pos_.upload(c.sphere_pos);
     sphere_radius_.upload(c.sphere_radius);
@@ -373,6 +375,8 @@ ConstraintModelDevice::ConstraintModelDevice(const ConstraintModel& c) {
     view_.limit_dadr = limit_dadr_.data();
     view_.limit_lower = limit_lower_.data();
     view_.limit_upper = limit_upper_.data();
+    view_.friction_dadr = friction_dadr_.data();
+    view_.friction_loss = friction_loss_.data();
     view_.sphere_body = sphere_body_.data();
     view_.sphere_pos = sphere_pos_.data();
     view_.sphere_radius = sphere_radius_.data();
