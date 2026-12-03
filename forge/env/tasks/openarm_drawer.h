@@ -12,7 +12,8 @@
 // up to 0.34 m and down to y = -0.20 in the arm frame; the hand points down below 0.22 m
 // (approach_z_lo / hi 0.22 / 0.30); the IK's rest posture (the posture its null space pulls
 // to) is the arm with its TCP low in front (work_goal), not the start posture, so both
-// arms reach the cabinet and across the middle. Start (home): the TCP at (0.28, +-0.28,
+// arms reach the cabinet and across the middle; within 4-10 cm of home it blends to the
+// start posture (gain 0.5), so a hand sent home ends in the start pose. Start (home): the TCP at (0.28, +-0.28,
 // 0.24), behind and above everything.
 //
 // The cabinet (the CAD model: 200 x 170 x 210 mm, handles 47 mm out of the drawer fronts;
@@ -44,7 +45,8 @@
 //      blue marker in drawer 1 (resting inside it, held by neither hand), 4 drawer 1
 //      closed (< 1 cm) with it inside, 5 done. Every stage is a state check.
 //   done: the blue marker in drawer 1, the red one not, drawer 1 closed, drawer 2 closed
-//      (< 2 cm), both hands open and back within 4 cm of home.
+//      (< 2 cm), both hands open, back within 4 cm of home, each arm joint within 0.1 rad
+//      of the start posture.
 //   episode: ends (terminated) when done; at most 1500 steps (30 s at 50 Hz).
 //   reward: success +20 at the done step; penalties per second, both arms: joint_limits,
 //      arms, table, push (a marker sliding on the table, not held), approach (a hand fast
@@ -207,8 +209,9 @@ struct OpenArmDrawerTask {
         float move = 0.02f, turn = 0.1f, finger_open = 0.5f, max_speed = 0.35f;
         int ik_steps = 3;
         float posture_gain = 0.2f, upright_gain = 0.5f;
+        float home_posture_gain = 0.5f, home_near = 0.04f, home_far = 0.10f;  // near home: pull to the start posture
         float work_goal[3] = {0.42f, 0.10f, 0.16f};  // the IK's rest posture: the arm's TCP here (left arm frame)
-        float home_joint_noise = 0.03f, done_dist = 0.04f;
+        float home_joint_noise = 0.03f, done_dist = 0.04f, done_joint = 0.10f;  // done: TCP this near home, each arm joint this near (rad) the start
         // reward (openarm_handover's)
         float w_success = 20.0f, w_wrong = 5.0f;
         float w_limits = 2.0f, limit_soft = 0.95f, w_arms = 2.0f, w_table = 10.0f, table_touch = 0.002f;
@@ -590,16 +593,22 @@ struct OpenArmDrawerTask {
         return !(x > p.corner_x && y < p.corner_y);
     }
     FORGE_HD static void ik_to(const Params& p, const ModelView& m, Vec3 t, float turn, int steps, float* qa, Fk& f,
-                               bool pull_all = false, float down0 = 1.5707963f, const Vec3* level = nullptr) {
+                               bool pull_all = false, float down0 = 1.5707963f, const Vec3* level = nullptr,
+                               float home_w = 0.0f) {
         IkOptions o;
         IkResult r;
+        // near home (home_w > 0) the null space pulls toward the start posture instead of
+        // the work posture, so a hand sent home ends in the arm's start pose
+        IkJoints jt = p.ik;
+        for (int c = 0; c < jt.n; ++c) jt.posture[c] += home_w * (p.start[c] - jt.posture[c]);
+        const float gain = p.posture_gain + home_w * (p.home_posture_gain - p.posture_gain);
         for (int k = 0; k < steps; ++k) {
             const bool pull = pull_all || k == 0 || k < steps - 2;
-            o.posture_gain = pull ? p.posture_gain : 0.0f;
+            o.posture_gain = pull || home_w > 0.0f ? gain : 0.0f;
             forward_kinematics(m, qa, f.w);
             ik_step_axis(m, f.w, p.hand, tcp_vec(p), t, Vec3{0, 1, 0}, axis_for_turn(turn), Vec3{0, 0, -1},
                          level ? *level : approach_for_turn(p, turn, t.z, down0),
-                         pull || level ? p.upright_gain : 0.0f, p.ik, qa, o, r);
+                         pull || level ? p.upright_gain : 0.0f, jt, qa, o, r);
         }
     }
     FORGE_HD static void hand_state(const Params& p, const EnvView& v, int e, int s, bool plan, Vec3& h, float& turn) {
@@ -667,7 +676,10 @@ struct OpenArmDrawerTask {
             const float turn = clamp_turn(p, t.x, t.y, hand_turn(p, f) + p.turn * ms(s) * m[3]);
             Vec3 level;
             const bool hold = p.keep_level && level_pointing(p, v, e, s, f, level);
-            ik_to(p, v.model, t, turn, p.ik_steps, qa, f, false, p.pick_down[s], hold ? &level : nullptr);
+            // the start posture's pull: full within home_near of home, none past home_far
+            const float dh = length(t - Vec3{p.home_tcp[0], p.home_tcp[1], p.home_tcp[2]});
+            const float hw = fminf(fmaxf((p.home_far - dh) / (p.home_far - p.home_near), 0.0f), 1.0f);
+            ik_to(p, v.model, t, turn, p.ik_steps, qa, f, false, p.pick_down[s], hold ? &level : nullptr, hw);
             for (int k = 0; k < kArm; ++k) ctrl[s * kJoints + k] = s == 0 ? qa[p.q[0][k]] : p.sgn[k] * qa[p.q[0][k]];
             const float g = fminf(fmaxf(as[4], -1.0f), 1.0f);
             ctrl[s * kJoints + 7] = ctrl[s * kJoints + 8] = ms(s) * p.finger_open * 0.5f * (1.0f - g);
@@ -739,7 +751,12 @@ struct OpenArmDrawerTask {
         Vec3 h;
         float turn;
         hand_state(p, v, e, s, false, h, turn);
-        return opening(p, v, e, s) > p.finger_open - 0.1f && length(h - home_of(p, s)) < p.done_dist;
+        if (opening(p, v, e, s) <= p.finger_open - 0.1f || length(h - home_of(p, s)) >= p.done_dist) return false;
+        float qa[kMaxQ];  // and the arm back in its start posture (not only its TCP)
+        arm_qpos(p, v, e, s, false, qa);
+        for (int k = 0; k < kArm; ++k)
+            if (fabsf(qa[p.q[0][k]] - p.start[k]) > p.done_joint) return false;
+        return true;
     }
     FORGE_HD static bool done(const Params& p, const EnvView& v, int e, const Fk& f) {
         return drawer_open(p, v, e, 0) < p.closed_ok && drawer_open(p, v, e, 1) < p.closed_other &&
