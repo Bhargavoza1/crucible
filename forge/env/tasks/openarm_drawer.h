@@ -109,7 +109,8 @@ struct OpenArmDrawerTask {
     static constexpr const char* kName = "openarm_drawer";
     static constexpr const char* kUrdf = "robots/openarm/openarm_cell_bimanual.urdf";
     static constexpr bool kFloating = false;
-    static constexpr int kArm = 7, kJoints = 9, kSides = 2, kPads = 6, kMaxQ = 40, kMaxCaps = 24;
+    static constexpr int kArm = 7, kJoints = 9, kSides = 2, kPads = 10, kMaxQ = 40, kMaxCaps = 24;
+    static constexpr float kPadOut = 0.0025f;  // pads stand this far out of the finger face (p14p)
     static constexpr int kObsDim = 74, kActDim = 10, kMaxEpisodeSteps = 1500;
     static constexpr int kObsMarker = 48, kObsDrawer = 62, kObsLast = 64;  // marker k at 48 + 7 k
     static constexpr int kControlHz = 50;
@@ -234,15 +235,17 @@ struct OpenArmDrawerTask {
         int pad_body[kSides][kPads] = {}, pad_side[kSides][kPads] = {};
         float pad_pos[kSides][kPads][3] = {}, pad_r[kSides][kPads] = {};
         // expert
-        // finger opening (finger joint, rad): the pads' gap is about 0.19 * opening (+ 0 at 0);
-        // an 18 mm marker fills it at about 0.094, the 10 mm handle bar at about 0.052
+        // finger opening (finger joint, rad): the pads' gap is about 0.19 * opening - 2 * kPadOut;
+        // an 18 mm marker fills it at about 0.12, the 10 mm handle bar at about 0.08 (p14p)
         float exp_hold_lo = 0.012f, exp_hold_hi = 0.14f, exp_empty = 0.02f, exp_hold_dist = 0.06f;  // holding a marker
         // the handle: the left hand pinches the grip bar at its middle (+ pinch_dy, pinch_dz),
         // the closing axis turned pinch_turn from the preferred turn (about 20 degrees from x:
         // the finger behind the bar fits the 38 mm gap to the drawer front with its real
-        // shape, p14n), the fingers open bar_open around it (the bar fills them at about 0.055)
+        // shape, p14n), the fingers open bar_open around it
         float pinch_dy = 0.0f, pinch_dz = 0.0f, pinch_turn = -0.40f;
-        float bar_open = 0.12f, bar_hold_hi = 0.13f, bar_tol = 0.012f;
+        // (the pads stand kPadOut out of the faces, p14p: the bar fills them at about 0.08, held
+        // below bar_open - bar_held)
+        float bar_open = 0.12f, bar_hold_hi = 0.13f, bar_tol = 0.012f, bar_held = 0.025f;
         float exp_xy = 0.006f, exp_turn = 0.08f, exp_z = 0.005f;
         float grasp_z_min = 0.017f, pick_shift = 0.022f;           // the TCP's lowest grasp height (the pads clear the table)
         float hover_dz = 0.06f, carry_z = 0.33f, return_z = 0.27f;
@@ -336,6 +339,30 @@ struct OpenArmDrawerTask {
         // alone (p14m: a tip box face-to-face with the thin grip bar and the round marker gave
         // box-box / box-capsule contacts that slipped: no drawer opened, markers slid out);
         // the blades' boxes sit behind the pads' surface, out of a grasp's way.
+        // The finger tip's face (p14p): the 3 pads are 2 cm apart, so a marker could sink between
+        // them. Two smaller pads per finger fill the gaps (1 cm apart), rubber, the same row.
+        // (A capsule through the pads made the marker squeeze out of the tilted grip.)
+        {
+            std::vector<RobotModel::Sphere> extra;
+            for (const auto& sp : m.spheres) {
+                const std::string& n = m.body_name[size_t(sp.body)];
+                if (n.find("_finger") == std::string::npos || fabsf(sp.pos.x) > 1e-4f) continue;  // the middle pad
+                for (float dx : {-0.01f, 0.01f}) {
+                    RobotModel::Sphere q = sp;
+                    q.pos.x += dx;
+                    q.radius -= 0.001f;
+                    extra.push_back(q);
+                }
+            }
+            for (const auto& q : extra) m.spheres.push_back(q);
+            // The soft contact lets a squeezed marker sink ~3 mm into the pads. The pads sit
+            // flush with the drawn finger face, so that 3 mm showed as the marker inside the
+            // finger. Real fingers carry rubber pads: move ours 2.5 mm out of the face.
+            for (auto& sp : m.spheres) {
+                if (m.body_name[size_t(sp.body)].find("_finger") == std::string::npos) continue;
+                sp.pos.y += sp.pos.y > 0.0f ? kPadOut : -kPadOut;
+            }
+        }
         struct HandBox {
             const char* body;
             float c[3], h[3];
@@ -521,14 +548,14 @@ struct OpenArmDrawerTask {
         for (const auto& sp : m.spheres) {
             const std::string& n = m.body_name[size_t(sp.body)];
             const int s = n.find("openarm_left") != std::string::npos ? 0 : 1;
-            if (np[s] == kPads) throw std::runtime_error("openarm_drawer: expected 6 pads per hand");
+            if (np[s] == kPads) throw std::runtime_error("openarm_drawer: expected 10 pads per hand");
             const int k = np[s]++;
             p.pad_body[s][k] = sp.body;
             p.pad_side[s][k] = n.find("inner") != std::string::npos ? 0 : 1;
             p.pad_pos[s][k][0] = sp.pos.x, p.pad_pos[s][k][1] = sp.pos.y, p.pad_pos[s][k][2] = sp.pos.z;
             p.pad_r[s][k] = sp.radius;
         }
-        if (np[0] != kPads || np[1] != kPads) throw std::runtime_error("openarm_drawer: expected 6 pads per hand");
+        if (np[0] != kPads || np[1] != kPads) throw std::runtime_error("openarm_drawer: expected 10 pads per hand");
         for (const auto& c : m.capsules) {
             const std::string& n = m.body_name[size_t(c.body)];
             const int s = n.find("openarm_left") != std::string::npos ? 0 : (n.find("openarm_right") != std::string::npos ? 1 : -1);
@@ -1182,7 +1209,7 @@ struct OpenArmDrawerTask {
         const bool turning = dturn > p.turn_first;
         Vec3 goal{g.x, g.y, g.z + p.handle_hover + (turning ? 0.05f : 0.0f)};
         float grip = part_open, turn_goal = pt, speed = p.expert_speed * (turning ? 0.5f : 1.0f), sz = speed;
-        if (on_bar(p, v, e, n.hm, n.open) && n.open < p.bar_open - 0.05f) {  // holding the bar
+        if (on_bar(p, v, e, n.hm, n.open) && n.open < p.bar_open - p.bar_held) {  // holding the bar
             const bool opening = want > 0.0f;
             const bool past = opening ? cur >= want : cur <= p.drawer_tol;
             const float d = (opening ? want + 0.01f : -0.01f) - cur;  // the drawer opens along -x
@@ -1276,7 +1303,7 @@ struct OpenArmDrawerTask {
         const bool right_clear = length(hand[1] - pp) > p.clear_dist && hand[1].z > p.clear_z;
         // left
         const Vec3 handle = handle_point(p, v, e, 0);
-        const bool holds_bar = on_bar(p, v, e, hand[0], opening(p, v, e, 0)) && opening(p, v, e, 0) < p.bar_open - 0.05f;
+        const bool holds_bar = on_bar(p, v, e, hand[0], opening(p, v, e, 0)) && opening(p, v, e, 0) < p.bar_open - p.bar_held;
         // in: with the drawer open, the left starts closing only once the dropped marker has
         // stopped (a bouncing marker flips in / not in, and the left hand with it); once it
         // holds the bar or the drawer is mostly shut, the marker moves with the drawer
@@ -1288,7 +1315,7 @@ struct OpenArmDrawerTask {
         else if (in && (d1 > p.closed_ok || (holds_bar && d1 > p.drawer_regrip)) && right_clear)
             drawer_job(p, v, e, 0.0f, a);
         else  // let go part way, straight up off the handle, home
-            go_home(p, 0, arm_now(p, v, e, 0), p.bar_open - 0.05f, handle, handle.z + p.handle_hover + p.leave_dz, a,
+            go_home(p, 0, arm_now(p, v, e, 0), p.bar_open - p.bar_held, handle, handle.z + p.handle_hover + p.leave_dz, a,
                     grip_for(p, p.bar_open));
         // right
         const Vec3 tgt = marker_pos(p, v, e, kTarget);
