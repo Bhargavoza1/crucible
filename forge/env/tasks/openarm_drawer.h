@@ -197,7 +197,7 @@ struct OpenArmDrawerTask {
         float open_ok = 0.10f;      // stage 1, and the right hand may place from here
         float closed_ok = 0.01f, closed_other = 0.02f;  // done: drawer 1, drawer 2 closed
         float place_x = 0.045f, place_y = 0.0f;  // the place point: drawer 1's frame (the open part; toward the right arm)
-        float inside_margin = 0.002f;
+        float inside_margin = -0.001f;  // negative: a marker lying against a wall (contact sinks it ~1 mm) is in
         // where the markers spawn (the right arm's frame): the part of openarm_stack's area the
         // tilted hand picks the round marker from reliably (not far out, not near the arm's
         // base, 10 cm or more from the middle / the drawer)
@@ -238,10 +238,11 @@ struct OpenArmDrawerTask {
         // an 18 mm marker fills it at about 0.094, the 10 mm handle bar at about 0.052
         float exp_hold_lo = 0.012f, exp_hold_hi = 0.14f, exp_empty = 0.02f, exp_hold_dist = 0.06f;  // holding a marker
         // the handle: the left hand pinches the grip bar at its middle (+ pinch_dy, pinch_dz),
-        // the closing axis turned pinch_turn from the preferred turn (about 30 degrees from x),
-        // the fingers open bar_open around it (the bar fills them at about 0.055)
-        float pinch_dy = -0.006f, pinch_dz = 0.0f, pinch_turn = -0.25f;
-        float bar_open = 0.25f, bar_hold_hi = 0.13f, bar_tol = 0.012f;
+        // the closing axis turned pinch_turn from the preferred turn (about 20 degrees from x:
+        // the finger behind the bar fits the 38 mm gap to the drawer front with its real
+        // shape, p14n), the fingers open bar_open around it (the bar fills them at about 0.055)
+        float pinch_dy = 0.0f, pinch_dz = 0.0f, pinch_turn = -0.40f;
+        float bar_open = 0.12f, bar_hold_hi = 0.13f, bar_tol = 0.012f;
         float exp_xy = 0.006f, exp_turn = 0.08f, exp_z = 0.005f;
         float grasp_z_min = 0.017f, pick_shift = 0.022f;           // the TCP's lowest grasp height (the pads clear the table)
         float hover_dz = 0.06f, carry_z = 0.33f, return_z = 0.27f;
@@ -327,33 +328,60 @@ struct OpenArmDrawerTask {
         // one capsule at its root and three 4 mm pad spheres at its tip, and the hand housing
         // one sphere: the middle 5 cm of a finger collided with nothing (drawn fingers went into
         // the drawer front and the marker). Boxes fitted to the meshes (openarm_cell.cmesh) in
-        // slices along the finger / hand, each slice's bounds. The finger tips keep the pads
+        // slices along the finger (7.4 mm) and the hand (16 mm), each slice's bounds; the finger
+        // boxes inset 3 mm sideways (the finger is a slanted strut: a slice's bounds stick out
+        // past the mesh, and a finger stopped on a handle leg that its mesh cleared by 4 mm).
+        // Up to ~3 mm of a drawn finger can still go into something. The finger tips keep the pads
         // alone (p14m: a tip box face-to-face with the thin grip bar and the round marker gave
         // box-box / box-capsule contacts that slipped: no drawer opened, markers slid out);
-        // the blades' boxes sit 1-1.6 cm behind the pads' surface, out of a grasp's way.
+        // the blades' boxes sit behind the pads' surface, out of a grasp's way.
         struct HandBox {
             const char* body;
             float c[3], h[3];
             bool tip;
         };
         static const HandBox kHandBoxes[] = {
-            {"openarm_left_ee_inner_finger", {0.0100f, -0.0022f, -0.0798f}, {0.0175f, 0.0088f, 0.0072f}, false},
-            {"openarm_left_ee_inner_finger", {0.0009f, -0.0062f, -0.0653f}, {0.0266f, 0.0081f, 0.0073f}, false},
-            {"openarm_left_ee_inner_finger", {-0.0101f, -0.0065f, -0.0432f}, {0.0163f, 0.0148f, 0.0146f}, false},
-            {"openarm_left_ee_outer_finger", {0.0100f, 0.0023f, -0.0798f}, {0.0175f, 0.0089f, 0.0072f}, false},
-            {"openarm_left_ee_outer_finger", {0.0009f, 0.0061f, -0.0653f}, {0.0266f, 0.0080f, 0.0073f}, false},
-            {"openarm_left_ee_outer_finger", {-0.0101f, 0.0065f, -0.0432f}, {0.0164f, 0.0148f, 0.0146f}, false},
+            {"openarm_left_ee_inner_finger", {0.0100f, -0.0010f, -0.0837f}, {0.0145f, 0.0046f, 0.0037f}, false},
+            {"openarm_left_ee_inner_finger", {0.0100f, -0.0041f, -0.0763f}, {0.0145f, 0.0039f, 0.0037f}, false},
+            {"openarm_left_ee_inner_finger", {0.0073f, -0.0055f, -0.0689f}, {0.0171f, 0.0044f, 0.0037f}, false},
+            {"openarm_left_ee_inner_finger", {-0.0001f, -0.0061f, -0.0616f}, {0.0226f, 0.0050f, 0.0037f}, false},
+            {"openarm_left_ee_inner_finger", {-0.0101f, -0.0070f, -0.0542f}, {0.0133f, 0.0058f, 0.0037f}, false},
+            {"openarm_left_ee_inner_finger", {-0.0145f, -0.0068f, -0.0469f}, {0.0090f, 0.0113f, 0.0037f}, false},
+            {"openarm_left_ee_inner_finger", {-0.0145f, -0.0076f, -0.0396f}, {0.0090f, 0.0108f, 0.0037f}, false},
+            {"openarm_left_ee_inner_finger", {-0.0145f, -0.0042f, -0.0322f}, {0.0090f, 0.0095f, 0.0037f}, false},
+            {"openarm_left_ee_outer_finger", {0.0100f, 0.0011f, -0.0837f}, {0.0145f, 0.0047f, 0.0037f}, false},
+            {"openarm_left_ee_outer_finger", {0.0100f, 0.0041f, -0.0763f}, {0.0145f, 0.0042f, 0.0037f}, false},
+            {"openarm_left_ee_outer_finger", {0.0073f, 0.0054f, -0.0689f}, {0.0171f, 0.0044f, 0.0037f}, false},
+            {"openarm_left_ee_outer_finger", {-0.0003f, 0.0061f, -0.0616f}, {0.0224f, 0.0050f, 0.0037f}, false},
+            {"openarm_left_ee_outer_finger", {-0.0101f, 0.0070f, -0.0542f}, {0.0134f, 0.0058f, 0.0037f}, false},
+            {"openarm_left_ee_outer_finger", {-0.0145f, 0.0069f, -0.0469f}, {0.0090f, 0.0113f, 0.0037f}, false},
+            {"openarm_left_ee_outer_finger", {-0.0145f, 0.0075f, -0.0396f}, {0.0090f, 0.0108f, 0.0037f}, false},
+            {"openarm_left_ee_outer_finger", {-0.0145f, 0.0042f, -0.0322f}, {0.0090f, 0.0095f, 0.0037f}, false},
             {"openarm_left_ee_base_link", {0.0141f, 0.0068f, -0.1025f}, {0.0310f, 0.0349f, 0.0080f}, false},
-            {"openarm_left_ee_base_link", {0.0066f, 0.0031f, -0.0705f}, {0.0385f, 0.0496f, 0.0240f}, false},
+            {"openarm_left_ee_base_link", {0.0066f, 0.0016f, -0.0865f}, {0.0385f, 0.0461f, 0.0080f}, false},
+            {"openarm_left_ee_base_link", {0.0066f, 0.0031f, -0.0705f}, {0.0385f, 0.0496f, 0.0080f}, false},
+            {"openarm_left_ee_base_link", {0.0066f, 0.0033f, -0.0545f}, {0.0385f, 0.0492f, 0.0080f}, false},
             {"openarm_left_ee_base_link", {0.0066f, -0.0023f, -0.0385f}, {0.0385f, 0.0341f, 0.0080f}, false},
-            {"openarm_right_ee_inner_finger", {0.0100f, 0.0022f, -0.0798f}, {0.0175f, 0.0088f, 0.0072f}, false},
-            {"openarm_right_ee_inner_finger", {0.0009f, 0.0062f, -0.0653f}, {0.0266f, 0.0081f, 0.0073f}, false},
-            {"openarm_right_ee_inner_finger", {-0.0101f, 0.0065f, -0.0432f}, {0.0163f, 0.0148f, 0.0146f}, false},
-            {"openarm_right_ee_outer_finger", {0.0100f, -0.0023f, -0.0798f}, {0.0175f, 0.0089f, 0.0072f}, false},
-            {"openarm_right_ee_outer_finger", {0.0009f, -0.0061f, -0.0653f}, {0.0266f, 0.0080f, 0.0073f}, false},
-            {"openarm_right_ee_outer_finger", {-0.0101f, -0.0065f, -0.0432f}, {0.0164f, 0.0148f, 0.0146f}, false},
+            {"openarm_right_ee_inner_finger", {0.0100f, 0.0010f, -0.0837f}, {0.0145f, 0.0046f, 0.0037f}, false},
+            {"openarm_right_ee_inner_finger", {0.0100f, 0.0041f, -0.0763f}, {0.0145f, 0.0039f, 0.0037f}, false},
+            {"openarm_right_ee_inner_finger", {0.0073f, 0.0055f, -0.0689f}, {0.0171f, 0.0044f, 0.0037f}, false},
+            {"openarm_right_ee_inner_finger", {-0.0001f, 0.0061f, -0.0616f}, {0.0226f, 0.0050f, 0.0037f}, false},
+            {"openarm_right_ee_inner_finger", {-0.0101f, 0.0070f, -0.0542f}, {0.0133f, 0.0058f, 0.0037f}, false},
+            {"openarm_right_ee_inner_finger", {-0.0145f, 0.0068f, -0.0469f}, {0.0090f, 0.0113f, 0.0037f}, false},
+            {"openarm_right_ee_inner_finger", {-0.0145f, 0.0076f, -0.0396f}, {0.0090f, 0.0108f, 0.0037f}, false},
+            {"openarm_right_ee_inner_finger", {-0.0145f, 0.0042f, -0.0322f}, {0.0090f, 0.0095f, 0.0037f}, false},
+            {"openarm_right_ee_outer_finger", {0.0100f, -0.0011f, -0.0837f}, {0.0145f, 0.0047f, 0.0037f}, false},
+            {"openarm_right_ee_outer_finger", {0.0100f, -0.0041f, -0.0763f}, {0.0145f, 0.0042f, 0.0037f}, false},
+            {"openarm_right_ee_outer_finger", {0.0073f, -0.0054f, -0.0689f}, {0.0171f, 0.0044f, 0.0037f}, false},
+            {"openarm_right_ee_outer_finger", {-0.0003f, -0.0061f, -0.0616f}, {0.0224f, 0.0050f, 0.0037f}, false},
+            {"openarm_right_ee_outer_finger", {-0.0101f, -0.0070f, -0.0542f}, {0.0134f, 0.0058f, 0.0037f}, false},
+            {"openarm_right_ee_outer_finger", {-0.0145f, -0.0069f, -0.0469f}, {0.0090f, 0.0113f, 0.0037f}, false},
+            {"openarm_right_ee_outer_finger", {-0.0145f, -0.0075f, -0.0396f}, {0.0090f, 0.0108f, 0.0037f}, false},
+            {"openarm_right_ee_outer_finger", {-0.0145f, -0.0042f, -0.0322f}, {0.0090f, 0.0095f, 0.0037f}, false},
             {"openarm_right_ee_base_link", {0.0141f, -0.0068f, -0.1025f}, {0.0310f, 0.0349f, 0.0080f}, false},
-            {"openarm_right_ee_base_link", {0.0066f, -0.0031f, -0.0705f}, {0.0385f, 0.0496f, 0.0240f}, false},
+            {"openarm_right_ee_base_link", {0.0066f, -0.0016f, -0.0865f}, {0.0385f, 0.0461f, 0.0080f}, false},
+            {"openarm_right_ee_base_link", {0.0066f, -0.0031f, -0.0705f}, {0.0385f, 0.0496f, 0.0080f}, false},
+            {"openarm_right_ee_base_link", {0.0066f, -0.0033f, -0.0545f}, {0.0385f, 0.0492f, 0.0080f}, false},
             {"openarm_right_ee_base_link", {0.0066f, 0.0023f, -0.0385f}, {0.0385f, 0.0341f, 0.0080f}, false},
         };
         for (const HandBox& hb : kHandBoxes) {
@@ -1110,8 +1138,8 @@ struct OpenArmDrawerTask {
             goal = Vec3{n.h.x + (want_x - n.hm.x), n.h.y, n.h.z};
         else if (n.open < open_lo)
             goal = n.h;
-        else if (near)
-            goal = Vec3{n.h.x, n.h.y, up_z};
+        else if (near)  // straight up, centered on 'by' (a finger left pressed on the bar or a leg would drag the drawer)
+            goal = exit_dx == 0.0f ? Vec3{n.h.x + (by.x - n.hm.x), n.h.y + (by.y - n.hm.y), up_z} : Vec3{n.h.x, n.h.y, up_z};
         else if (dhome > 0.04f && n.h.z < p.return_z - 0.005f)
             goal = Vec3{n.h.x, n.h.y, p.return_z};
         else if (dhome > 0.04f) {
@@ -1124,7 +1152,7 @@ struct OpenArmDrawerTask {
         write_action(p, s, n, goal, turn_goal, grip, p.expert_return_speed, p.expert_return_speed, a);
     }
     // The left hand on drawer 1's handle: a pinch of the grip bar. The closing axis is turned
-    // ~30 degrees from x (the hand comes in from the side and forward, so its body stays off
+    // ~20 degrees from x (the hand comes in from the side and forward, so its body stays off
     // the drawer front): one finger goes into the handle's opening behind the bar, the other
     // in front of it; the fingers close on the bar; the hand slides the drawer to 'want' (m)
     // and lets go (opening only part way: wide open, the back finger would push the front).
