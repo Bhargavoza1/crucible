@@ -8,6 +8,10 @@
 //     penalties and the dense progress potential); done = the tower built, both hands
 //     home. Its episodes are long (about 440 steps when done): use --gamma 0.997.
 //     A student with an aux head (distill_app) keeps it as it is (not trained here).
+//   openarm_drawer (Phase 14, p15b): both arms at 30 Hz, a student from distill_app
+//     --teacher expert (chunk 1, a decision every step); episodes about 280 steps when
+//     done: --gamma 0.995, --horizon 64 (about 2 s).
+//     ./rl_app --load runs/dr_student.bin --gamma 0.995 --horizon 64 --out runs/dr_rl.bin
 //
 //   ./rl_app --load runs/student.bin --out runs/student_rl.bin
 //   ./rl_app --load runs/student_rl.bin --iters 0 --eval_envs 500        # eval only

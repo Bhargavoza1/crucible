@@ -74,7 +74,16 @@
 // the stack student's late moves were 0.021 vs the teacher's 0.075). The stack VLA
 // does as well with zero noise (vla_app --noise zero: 71.0% vs 70%). The teacher still
 // drives round 0 with this noise.
-// Options: task (openarm_pick_place | openarm_stack), teacher, info, device (ONNX Runtime: cpu | cuda), student_cameras, exec,
+// --teacher expert (p15b): the task's scripted expert is the teacher (no ONNX, no
+// noise): behavior cloning in round 0 (the expert drives --teacher_envs envs), then
+// DAgger (the student drives, the expert labels every state it visits). The expert
+// gives one action per state, so chunk 1 and a decision every step (exec 1); the
+// cameras are rendered at --image_size (128) and halved for the student. The drawer
+// task at 30 Hz, BC + DAgger (a window of --seq 32 decisions is about 1 s):
+//   ./distill_app --task openarm_drawer --teacher expert --teacher_envs 400 --envs 256 --rounds 6
+//       --seq 32 --burn_in 8 --train_steps 20000 --dagger_train_steps 4000 --keep_rounds true
+//       --out runs/dr_student.bin
+// Options: task (openarm_pick_place | openarm_stack | openarm_handover | openarm_drawer), teacher (an .onnx or expert), image_size, info, device (ONNX Runtime: cpu | cuda), student_cameras, exec,
 // envs, teacher_envs, rounds, data_seed, teacher_frames, dagger_frames, teacher_frac,
 // train_steps, batch, seq, burn_in, lr, seed, out, load, eval_envs, eval_seed,
 // eval_teacher, record, aux_weight, teacher_round, dagger_train_steps, keep_rounds, reset_every, teacher_noise, backend (gpu |
@@ -185,7 +194,8 @@ struct Buffer {
 };
 
 struct Ctx {
-    vla::Model* teacher = nullptr;
+    vla::Model* teacher = nullptr;  // null: the task's scripted expert is the teacher
+    int size = 128, chunk = 1;      // the cameras' render size (the student sees half), the label's actions
     Info info;
     std::vector<int> scams;  // the student's cameras
     int exec = 3;            // env steps per decision
@@ -215,8 +225,8 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
     auto env = forge::make_env(task->env_options(envs, seed, c.backend));
     const int N = env->num_envs(), D = env->obs_dim();
     const bool gpu = c.backend == forge::EnvBackend::kGpu;
-    const int TS = c.teacher->size, SS = TS / 2, TC = int(c.info.cameras.size()), SC = int(c.scams.size());
-    const int C = c.teacher->chunk, E = c.teacher->text_dim, CA = C * task->act;
+    const int TS = c.size, SS = TS / 2, TC = c.teacher ? int(c.info.cameras.size()) : 0, SC = int(c.scams.size());
+    const int C = c.chunk, E = c.teacher ? c.teacher->text_dim : 0, CA = C * task->act;
     const bool need_teacher = rec || track || !student_acts;
     const std::unique_ptr<pipeline::CameraRig> rig = task->make_rig(env->model(), N, TS);
     const size_t tone = size_t(TS) * TS * 3, sone = size_t(SS) * SS * 3;
@@ -225,7 +235,8 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
         plan(size_t(N) * CA), act(size_t(N) * task->act), nst(size_t(N) * task->state);
     for (int e = 0; e < N; ++e) std::copy(c.info.text.begin(), c.info.text.end(), tx.begin() + size_t(e) * E);
     const int H = c.student->config().hidden;
-    forge::DeviceBuffer<float> dact(gpu ? size_t(N) * task->act : 0), dstate(size_t(N) * task->state), hid(size_t(N) * H);
+    forge::DeviceBuffer<float> dact(gpu ? size_t(N) * task->act : 0), dexp(gpu && !c.teacher ? size_t(N) * task->act : 0),
+        dstate(size_t(N) * task->state), hid(size_t(N) * H);
     forge::DeviceBuffer<uint8_t> dimg(size_t(N) * SC * sone);
     std::normal_distribution<float> gauss(0.0f, 1.0f);
     std::vector<char> ended(N, 0);
@@ -250,9 +261,18 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
             for (int e = 0; e < N; ++e)
                 std::copy(h.obs.begin() + size_t(e) * D, h.obs.begin() + size_t(e) * D + task->state,
                           st.begin() + size_t(e) * task->state);
-            if (need_teacher) {
+            if (need_teacher && c.teacher) {
                 for (auto& z : noise) z = c.teacher_zero_noise ? 0.0f : gauss(c.rng);
                 c.teacher->run(N, timg.data(), st.data(), tx.data(), noise.data(), tchunk.data());
+            } else if (need_teacher) {  // the scripted expert: its action for this state (chunk 1)
+                if (gpu) {
+                    env->expert_actions(dexp.data());
+                    const auto es = static_cast<cudaStream_t>(env->stream());
+                    CUDA_CHECK(cudaMemcpyAsync(tchunk.data(), dexp.data(), tchunk.size() * 4, cudaMemcpyDeviceToHost, es));
+                    CUDA_CHECK(cudaStreamSynchronize(es));
+                } else {
+                    env->expert_actions(tchunk.data());
+                }
             }
             if (student_acts) {
                 for (size_t i = 0; i < st.size(); ++i) nst[i] = (st[i] - c.mean[i % task->state]) / c.stdev[i % task->state];
@@ -471,12 +491,14 @@ int main(int argc, char** argv) {
         forge::Config cfg = forge::Config::from_cli(argc, argv);
         task = &pipeline::vision_task(cfg.get_string("task", "openarm_pick_place"));
         const std::string teacher_path = cfg.get_string("teacher", "runs/oa_vla12_d1.onnx");
+        const bool expert = teacher_path == "expert";  // the task's scripted expert teaches (p15b)
+        const int image_size = cfg.get_int("image_size", 128);
         const size_t dot = teacher_path.rfind(".onnx");
         const std::string base = dot == std::string::npos ? teacher_path : teacher_path.substr(0, dot);
         const std::string info_path = cfg.get_string("info", base + "_openarm.txt");
         const std::string device = cfg.get_string("device", "cpu"), backend = cfg.get_string("backend", "gpu");
         std::vector<int> scams = parse_cameras(cfg.get_string("student_cameras", task->student_cameras));
-        int exec = cfg.get_int("exec", 3);
+        int exec = cfg.get_int("exec", expert ? 1 : 3);
         const int envs = cfg.get_int("envs", 512), teacher_envs = cfg.get_int("teacher_envs", 1024);
         const int rounds = cfg.get_int("rounds", 6), data_seed = cfg.get_int("data_seed", 5000);
         const int teacher_frames = cfg.get_int("teacher_frames", 100000);
@@ -511,16 +533,24 @@ int main(int argc, char** argv) {
             throw std::runtime_error("bad sizes (envs, teacher_envs, rounds, batch, seq, burn_in < seq)");
 
         Ctx c;
-        c.info = read_info(info_path);
-        vla::Model teacher(teacher_path, device == "cuda");
-        if (int(c.info.cameras.size()) != teacher.cams || teacher.size % 2 != 0)
-            throw std::runtime_error("the teacher's cameras do not match its info file");
-        if (int(c.info.text.size()) != teacher.text_dim) throw std::runtime_error("text vector size does not match");
-        if (teacher.state_dim != task->state || teacher.act != task->act)
-            throw std::runtime_error("the teacher takes state " + std::to_string(teacher.state_dim) + " and gives " +
-                                     std::to_string(teacher.act) + " actions; " + task->name + " needs " +
-                                     std::to_string(task->state) + " and " + std::to_string(task->act));
-        c.teacher = &teacher;
+        std::unique_ptr<vla::Model> onnx;
+        if (expert) {
+            if (image_size < 72 || image_size % 2 != 0) throw std::runtime_error("image_size: even, at least 72");
+            c.size = image_size, c.chunk = 1;
+        } else {
+            c.info = read_info(info_path);
+            onnx = std::make_unique<vla::Model>(teacher_path, device == "cuda");
+            const vla::Model& teacher = *onnx;
+            if (int(c.info.cameras.size()) != teacher.cams || teacher.size % 2 != 0)
+                throw std::runtime_error("the teacher's cameras do not match its info file");
+            if (int(c.info.text.size()) != teacher.text_dim) throw std::runtime_error("text vector size does not match");
+            if (teacher.state_dim != task->state || teacher.act != task->act)
+                throw std::runtime_error("the teacher takes state " + std::to_string(teacher.state_dim) + " and gives " +
+                                         std::to_string(teacher.act) + " actions; " + task->name + " needs " +
+                                         std::to_string(task->state) + " and " + std::to_string(task->act));
+            c.teacher = onnx.get();
+            c.size = teacher.size, c.chunk = teacher.chunk;
+        }
         c.backend = backend == "gpu" ? forge::EnvBackend::kGpu : forge::EnvBackend::kCpu;
         c.rng.seed(uint64_t(seed));
         CUDA_CHECK(cudaStreamCreate(&c.stream));
@@ -530,7 +560,7 @@ int main(int argc, char** argv) {
             const temper::StudentConfig lc = temper::StudentPolicy::config_from(temper::Checkpoint::load(load));
             if (lc.aux_dim == 0) aux_weight = 0.0f;
         }
-        temper::StudentConfig sc{task->state, int(scams.size()), teacher.size / 2, teacher.chunk * task->act, 256,
+        temper::StudentConfig sc{task->state, int(scams.size()), c.size / 2, c.chunk * task->act, 256,
                                  aux_weight > 0.0f ? task->aux_dim : 0};
         if (!load.empty()) {
             const temper::Checkpoint k = temper::Checkpoint::load(load);
@@ -553,9 +583,10 @@ int main(int argc, char** argv) {
             student = std::make_unique<temper::StudentPolicy>(sc, max_tb, uint64_t(seed));
         }
         if (sc.state_dim != task->state) throw std::runtime_error("the student is not for " + task->name);
-        if (sc.act_dim != teacher.chunk * task->act || sc.size != teacher.size / 2)
-            throw std::runtime_error("the student's chunk or image size does not fit this teacher");
-        if (exec < 1 || exec > teacher.chunk) throw std::runtime_error("exec must be 1 .. the chunk length");
+        if (sc.act_dim != c.chunk * task->act || sc.size != c.size / 2)
+            throw std::runtime_error("the student's chunk or image size does not fit this teacher (the expert: chunk 1, "
+                                     "--image_size = 2 x the student's)");
+        if (exec < 1 || exec > c.chunk) throw std::runtime_error("exec must be 1 .. the chunk length (the expert: 1)");
         c.scams = scams;
         c.exec = exec;
         c.reset_every = std::max(0, reset_every);
@@ -565,15 +596,20 @@ int main(int argc, char** argv) {
         c.student = student.get();
         std::string cams_txt;
         for (int k : scams) cams_txt += (cams_txt.empty() ? "" : ",") + std::to_string(k);
-        std::printf("distill_app: teacher %s (cameras %d..., %dx%d, chunk %d, ONNX Runtime on %s); student CNN + GRU "
+        char teacher_txt[160];
+        if (expert)
+            std::snprintf(teacher_txt, sizeof(teacher_txt), "the scripted expert (one action per state)");
+        else
+            std::snprintf(teacher_txt, sizeof(teacher_txt), "%s (cameras %d..., %dx%d, chunk %d, ONNX Runtime on %s)",
+                          teacher_path.c_str(), c.info.cameras[0], c.size, c.size, c.chunk, device.c_str());
+        std::printf("distill_app: teacher %s; student CNN + GRU "
                     "%.2f M parameters (cameras %s at %dx%d, GRU %d, chunk %d); a decision every %d steps%s\n",
-                    teacher_path.c_str(), c.info.cameras[0], teacher.size, teacher.size, teacher.chunk, device.c_str(),
-                    double(student->num_params()) / 1e6, cams_txt.c_str(), sc.size, sc.size, sc.hidden,
+                    teacher_txt, double(student->num_params()) / 1e6, cams_txt.c_str(), sc.size, sc.size, sc.hidden,
                     sc.act_dim / task->act, exec, load.empty() ? "" : (", from " + load).c_str());
         if (c.aux_weight > 0.0f)
-            std::printf("distill_app: aux head: the cubes' x y z, sin / cos of 4 x yaw from the images (%d numbers), "
+            std::printf("distill_app: aux head: the objects' pose from the images (%s' aux targets, %d numbers), "
                         "loss weight %.2f\n",
-                        c.aux_dim, double(c.aux_weight));
+                        task->name.c_str(), c.aux_dim, double(c.aux_weight));
         const bool teacher_first = load.empty() || teacher_round;
         char round0[64];
         if (teacher_first) std::snprintf(round0, sizeof(round0), "the teacher drives %d envs", teacher_envs);
