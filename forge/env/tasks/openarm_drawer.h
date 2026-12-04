@@ -1171,7 +1171,10 @@ struct OpenArmDrawerTask {
         else if (dhome > 0.04f && n.h.z < p.return_z - 0.005f)
             goal = Vec3{n.h.x, n.h.y, p.return_z};
         else if (dhome > 0.04f) {
-            goal = Vec3{home.x, home.y, p.return_z};
+            // over 'by' (up at up_z, just out of 'near'), keep the height until out of its box: going
+            // down to return_z there made 'near' true again, up, down, ... (the hand shook, p14q)
+            const bool over_by = fabsf(n.hm.x - by.x) < 0.07f && fabsf(n.hm.y - by.y) < 0.11f;
+            goal = Vec3{home.x, home.y, over_by ? fmaxf(n.h.z, p.return_z) : p.return_z};
             const float tp = turn_pref(p, n.h.x, n.h.y);  // keep a comfortable turn on the way
             turn_goal = dhome > 0.10f ? fminf(fmaxf(n.plan_turn, tp - 0.4f), tp + 0.4f) : p.turn0;
         }
