@@ -234,9 +234,9 @@ TEST(OpenArmDrawer, GrippersDoNotFlicker) {
     EXPECT_LE(worst_r, 6);
 }
 
-// The hands collide as their meshes (p14l): 4 boxes on each finger (the tip box's inner
-// face at the pads' surface, 18 mm from the finger's middle), 3 on each hand housing,
-// none drawn; the middle of a finger (5 cm below its joint) is inside one of its boxes.
+// The hands collide as their meshes (p14l, p14m): 3 boxes on each finger's blade (the tip
+// keeps its pad spheres), 3 on each hand housing, none drawn; the middle of a finger (5 cm
+// below its joint) is inside one of its boxes.
 TEST(OpenArmDrawer, HandsCollideAsTheirMeshes) {
     auto env = make_env_cpu(drawer_opts(1));
     const RobotModel& m = env->model();
@@ -252,11 +252,11 @@ TEST(OpenArmDrawer, HandsCollideAsTheirMeshes) {
                 EXPECT_FALSE(b.drawn);
                 const Vec3 q = Vec3{0.009f, b.body == inner ? (side[0] == 'l' ? -0.006f : 0.006f) : (side[0] == 'l' ? 0.006f : -0.006f), -0.065f} - b.pos;
                 mid |= std::fabs(q.x) <= b.half.x && std::fabs(q.y) <= b.half.y && std::fabs(q.z) <= b.half.z;
-                if (b.pos.z < -0.09f) EXPECT_NEAR(std::fabs(b.pos.y) + b.half.y, 0.018f, 1e-3f) << "tip face at the pads";
+                EXPECT_GT(b.pos.z, -0.09f) << "no box at the tip (the pads grip)";
             }
             if (b.body == hand) ++nh;
         }
-        EXPECT_EQ(nf, 8) << side;
+        EXPECT_EQ(nf, 6) << side;
         EXPECT_EQ(nh, 3) << side;
         EXPECT_TRUE(mid) << side << ": a finger's middle collides";
     }

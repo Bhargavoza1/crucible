@@ -327,31 +327,28 @@ struct OpenArmDrawerTask {
         // one capsule at its root and three 4 mm pad spheres at its tip, and the hand housing
         // one sphere: the middle 5 cm of a finger collided with nothing (drawn fingers went into
         // the drawer front and the marker). Boxes fitted to the meshes (openarm_cell.cmesh) in
-        // slices along the finger / hand, each slice's bounds: the tip box's inner face is at
-        // the pads' surface (y 18 mm), so the grip is unchanged. The pads stay (the expert's
-        // holding test uses them). Rubber at the finger tips, housing elsewhere.
+        // slices along the finger / hand, each slice's bounds. The finger tips keep the pads
+        // alone (p14m: a tip box face-to-face with the thin grip bar and the round marker gave
+        // box-box / box-capsule contacts that slipped: no drawer opened, markers slid out);
+        // the blades' boxes sit 1-1.6 cm behind the pads' surface, out of a grasp's way.
         struct HandBox {
             const char* body;
             float c[3], h[3];
             bool tip;
         };
         static const HandBox kHandBoxes[] = {
-            {"openarm_left_ee_inner_finger", {0.0000f, 0.0068f, -0.0948f}, {0.0275f, 0.0112f, 0.0071f}, true},
             {"openarm_left_ee_inner_finger", {0.0100f, -0.0022f, -0.0798f}, {0.0175f, 0.0088f, 0.0072f}, false},
             {"openarm_left_ee_inner_finger", {0.0009f, -0.0062f, -0.0653f}, {0.0266f, 0.0081f, 0.0073f}, false},
             {"openarm_left_ee_inner_finger", {-0.0101f, -0.0065f, -0.0432f}, {0.0163f, 0.0148f, 0.0146f}, false},
-            {"openarm_left_ee_outer_finger", {0.0000f, -0.0069f, -0.0948f}, {0.0275f, 0.0111f, 0.0071f}, true},
             {"openarm_left_ee_outer_finger", {0.0100f, 0.0023f, -0.0798f}, {0.0175f, 0.0089f, 0.0072f}, false},
             {"openarm_left_ee_outer_finger", {0.0009f, 0.0061f, -0.0653f}, {0.0266f, 0.0080f, 0.0073f}, false},
             {"openarm_left_ee_outer_finger", {-0.0101f, 0.0065f, -0.0432f}, {0.0164f, 0.0148f, 0.0146f}, false},
             {"openarm_left_ee_base_link", {0.0141f, 0.0068f, -0.1025f}, {0.0310f, 0.0349f, 0.0080f}, false},
             {"openarm_left_ee_base_link", {0.0066f, 0.0031f, -0.0705f}, {0.0385f, 0.0496f, 0.0240f}, false},
             {"openarm_left_ee_base_link", {0.0066f, -0.0023f, -0.0385f}, {0.0385f, 0.0341f, 0.0080f}, false},
-            {"openarm_right_ee_inner_finger", {0.0000f, -0.0068f, -0.0948f}, {0.0275f, 0.0112f, 0.0071f}, true},
             {"openarm_right_ee_inner_finger", {0.0100f, 0.0022f, -0.0798f}, {0.0175f, 0.0088f, 0.0072f}, false},
             {"openarm_right_ee_inner_finger", {0.0009f, 0.0062f, -0.0653f}, {0.0266f, 0.0081f, 0.0073f}, false},
             {"openarm_right_ee_inner_finger", {-0.0101f, 0.0065f, -0.0432f}, {0.0163f, 0.0148f, 0.0146f}, false},
-            {"openarm_right_ee_outer_finger", {0.0000f, 0.0069f, -0.0948f}, {0.0275f, 0.0111f, 0.0071f}, true},
             {"openarm_right_ee_outer_finger", {0.0100f, -0.0023f, -0.0798f}, {0.0175f, 0.0089f, 0.0072f}, false},
             {"openarm_right_ee_outer_finger", {0.0009f, -0.0061f, -0.0653f}, {0.0266f, 0.0080f, 0.0073f}, false},
             {"openarm_right_ee_outer_finger", {-0.0101f, -0.0065f, -0.0432f}, {0.0164f, 0.0148f, 0.0146f}, false},
