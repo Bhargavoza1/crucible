@@ -178,7 +178,7 @@ TEST(OpenArmDrawer, ExpertDoesTask) {
 
 // Drawer 1, pulled open by the expert and let go, stays where it is (dry joint friction,
 // 4 N): it moves less than 3 mm while the right hand carries the marker over (steps
-// 120-190, until the marker is in: then the left hand closes it).
+// 150-230, until the marker is in: then the left hand closes it).
 TEST(OpenArmDrawer, DrawerStaysOpenWhenLetGo) {
     const int N = 16;
     auto env = make_env_cpu(drawer_opts(N));
@@ -190,7 +190,7 @@ TEST(OpenArmDrawer, DrawerStaysOpenWhenLetGo) {
     const int nq = env->model().nq;
     float worst = 0.0f;
     int open = 0;
-    for (int t = 0; t <= 190; ++t) {
+    for (int t = 0; t <= 230; ++t) {
         env->expert_actions(a.data());
         env->step(a.data());
         env->download(h);
@@ -198,12 +198,12 @@ TEST(OpenArmDrawer, DrawerStaysOpenWhenLetGo) {
         for (int e = 0; e < N; ++e) {
             const float d = h.qpos[size_t(e) * nq + p.drawer_q[0]];
             if (st[size_t(e)] >= 3) dropped[size_t(e)] = 1;  // the marker is in: the left hand may close it now
-            if (t == 120) d0[size_t(e)] = d, open += d > p.open_ok;
-            if (t > 120 && d0[size_t(e)] > p.open_ok && !dropped[size_t(e)])
+            if (t == 150) d0[size_t(e)] = d, open += d > p.open_ok;
+            if (t > 150 && d0[size_t(e)] > p.open_ok && !dropped[size_t(e)])
                 worst = std::fmax(worst, std::fabs(d - d0[size_t(e)]));
         }
     }
-    std::printf("openarm_drawer: %d / %d drawers open at step 120; moved at most %.4f m after\n", open, N, worst);
+    std::printf("openarm_drawer: %d / %d drawers open at step 150; moved at most %.4f m after\n", open, N, worst);
     EXPECT_GE(open, N * 9 / 10);
     EXPECT_LT(worst, 0.003f);
 }

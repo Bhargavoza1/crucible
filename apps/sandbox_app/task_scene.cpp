@@ -20,6 +20,8 @@
 // frame, real time in the video, however slow the drawing is); --video_speed 0.5 is
 // slow motion. --video_seconds N stops after N seconds of video (default 0: when the
 // window closes). Without a mouse, --orbit_speed turns the camera.
+// Watching closely: P pauses / resumes the sim, [ / ] halve / double its speed,
+// --sim_speed 0.25 starts at a quarter of real time.
 //   ./sandbox_app --config ../configs/openarm_stack.txt --student runs/st_final.bin --envs 1
 //       --video stack.mp4 --video_seconds 30 --width 1920 --height 1080
 // and the status line counts the episodes that ended done (the task's done rule,
@@ -319,8 +321,22 @@ int run_task_scene(Args& a) {
         std::printf("sandbox: drive like a car: arrows or W A S D combine: up/W forward, down/S back, left/right/A/D "
                     "steer (with back: like a car in reverse); Q/E sideways, space = stop, R = random commands\n");
 
+    // watching closely (p14o): P pauses / resumes the sim (the camera still moves), [ and ]
+    // halve / double its speed; --sim_speed starts slower (0.25: a quarter of real time)
+    float sim_speed = cfg.get_float("sim_speed", 1.0f);
+    bool paused = false, key_p = false, key_slow = false, key_fast = false;
+    std::printf("sandbox: P = pause / resume, [ / ] = half / double speed (now x%.2f)\n", double(sim_speed));
     while (!window.should_close()) {
         window.poll_events();
+        {
+            GLFWwindow* gw = window.handle();
+            auto down = [gw](int k) { return glfwGetKey(gw, k) == GLFW_PRESS; };
+            const bool p = down(GLFW_KEY_P), sl = down(GLFW_KEY_LEFT_BRACKET), fa = down(GLFW_KEY_RIGHT_BRACKET);
+            if (p && !key_p) paused = !paused, std::printf("sandbox: %s\n", paused ? "paused" : "running");
+            if (sl && !key_slow) sim_speed = std::max(sim_speed * 0.5f, 1.0f / 64.0f), std::printf("sandbox: speed x%.3f\n", double(sim_speed));
+            if (fa && !key_fast) sim_speed = std::min(sim_speed * 2.0f, 4.0f), std::printf("sandbox: speed x%.3f\n", double(sim_speed));
+            key_p = p, key_slow = sl, key_fast = fa;
+        }
         if (can_drive) {
             GLFWwindow* gw = window.handle();
             auto down = [gw](int k) { return glfwGetKey(gw, k) == GLFW_PRESS; };
@@ -366,8 +382,9 @@ int run_task_scene(Args& a) {
             }
         }
         // recording: a fixed sim time per frame (the video's clock), not the wall clock
-        const double frame_dt =
-            video_path.empty() ? std::min(seconds_since(t_last), 0.1) : double(video_speed) / double(video_fps);
+        const double frame_dt = paused ? 0.0
+                                : video_path.empty() ? std::min(seconds_since(t_last), 0.1) * double(sim_speed)
+                                                     : double(video_speed) / double(video_fps);
         t_last = Clock::now();
         drive_dt = frame_dt;
         const int steps = clock.steps_for(frame_dt);

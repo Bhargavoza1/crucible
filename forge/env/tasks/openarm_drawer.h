@@ -255,6 +255,7 @@ struct OpenArmDrawerTask {
         float drop_clear = 0.22f, drop_still = 100.0f;
         float wait_dy = 0.22f;                // the wait point: the place point moved this far toward the right arm
         float handle_hover = 0.08f;           // above the bar before going down to it
+        float turn_first = 0.3f;              // to the handle: still to turn more than this (rad): slower and higher
         float leave_dz = 0.02f;               // leaving the handle: part open up to handle_hover + this, then wide open (wide open lower, a finger hits the drawer front)
         float drawer_tol = 0.004f;            // closing: the drawer this near 0: let go
         float drawer_regrip = 0.008f;         // still on the bar, push again only past this (opening the fingers moves the drawer ~1 mm: no grip / let-go loop)
@@ -1175,8 +1176,12 @@ struct OpenArmDrawerTask {
         const float pt = pinch_turn(p, g);
         const float dturn = fabsf(wrap_pi(pt - n.turn_m));
         const float part_open = grip_for(p, p.bar_open);
-        Vec3 goal{g.x, g.y, g.z + p.handle_hover};
-        float grip = part_open, turn_goal = pt, speed = p.expert_speed, sz = p.expert_speed;
+        // on the way: while the hand still has to turn a lot, move slower and 5 cm higher (a
+        // fast turn and move together made the IK dip the hand ~2 cm and come back up: it
+        // looked like shaking)
+        const bool turning = dturn > p.turn_first;
+        Vec3 goal{g.x, g.y, g.z + p.handle_hover + (turning ? 0.05f : 0.0f)};
+        float grip = part_open, turn_goal = pt, speed = p.expert_speed * (turning ? 0.5f : 1.0f), sz = speed;
         if (on_bar(p, v, e, n.hm, n.open) && n.open < p.bar_open - 0.05f) {  // holding the bar
             const bool opening = want > 0.0f;
             const bool past = opening ? cur >= want : cur <= p.drawer_tol;
