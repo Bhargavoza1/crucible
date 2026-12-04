@@ -77,10 +77,10 @@
 //                                                            then wide open, home
 //     right: holding the red marker, the drawer open
 //            >= 10 cm and the left hand home               -> high (0.33 m) over the drop
-//                                                            point (the marker along y); once
-//                                                            it hangs still, its low end over
-//                                                            the walls: fingers wide open, it
-//                                                            falls in (the hand never goes
+//                                                            point (the marker along y); within
+//                                                            2 cm of it, its low end over the
+//                                                            walls: fingers wide open at once,
+//                                                            it falls in (the hand never goes
 //                                                            down into the drawer)
 //            holding it, else                              -> carry it high (0.33 m) to the
 //                                                            wait point and wait
@@ -245,9 +245,13 @@ struct OpenArmDrawerTask {
         float exp_xy = 0.006f, exp_turn = 0.08f, exp_z = 0.005f;
         float grasp_z_min = 0.017f, pick_shift = 0.022f;           // the TCP's lowest grasp height (the pads clear the table)
         float hover_dz = 0.06f, carry_z = 0.33f, return_z = 0.27f;
-        float place_xy = 0.008f, place_gain = 0.25f, place_speed = 0.12f, carry_speed = 0.25f, release_open = 0.16f;
+        float place_xy = 0.02f, place_gain = 0.25f, place_speed = 0.12f, carry_speed = 0.25f, release_open = 0.16f;
         float lift_speed = 0.1f, lift_slow_z = 0.08f, settled_speed = 0.02f;  // settled_speed: the dropped marker has stopped (m/s)  // lift the picked marker this slowly up to this TCP height
-        float drop_clear = 0.22f, drop_still = 0.03f;  // drop the marker when its low end is this high (world z) and it moves slower than this (m/s)
+        // drop the marker when it is within place_xy of the drop point and its low end this high
+        // (world z), at once. drop_still (m/s; off: 100) would also wait for the marker to stop
+        // swinging: an ACT policy cannot see that in its images, so it learned to hover and
+        // never let go (0 / 50, the drop was "wait or open" from the same picture)
+        float drop_clear = 0.22f, drop_still = 100.0f;
         float wait_dy = 0.22f;                // the wait point: the place point moved this far toward the right arm
         float handle_hover = 0.08f;           // above the bar before going down to it
         float leave_dz = 0.02f;               // leaving the handle: part open up to handle_hover + this, then wide open (wide open lower, a finger hits the drawer front)
@@ -1168,7 +1172,7 @@ struct OpenArmDrawerTask {
         if (lifted) turn_goal = p.meet_turn;  // turn once up (the marker along y)
         // the marker's lowest point (it hangs tilted in the grip): let go only when it is clear of the drawer
         const float low = c.z - kMarkerHalfX * fabsf(marker_axis(p, v, e, kTarget).z) - kMarkerR;
-        const float* mv = v.qvel(e) + p.marker_d[kTarget];  // the marker's velocity: let go once it stops swinging
+        const float* mv = v.qvel(e) + p.marker_d[kTarget];  // the marker's velocity (drop_still)
         const bool clear = low > p.drop_clear && sqrtf(mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2]) < p.drop_still;
         if (!lifted && dt > 0.03f)
             goal = Vec3{n.h.x, n.h.y, carry};  // up first
