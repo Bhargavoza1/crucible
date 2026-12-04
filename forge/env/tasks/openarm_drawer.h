@@ -47,7 +47,8 @@
 //   done: the red marker in drawer 1, the blue one not, drawer 1 closed, drawer 2 closed
 //      (< 2 cm), both hands open, back within 4 cm of home, each arm joint within 0.1 rad
 //      of the start posture.
-//   episode: ends (terminated) when done; at most 1500 steps (30 s at 50 Hz).
+//   control: 30 Hz (physics 1/600 s x 20; p15a: the real OpenArm's recordings run at 30 fps).
+//   episode: ends (terminated) when done; at most 900 steps (30 s).
 //   reward: success +20 at the done step; penalties per second, both arms: joint_limits,
 //      arms, table, push (a marker sliding on the table, not held), approach (a hand fast
 //      near a marker it does not hold), jerk, action_rate (openarm_handover's weights);
@@ -111,9 +112,11 @@ struct OpenArmDrawerTask {
     static constexpr bool kFloating = false;
     static constexpr int kArm = 7, kJoints = 9, kSides = 2, kPads = 10, kMaxQ = 40, kMaxCaps = 24;
     static constexpr float kPadOut = 0.0025f;  // pads stand this far out of the finger face (p14p)
-    static constexpr int kObsDim = 74, kActDim = 10, kMaxEpisodeSteps = 1500;
+    static constexpr int kObsDim = 74, kActDim = 10, kMaxEpisodeSteps = 900;  // 30 s
     static constexpr int kObsMarker = 48, kObsDrawer = 62, kObsLast = 64;  // marker k at 48 + 7 k
-    static constexpr int kControlHz = 50;
+    // 30 Hz control (p15a, was 50): the configs' physics_dt x decimation must match
+    static constexpr int kControlHz = 30, kDecimation = 20;
+    static constexpr float kPhysicsDt = 1.0f / 600.0f;
     // task_state: the arm joints' velocities before this step's physics (14, jerk), the
     // progress potential after the last step (1), the highest stage this episode (1)
     static constexpr int kTaskState = 16, kPhiSlot = 14, kStageSlot = 15;
@@ -213,7 +216,10 @@ struct OpenArmDrawerTask {
         float pick_down[2] = {1.0f, 1.25f};
         float approach_z_lo = 0.22f, approach_z_hi = 0.30f;
         float home_goal[3] = {0.50f, 0.28f, 0.32f};  // home TCP (left arm; the right's is its mirror): beside and above the cabinet, the elbow under the shoulder
-        float move = 0.02f, turn = 0.1f, finger_open = 0.5f, max_speed = 0.35f;
+        // move (m) and turn (rad) at action 1, per control step: the 50 Hz values x 50 / 30, so
+        // the same action is the same speed (m/s) at 30 Hz, and the expert's speeds still hold
+        float move = 0.02f * 50.0f / float(kControlHz), turn = 0.1f * 50.0f / float(kControlHz), finger_open = 0.5f,
+              max_speed = 0.35f;
         int ik_steps = 3;
         float posture_gain = 0.2f, upright_gain = 0.5f;
         float home_posture_gain = 0.5f, home_near = 0.04f, home_far = 0.10f;  // near home: pull to the start posture

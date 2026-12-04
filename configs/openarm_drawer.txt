@@ -4,7 +4,7 @@
 # closes the drawer, both hands go home (the episode ends). The white marker with the
 # blue cap is a distractor: it must stay out of the drawer.
 # End-effector actions per arm (TCP move, closing-axis turn, gripper: 10), physics
-# 0.002 s x 10 = 50 Hz control, episodes of at most 1500 steps (30 s). Watch the
+# 1/600 s x 20 = 30 Hz control (the real robot's 30 fps), episodes of at most 900 steps (30 s). Watch the
 # scripted expert (from build/apps):
 #   ./sandbox_app --config ../../configs/openarm_drawer.txt --envs 4 --expert true
 # Demos with the 4 cameras (from build; needs assets/robots/openarm/openarm_drawer.cmesh,
@@ -13,6 +13,6 @@
 task = openarm_drawer
 num_envs = 1024
 seed = 1
-physics_dt = 0.002
-decimation = 10
+physics_dt = 0.0016666667
+decimation = 20
 solver = newton

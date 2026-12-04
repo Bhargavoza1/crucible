@@ -24,10 +24,12 @@ EnvOptions drawer_opts(int n, uint64_t seed = 1) {
     o.seed = seed;
     o.backend = EnvBackend::kCpu;
     o.asset_dir = std::string(CRUCIBLE_SOURCE_DIR) + "/assets";
-    o.physics_dt = 0.002f;  // configs/openarm_drawer.txt
-    o.decimation = 10;
+    o.physics_dt = T::kPhysicsDt;  // configs/openarm_drawer.txt: 30 Hz control
+    o.decimation = T::kDecimation;
     return o;
 }
+// control steps: n steps at the old 50 Hz -> the same time at kControlHz (p15a)
+constexpr int at50(int n) { return n * T::kControlHz / 50; }
 Vec3 at(const float* o, int i) { return {o[i], o[i + 1], o[i + 2]}; }
 constexpr int kTcp[2] = {36, 42};
 
@@ -84,7 +86,7 @@ TEST(OpenArmDrawer, SceneAtRest) {
     for (int e = 0; e < N; ++e) a[size_t(e) * 10 + 4] = a[size_t(e) * 10 + 9] = -1.0f;
     Env::HostCopy h0, h;
     env->download(h0);
-    for (int t = 0; t < 100; ++t) env->step(a.data());
+    for (int t = 0; t < at50(100); ++t) env->step(a.data());
     env->download(h);
     const int nq = env->model().nq;
     float worst_m = 0, worst_d = 0, worst_c = 0;
@@ -112,7 +114,7 @@ TEST(OpenArmDrawer, ExpertOpensDrawer) {
     std::vector<float> most(N, 0.0f);
     Env::HostCopy h;
     const int nq = env->model().nq;
-    for (int t = 0; t < 300; ++t) {
+    for (int t = 0; t < at50(300); ++t) {
         env->expert_actions(a.data());
         env->step(a.data());
         env->download(h);
@@ -178,7 +180,7 @@ TEST(OpenArmDrawer, ExpertDoesTask) {
 
 // Drawer 1, pulled open by the expert and let go, stays where it is (dry joint friction,
 // 4 N): it moves less than 3 mm while the right hand carries the marker over (steps
-// 150-230, until the marker is in: then the left hand closes it).
+// 3-4.6 s, until the marker is in: then the left hand closes it).
 TEST(OpenArmDrawer, DrawerStaysOpenWhenLetGo) {
     const int N = 16;
     auto env = make_env_cpu(drawer_opts(N));
@@ -190,7 +192,7 @@ TEST(OpenArmDrawer, DrawerStaysOpenWhenLetGo) {
     const int nq = env->model().nq;
     float worst = 0.0f;
     int open = 0;
-    for (int t = 0; t <= 230; ++t) {
+    for (int t = 0; t <= at50(230); ++t) {
         env->expert_actions(a.data());
         env->step(a.data());
         env->download(h);
@@ -198,12 +200,12 @@ TEST(OpenArmDrawer, DrawerStaysOpenWhenLetGo) {
         for (int e = 0; e < N; ++e) {
             const float d = h.qpos[size_t(e) * nq + p.drawer_q[0]];
             if (st[size_t(e)] >= 3) dropped[size_t(e)] = 1;  // the marker is in: the left hand may close it now
-            if (t == 150) d0[size_t(e)] = d, open += d > p.open_ok;
-            if (t > 150 && d0[size_t(e)] > p.open_ok && !dropped[size_t(e)])
+            if (t == at50(150)) d0[size_t(e)] = d, open += d > p.open_ok;
+            if (t > at50(150) && d0[size_t(e)] > p.open_ok && !dropped[size_t(e)])
                 worst = std::fmax(worst, std::fabs(d - d0[size_t(e)]));
         }
     }
-    std::printf("openarm_drawer: %d / %d drawers open at step 150; moved at most %.4f m after\n", open, N, worst);
+    std::printf("openarm_drawer: %d / %d drawers open at 3 s; moved at most %.4f m after\n", open, N, worst);
     EXPECT_GE(open, N * 9 / 10);
     EXPECT_LT(worst, 0.003f);
 }
@@ -219,7 +221,7 @@ TEST(OpenArmDrawer, GrippersDoNotFlicker) {
     std::vector<float> a(N * 10), last(N * 2, -1.0f);
     std::vector<int> changes(N * 2, 0), ended(N, 0);
     Env::HostCopy h;
-    for (int t = 0; t < 700; ++t) {
+    for (int t = 0; t < at50(700); ++t) {
         env->expert_actions(a.data());
         for (int e = 0; e < N; ++e)
             for (int s = 0; s < 2; ++s) {
@@ -273,7 +275,7 @@ TEST(OpenArmDrawer, ProgressHoldingStill) {
     std::vector<float> a(N * 10, 0.0f);
     for (int e = 0; e < N; ++e) a[size_t(e) * 10 + 4] = a[size_t(e) * 10 + 9] = -1.0f;
     env->read_reward_terms();
-    for (int t = 0; t < 100; ++t) env->step(a.data());
+    for (int t = 0; t < at50(100); ++t) env->step(a.data());
     const auto m = env->read_reward_terms();
     std::printf("openarm_drawer progress, holding still: mean per step %.2e\n", m[9]);
     EXPECT_LT(std::fabs(m[9]), 1e-3);

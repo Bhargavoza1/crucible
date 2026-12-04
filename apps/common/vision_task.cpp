@@ -371,6 +371,7 @@ std::vector<VisionTask> make_vision_tasks() {
         VisionTask d;
         d.name = Drawer::kName;
         d.act = 10, d.state = 48, d.obs = Drawer::kObsDim, d.max_steps = Drawer::kMaxEpisodeSteps;
+        d.physics_dt = Drawer::kPhysicsDt, d.decimation = Drawer::kDecimation;  // 30 Hz (p15a)
         d.vel_begin = 18, d.vel_end = 36;
         d.cameras = Drawer::kCameras, d.student_cameras = "0,1,3";
         d.done_text = "red marker in drawer 1, drawer shut, hands home";
@@ -379,7 +380,7 @@ std::vector<VisionTask> make_vision_tasks() {
         d.aux_dim = 6, d.aux = dr_aux;
         d.make_rig = VISION_RIG(DrawerRig);
         d.grips = {4, 9};
-        d.stream_frames = true;  // up to 1500 steps (about 430 when done)
+        d.stream_frames = true;  // up to 900 steps (about 280 when done)
         d.progress_dim = 2, d.progress_reset = dr_reset, d.progress_step = dr_step;
         d.fail_kind = dr_kind, d.fail_detail = dr_detail;
         d.strip_every = 20, d.strip_envs = 256;
