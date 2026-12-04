@@ -234,6 +234,34 @@ TEST(OpenArmDrawer, GrippersDoNotFlicker) {
     EXPECT_LE(worst_r, 6);
 }
 
+// The hands collide as their meshes (p14l): 4 boxes on each finger (the tip box's inner
+// face at the pads' surface, 18 mm from the finger's middle), 3 on each hand housing,
+// none drawn; the middle of a finger (5 cm below its joint) is inside one of its boxes.
+TEST(OpenArmDrawer, HandsCollideAsTheirMeshes) {
+    auto env = make_env_cpu(drawer_opts(1));
+    const RobotModel& m = env->model();
+    for (const char* side : {"left", "right"}) {
+        const std::string pre = std::string("openarm_") + side + "_ee_";
+        int nf = 0, nh = 0;
+        bool mid = false;
+        const int inner = m.body_index(pre + "inner_finger"), outer = m.body_index(pre + "outer_finger"),
+                  hand = m.body_index(pre + "base_link");
+        for (const auto& b : m.boxes) {
+            if (b.body == inner || b.body == outer) {
+                ++nf;
+                EXPECT_FALSE(b.drawn);
+                const Vec3 q = Vec3{0.009f, b.body == inner ? (side[0] == 'l' ? -0.006f : 0.006f) : (side[0] == 'l' ? 0.006f : -0.006f), -0.065f} - b.pos;
+                mid |= std::fabs(q.x) <= b.half.x && std::fabs(q.y) <= b.half.y && std::fabs(q.z) <= b.half.z;
+                if (b.pos.z < -0.09f) EXPECT_NEAR(std::fabs(b.pos.y) + b.half.y, 0.018f, 1e-3f) << "tip face at the pads";
+            }
+            if (b.body == hand) ++nh;
+        }
+        EXPECT_EQ(nf, 8) << side;
+        EXPECT_EQ(nh, 3) << side;
+        EXPECT_TRUE(mid) << side << ": a finger's middle collides";
+    }
+}
+
 // Holding still earns no progress (the potential only moves with the state).
 TEST(OpenArmDrawer, ProgressHoldingStill) {
     const int N = 16;

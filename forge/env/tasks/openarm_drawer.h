@@ -323,6 +323,51 @@ struct OpenArmDrawerTask {
         // the env's friction, 0.8-1.2): rubber finger pads 1.0, the arms' housings 0.4
         for (auto& c : m.capsules) c.friction = kFrictionArm;
         for (auto& sp : m.spheres) sp.friction = kFrictionPad;
+        // The hands' and fingers' shapes as their meshes (p14l). The URDF gives each finger
+        // one capsule at its root and three 4 mm pad spheres at its tip, and the hand housing
+        // one sphere: the middle 5 cm of a finger collided with nothing (drawn fingers went into
+        // the drawer front and the marker). Boxes fitted to the meshes (openarm_cell.cmesh) in
+        // slices along the finger / hand, each slice's bounds: the tip box's inner face is at
+        // the pads' surface (y 18 mm), so the grip is unchanged. The pads stay (the expert's
+        // holding test uses them). Rubber at the finger tips, housing elsewhere.
+        struct HandBox {
+            const char* body;
+            float c[3], h[3];
+            bool tip;
+        };
+        static const HandBox kHandBoxes[] = {
+            {"openarm_left_ee_inner_finger", {0.0000f, 0.0068f, -0.0948f}, {0.0275f, 0.0112f, 0.0071f}, true},
+            {"openarm_left_ee_inner_finger", {0.0100f, -0.0022f, -0.0798f}, {0.0175f, 0.0088f, 0.0072f}, false},
+            {"openarm_left_ee_inner_finger", {0.0009f, -0.0062f, -0.0653f}, {0.0266f, 0.0081f, 0.0073f}, false},
+            {"openarm_left_ee_inner_finger", {-0.0101f, -0.0065f, -0.0432f}, {0.0163f, 0.0148f, 0.0146f}, false},
+            {"openarm_left_ee_outer_finger", {0.0000f, -0.0069f, -0.0948f}, {0.0275f, 0.0111f, 0.0071f}, true},
+            {"openarm_left_ee_outer_finger", {0.0100f, 0.0023f, -0.0798f}, {0.0175f, 0.0089f, 0.0072f}, false},
+            {"openarm_left_ee_outer_finger", {0.0009f, 0.0061f, -0.0653f}, {0.0266f, 0.0080f, 0.0073f}, false},
+            {"openarm_left_ee_outer_finger", {-0.0101f, 0.0065f, -0.0432f}, {0.0164f, 0.0148f, 0.0146f}, false},
+            {"openarm_left_ee_base_link", {0.0141f, 0.0068f, -0.1025f}, {0.0310f, 0.0349f, 0.0080f}, false},
+            {"openarm_left_ee_base_link", {0.0066f, 0.0031f, -0.0705f}, {0.0385f, 0.0496f, 0.0240f}, false},
+            {"openarm_left_ee_base_link", {0.0066f, -0.0023f, -0.0385f}, {0.0385f, 0.0341f, 0.0080f}, false},
+            {"openarm_right_ee_inner_finger", {0.0000f, -0.0068f, -0.0948f}, {0.0275f, 0.0112f, 0.0071f}, true},
+            {"openarm_right_ee_inner_finger", {0.0100f, 0.0022f, -0.0798f}, {0.0175f, 0.0088f, 0.0072f}, false},
+            {"openarm_right_ee_inner_finger", {0.0009f, 0.0062f, -0.0653f}, {0.0266f, 0.0081f, 0.0073f}, false},
+            {"openarm_right_ee_inner_finger", {-0.0101f, 0.0065f, -0.0432f}, {0.0163f, 0.0148f, 0.0146f}, false},
+            {"openarm_right_ee_outer_finger", {0.0000f, 0.0069f, -0.0948f}, {0.0275f, 0.0111f, 0.0071f}, true},
+            {"openarm_right_ee_outer_finger", {0.0100f, -0.0023f, -0.0798f}, {0.0175f, 0.0089f, 0.0072f}, false},
+            {"openarm_right_ee_outer_finger", {0.0009f, -0.0061f, -0.0653f}, {0.0266f, 0.0080f, 0.0073f}, false},
+            {"openarm_right_ee_outer_finger", {-0.0101f, -0.0065f, -0.0432f}, {0.0164f, 0.0148f, 0.0146f}, false},
+            {"openarm_right_ee_base_link", {0.0141f, -0.0068f, -0.1025f}, {0.0310f, 0.0349f, 0.0080f}, false},
+            {"openarm_right_ee_base_link", {0.0066f, -0.0031f, -0.0705f}, {0.0385f, 0.0496f, 0.0240f}, false},
+            {"openarm_right_ee_base_link", {0.0066f, 0.0023f, -0.0385f}, {0.0385f, 0.0341f, 0.0080f}, false},
+        };
+        for (const HandBox& hb : kHandBoxes) {
+            const int b = m.body_index(hb.body);
+            if (b < 0) continue;
+            RobotModel::Box bx{b, {hb.c[0], hb.c[1], hb.c[2]}, quat_identity(), {hb.h[0], hb.h[1], hb.h[2]}};
+            bx.drawn = false;  // the cmesh draws the hand
+            side_mask(b, bx.contype, bx.conaffinity);
+            bx.friction = hb.tip ? kFrictionPad : kFrictionArm;
+            m.boxes.push_back(bx);
+        }
         const Params p0{};
         // the cabinet, held in place by its joint's limits; the drawers on it
         const int cab = add_slide_body(m, "cabinet", -1, {1, 0, 0}, {p0.cab[0], p0.cab[1], p0.cab[2]}, 3.0f,
