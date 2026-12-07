@@ -626,8 +626,7 @@ int main(int argc, char** argv) {
             if (tc.state_dim != task->state || tc.act_dim != task->act || it->second.back() != 1)
                 throw std::runtime_error(teacher_path + ": the teacher must act every step with one action (chunk 1, exec 1) "
                                                         "on " + task->name + "'s state");
-            const int tmax = std::max({cfg.get_int("envs", 512), cfg.get_int("teacher_envs", 1024),
-                                       cfg.get_int("eval_envs", 500), 1});
+            const int tmax = rounds > 0 ? std::max({envs, teacher_envs, eval_envs, 1}) : std::max(1, eval_envs);
             tstudent = std::make_unique<temper::StudentPolicy>(tc, tmax, 1);
             tstudent->load(k);
             c.tstudent = tstudent.get();
@@ -656,7 +655,8 @@ int main(int argc, char** argv) {
         c.backend = backend == "gpu" ? forge::EnvBackend::kGpu : forge::EnvBackend::kCpu;
         c.rng.seed(uint64_t(seed));
         CUDA_CHECK(cudaStreamCreate(&c.stream));
-        const int max_tb = std::max({envs, teacher_envs, eval_envs, L * B});
+        // buffers for what this run does (p15h): with --rounds 0 only the eval's envs
+        const int max_tb = rounds > 0 ? std::max({envs, teacher_envs, eval_envs, L * B}) : std::max(1, eval_envs);
         std::unique_ptr<temper::StudentPolicy> student;
         if (!load.empty() && !aux_given) {  // --load: the default follows the checkpoint
             const temper::StudentConfig lc = temper::StudentPolicy::config_from(temper::Checkpoint::load(load));
