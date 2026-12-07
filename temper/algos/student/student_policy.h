@@ -3,7 +3,9 @@
 // fine-tuned). Small and fast: camera images at 64 x 64 (the VLA's 128 x 128 halved).
 //
 //   per camera:  Conv 3->32 5x5/2, ReLU, Conv 32->64 3x3/2, ReLU, Conv 64->64 3x3/2,
-//                ReLU, Conv 64->64 3x3/1, ReLU, Linear -> 256, LayerNorm (BcPolicy's)
+//                ReLU, [128 and up (p15d): Conv 64->64 3x3/2, ReLU, once per doubling:
+//                128 x 128 once, 256 x 256 twice], Conv 64->64 3x3/1, ReLU, Linear -> 256,
+//                LayerNorm (BcPolicy's)
 //   state:       Linear state_dim -> 128, ReLU
 //   core:        [cam 0 | cam 1 | state] -> Linear hidden, ReLU -> GRU hidden
 //   head:        Linear hidden, ReLU, Linear act_dim, Tanh (distill_app: act_dim = an

@@ -23,14 +23,25 @@ StudentPolicy::StudentPolicy(const StudentConfig& cfg, int max_tb, uint64_t seed
         auto c1 = std::make_unique<Conv2d>(3, cfg.size, cfg.size, 32, 5, 2, 0, ++s);
         auto c2 = std::make_unique<Conv2d>(32, c1->out_height(), c1->out_width(), 64, 3, 2, 0, ++s);
         auto c3 = std::make_unique<Conv2d>(64, c2->out_height(), c2->out_width(), 64, 3, 2, 0, ++s);
-        auto c4 = std::make_unique<Conv2d>(64, c3->out_height(), c3->out_width(), 64, 3, 1, 0, ++s);
-        const int n1 = c1->out_dim(), n2 = c2->out_dim(), n3 = c3->out_dim(), n4 = c4->out_dim();
+        const int n1 = c1->out_dim(), n2 = c2->out_dim(), n3 = c3->out_dim();
+        int h = c3->out_height(), w = c3->out_width();
         e->add(std::move(c1));
         e->add(std::make_unique<Relu>(n1));
         e->add(std::move(c2));
         e->add(std::make_unique<Relu>(n2));
         e->add(std::move(c3));
         e->add(std::make_unique<Relu>(n3));
+        // bigger images (p15d): one more Conv 64->64 3x3/2 + ReLU per doubling from 128 (128: 1,
+        // 256: 2), so the last map stays about as small as 64 x 64's (4 x 4) and the Linear too
+        for (int sz = cfg.size; sz >= 128; sz /= 2) {
+            auto cx = std::make_unique<Conv2d>(64, h, w, 64, 3, 2, 0, ++s);
+            h = cx->out_height(), w = cx->out_width();
+            const int nx = cx->out_dim();
+            e->add(std::move(cx));
+            e->add(std::make_unique<Relu>(nx));
+        }
+        auto c4 = std::make_unique<Conv2d>(64, h, w, 64, 3, 1, 0, ++s);
+        const int n4 = c4->out_dim();
         e->add(std::move(c4));
         e->add(std::make_unique<Relu>(n4));
         e->add(std::make_unique<Linear>(n4, kFeature, ++s));

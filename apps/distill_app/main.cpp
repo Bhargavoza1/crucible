@@ -83,7 +83,16 @@
 //   ./distill_app --task openarm_drawer --teacher expert --teacher_envs 400 --envs 256 --rounds 6
 //       --seq 32 --burn_in 8 --train_steps 20000 --dagger_train_steps 4000 --keep_rounds true
 //       --out runs/dr_student.bin
-// Options: task (openarm_pick_place | openarm_stack | openarm_handover | openarm_drawer), teacher (an .onnx or expert), image_size, info, device (ONNX Runtime: cpu | cuda), student_cameras, exec,
+// --teacher <a student .bin> (p15d): a trained CNN + GRU student is the teacher (e.g.
+// the RL-tuned 64 x 64 drawer student), to distill it into a student with bigger
+// images: the same DAgger (round 0 the teacher drives, then the student drives and the
+// teacher labels), the teacher acting as it does in rl_app (its own cameras at its own
+// size, rendered at twice that and halved, its GRU memory per env, its mean action,
+// no noise). Chunk 1 and exec 1 (a teacher from distill_app --teacher expert or
+// rl_app). The student's size: --image_size / 2 (512: a 256 x 256 student). E.g.
+//   ./distill_app --task openarm_drawer --teacher runs/dr16_rl_best.bin --image_size 512
+//       --teacher_envs 200 --envs 128 --rounds 20 --seq 32 --burn_in 8 --batch 2 ...
+// Options: task (openarm_pick_place | openarm_stack | openarm_handover | openarm_drawer), teacher (an .onnx, a student .bin or expert), image_size, info, device (ONNX Runtime: cpu | cuda), student_cameras, exec,
 // envs, teacher_envs, rounds, data_seed, teacher_frames, dagger_frames, teacher_frac,
 // train_steps, batch, seq, burn_in, lr, seed, out, load, eval_envs, eval_seed,
 // eval_teacher, record, aux_weight, teacher_round, dagger_train_steps, keep_rounds, reset_every, teacher_noise, backend (gpu |
@@ -194,7 +203,12 @@ struct Buffer {
 };
 
 struct Ctx {
-    vla::Model* teacher = nullptr;  // null: the task's scripted expert is the teacher
+    vla::Model* teacher = nullptr;  // null (and no tstudent): the task's scripted expert is the teacher
+    // a student as the teacher (p15d): its policy, cameras, image size, state normalization
+    temper::StudentPolicy* tstudent = nullptr;
+    std::vector<int> tcams;
+    int tsize = 64;
+    std::vector<float> tmean, tstd;
     int size = 128, chunk = 1;      // the cameras' render size (the student sees half), the label's actions
     Info info;
     std::vector<int> scams;  // the student's cameras
@@ -229,13 +243,26 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
     const int C = c.chunk, E = c.teacher ? c.teacher->text_dim : 0, CA = C * task->act;
     const bool need_teacher = rec || track || !student_acts;
     const std::unique_ptr<pipeline::CameraRig> rig = task->make_rig(env->model(), N, TS);
+    // a student teacher (p15d): its images rendered at twice its size and halved, as it was
+    // trained (a second rig when that differs from the student's render size)
+    const int TT = 2 * c.tsize, TSC = c.tstudent ? int(c.tcams.size()) : 0;
+    std::unique_ptr<pipeline::CameraRig> trig;
+    if (c.tstudent && TT != TS) trig = task->make_rig(env->model(), N, TT);
+    pipeline::CameraRig& tr_rig = trig ? *trig : *rig;
+    const size_t ttone = size_t(TT) * TT * 3, tsone = size_t(c.tsize) * c.tsize * 3;
+    std::vector<uint8_t> tfull(TSC ? ttone : 0), tsimg(size_t(N) * TSC * tsone);
+    std::vector<float> tnst(TSC ? size_t(N) * task->state : 0);
+    const int TH = c.tstudent ? c.tstudent->config().hidden : 0;
+    forge::DeviceBuffer<float> tdstate(TSC ? size_t(N) * task->state : 0), thid(size_t(N) * TH);
+    forge::DeviceBuffer<uint8_t> tdimg(size_t(N) * TSC * tsone);
     const size_t tone = size_t(TS) * TS * 3, sone = size_t(SS) * SS * 3;
     std::vector<uint8_t> full(tone), timg(size_t(N) * TC * tone), simg(size_t(N) * SC * sone);
     std::vector<float> st(size_t(N) * task->state), tx(size_t(N) * E), noise(size_t(N) * CA), tchunk(size_t(N) * CA),
         plan(size_t(N) * CA), act(size_t(N) * task->act), nst(size_t(N) * task->state);
     for (int e = 0; e < N; ++e) std::copy(c.info.text.begin(), c.info.text.end(), tx.begin() + size_t(e) * E);
     const int H = c.student->config().hidden;
-    forge::DeviceBuffer<float> dact(gpu ? size_t(N) * task->act : 0), dexp(gpu && !c.teacher ? size_t(N) * task->act : 0),
+    forge::DeviceBuffer<float> dact(gpu ? size_t(N) * task->act : 0),
+        dexp(gpu && !c.teacher && !c.tstudent ? size_t(N) * task->act : 0),
         dstate(size_t(N) * task->state), hid(size_t(N) * H);
     forge::DeviceBuffer<uint8_t> dimg(size_t(N) * SC * sone);
     std::normal_distribution<float> gauss(0.0f, 1.0f);
@@ -250,7 +277,12 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
         const int k = t % c.exec;
         if (k == 0) {  // a decision: fresh images, a new chunk
             rig->render(h, D);
+            if (trig) trig->render(h, D);
             for (int e = 0; e < N; ++e) {
+                for (int j = 0; j < TSC; ++j) {
+                    tr_rig.camera().copy_rgb(e, c.tcams[j], tfull.data());
+                    halve(tfull.data(), TT, tsimg.data() + (size_t(e) * TSC + j) * tsone);
+                }
                 for (int j = 0; j < TC; ++j)
                     rig->camera().copy_rgb(e, c.info.cameras[j], timg.data() + (size_t(e) * TC + j) * tone);
                 for (int j = 0; j < SC; ++j) {
@@ -264,6 +296,17 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
             if (need_teacher && c.teacher) {
                 for (auto& z : noise) z = c.teacher_zero_noise ? 0.0f : gauss(c.rng);
                 c.teacher->run(N, timg.data(), st.data(), tx.data(), noise.data(), tchunk.data());
+            } else if (need_teacher && c.tstudent) {  // a student teacher (p15d): its mean action
+                for (size_t i = 0; i < st.size(); ++i)
+                    tnst[i] = (st[i] - c.tmean[i % task->state]) / c.tstd[i % task->state];
+                CUDA_CHECK(cudaMemcpyAsync(tdstate.data(), tnst.data(), tnst.size() * 4, cudaMemcpyHostToDevice, c.stream));
+                CUDA_CHECK(cudaMemcpyAsync(tdimg.data(), tsimg.data(), tsimg.size(), cudaMemcpyHostToDevice, c.stream));
+                const float* th0 = d == 0 ? nullptr : thid.data();
+                const float* ta = c.tstudent->forward(tdstate.data(), tdimg.data(), nullptr, nullptr, th0, 1, N, c.stream);
+                CUDA_CHECK(cudaMemcpyAsync(tchunk.data(), ta, tchunk.size() * 4, cudaMemcpyDeviceToHost, c.stream));
+                CUDA_CHECK(cudaMemcpyAsync(thid.data(), c.tstudent->last_hidden(), thid.size() * 4,
+                                           cudaMemcpyDeviceToDevice, c.stream));
+                CUDA_CHECK(cudaStreamSynchronize(c.stream));
             } else if (need_teacher) {  // the scripted expert: its action for this state (chunk 1)
                 if (gpu) {
                     env->expert_actions(dexp.data());
@@ -492,13 +535,15 @@ int main(int argc, char** argv) {
         task = &pipeline::vision_task(cfg.get_string("task", "openarm_pick_place"));
         const std::string teacher_path = cfg.get_string("teacher", "runs/oa_vla12_d1.onnx");
         const bool expert = teacher_path == "expert";  // the task's scripted expert teaches (p15b)
+        const bool student_teacher =  // a trained student teaches (p15d)
+            teacher_path.size() > 4 && teacher_path.compare(teacher_path.size() - 4, 4, ".bin") == 0;
         const int image_size = cfg.get_int("image_size", 128);
         const size_t dot = teacher_path.rfind(".onnx");
         const std::string base = dot == std::string::npos ? teacher_path : teacher_path.substr(0, dot);
         const std::string info_path = cfg.get_string("info", base + "_openarm.txt");
         const std::string device = cfg.get_string("device", "cpu"), backend = cfg.get_string("backend", "gpu");
         std::vector<int> scams = parse_cameras(cfg.get_string("student_cameras", task->student_cameras));
-        int exec = cfg.get_int("exec", expert ? 1 : 3);
+        int exec = cfg.get_int("exec", expert || student_teacher ? 1 : 3);
         const int envs = cfg.get_int("envs", 512), teacher_envs = cfg.get_int("teacher_envs", 1024);
         const int rounds = cfg.get_int("rounds", 6), data_seed = cfg.get_int("data_seed", 5000);
         const int teacher_frames = cfg.get_int("teacher_frames", 100000);
@@ -534,7 +579,28 @@ int main(int argc, char** argv) {
 
         Ctx c;
         std::unique_ptr<vla::Model> onnx;
-        if (expert) {
+        std::unique_ptr<temper::StudentPolicy> tstudent;
+        if (student_teacher) {
+            if (image_size < 72 || image_size % 2 != 0) throw std::runtime_error("image_size: even, at least 72");
+            const temper::Checkpoint k = temper::Checkpoint::load(teacher_path);
+            if (k.task != task->name) throw std::runtime_error(teacher_path + ": a student for " + k.task + ", not " + task->name);
+            const temper::StudentConfig tc = temper::StudentPolicy::config_from(k);
+            auto it = k.layer_sizes.find("student_run");
+            if (it == k.layer_sizes.end() || it->second.size() < 2) throw std::runtime_error(teacher_path + ": no student_run");
+            if (tc.state_dim != task->state || tc.act_dim != task->act || it->second.back() != 1)
+                throw std::runtime_error(teacher_path + ": the teacher must act every step with one action (chunk 1, exec 1) "
+                                                        "on " + task->name + "'s state");
+            const int tmax = std::max({cfg.get_int("envs", 512), cfg.get_int("teacher_envs", 1024),
+                                       cfg.get_int("eval_envs", 500), 1});
+            tstudent = std::make_unique<temper::StudentPolicy>(tc, tmax, 1);
+            tstudent->load(k);
+            c.tstudent = tstudent.get();
+            c.tcams.assign(it->second.begin(), it->second.end() - 1);
+            c.tsize = tc.size;
+            c.tmean = k.array("state_mean");
+            c.tstd = k.array("state_std");
+            c.size = image_size, c.chunk = 1;
+        } else if (expert) {
             if (image_size < 72 || image_size % 2 != 0) throw std::runtime_error("image_size: even, at least 72");
             c.size = image_size, c.chunk = 1;
         } else {
@@ -596,8 +662,13 @@ int main(int argc, char** argv) {
         c.student = student.get();
         std::string cams_txt;
         for (int k : scams) cams_txt += (cams_txt.empty() ? "" : ",") + std::to_string(k);
-        char teacher_txt[160];
-        if (expert)
+        char teacher_txt[256];
+        if (student_teacher) {
+            std::string tc_txt;
+            for (int k : c.tcams) tc_txt += (tc_txt.empty() ? "" : ",") + std::to_string(k);
+            std::snprintf(teacher_txt, sizeof(teacher_txt), "the student %s (%.2f M parameters, cameras %s at %dx%d)",
+                          teacher_path.c_str(), double(c.tstudent->num_params()) / 1e6, tc_txt.c_str(), c.tsize, c.tsize);
+        } else if (expert)
             std::snprintf(teacher_txt, sizeof(teacher_txt), "the scripted expert (one action per state)");
         else
             std::snprintf(teacher_txt, sizeof(teacher_txt), "%s (cameras %d..., %dx%d, chunk %d, ONNX Runtime on %s)",
