@@ -20,7 +20,7 @@ forge::OpenArmStackTask::Params camera_params(const forge::RobotModel& m) {
 }  // namespace
 
 StackCameraRig::StackCameraRig(const forge::RobotModel& m, int num_envs, int size, const std::string& shader_dir,
-                               const std::string& cmesh)
+                               const std::string& cmesh, int lod)
     : m_(m), p_(camera_params(m)), n_(num_envs), work_(m), w_(work_.view()) {
     const flux::RobotMesh mesh = flux::load_robot_mesh(cmesh);
     for (const std::string& name : mesh.links) {
@@ -42,7 +42,8 @@ StackCameraRig::StackCameraRig(const forge::RobotModel& m, int num_envs, int siz
     o.shader_dir = shader_dir;
     o.clear_color[0] = o.clear_color[1] = o.clear_color[2] = 0.25f;  // the cell's black walls (as openarm_pick_place)
     cam_ = std::make_unique<flux::BatchCamera>(o);
-    cam_->set_robot_mesh(mesh, 1);
+    if (lod < 0 || lod >= int(mesh.lods.size())) throw std::runtime_error(cmesh + ": no level of detail " + std::to_string(lod));
+    cam_->set_robot_mesh(mesh, lod);
     std::vector<flux::Quad> fixed;  // the other drawn-only boxes: the same in every env
     for (const auto& vb : m.visuals) {
         if (vb.obs_xy >= 0) continue;

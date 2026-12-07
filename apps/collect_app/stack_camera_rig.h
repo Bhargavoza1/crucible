@@ -16,8 +16,10 @@
 
 class StackCameraRig {
 public:
+    // lod (p15g): the .cmesh's level of detail the cameras draw: 0 all of the meshes'
+    // triangles (as the viewer), 1 the small one (faster)
     StackCameraRig(const forge::RobotModel& m, int num_envs, int size, const std::string& shader_dir,
-                   const std::string& cmesh);
+                   const std::string& cmesh, int lod = 1);
     // qpos: num_envs * nq (host); then the images are in camera()
     // obs (num_envs x obs_dim): needed when the task has boxes that follow the obs (the
     // handover's target border)

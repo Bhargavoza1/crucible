@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 #ifndef CRUCIBLE_NO_CAMERAS
@@ -38,6 +39,17 @@ std::string fmt(const char* f, ...) {
 std::string cell_mesh() { return std::string(CRUCIBLE_ASSET_DIR) + "/robots/openarm/openarm_cell.cmesh"; }
 // openarm_drawer's cell: the cabinet, both drawers and the markers too (tools/drawer_to_cmesh.py)
 std::string drawer_mesh() { return std::string(CRUCIBLE_ASSET_DIR) + "/robots/openarm/openarm_drawer.cmesh"; }
+// The cameras' level of detail (p15g): the task's default, or CRUCIBLE_CAMERA_LOD (0 all of
+// the meshes' triangles, as the viewer; 1 the small one: faster, but the drawer's cabinet,
+// drawers and handles are boxes there and its handles flat, and the cabinet's top fights
+// the drawer's box in depth: stripes)
+int camera_lod(int task_default) {
+    const char* v = std::getenv("CRUCIBLE_CAMERA_LOD");
+    if (!v || !*v) return task_default;
+    const int lod = std::atoi(v);
+    if (lod != 0 && lod != 1) throw std::runtime_error("CRUCIBLE_CAMERA_LOD must be 0 or 1");
+    return lod;
+}
 #endif
 
 // ---- openarm_pick_place (Phase 10) -------------------------------------------------
@@ -162,7 +174,10 @@ private:
 // from it at LOD 1: boxes for the CAD parts, cylinders for the markers)
 class DrawerRig : public CameraRig {
 public:
-    DrawerRig(const forge::RobotModel& m, int n, int size) : rig_(m, n, size, FLUX_SHADER_DIR, drawer_mesh()) {}
+    // full detail by default (p15g): the cameras see the CAD's cabinet, drawers and handles
+    // and the robot's meshes as the viewer does (the real cameras will)
+    DrawerRig(const forge::RobotModel& m, int n, int size)
+        : rig_(m, n, size, FLUX_SHADER_DIR, drawer_mesh(), camera_lod(0)) {}
     void render(const forge::Env::HostCopy& h, int obs_dim) override { rig_.render(h.qpos.data(), h.obs.data(), obs_dim); }
     const flux::BatchCamera& camera() const override { return rig_.camera(); }
     double fk_seconds() const override { return rig_.fk_seconds; }
