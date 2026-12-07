@@ -330,7 +330,8 @@ int main(int argc, char** argv) {
             throw std::runtime_error(load + ": not an " + task->name + " student (state " + std::to_string(task->state) +
                                      ", a chunk of " + std::to_string(task->act) + "-number actions)");
         const int A = c.exec * task->act;  // the executed numbers of a chunk: the RL action
-        const int max_tb = std::max({N, Bm * T, eval_envs});
+        // buffers for what this run does (p15i): with --iters 0 only the eval's envs
+        const int max_tb = iters > 0 ? std::max({N, Bm * T, eval_envs}) : std::max(1, eval_envs);
         temper::StudentPolicy student(sc, max_tb, uint64_t(seed));
         student.load(ck);
         c.student = &student;
