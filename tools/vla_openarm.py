@@ -83,21 +83,27 @@ TASKS = {
                "move the orange cube to the tray", "put the block in the tray"],
         eval="put the orange cube into the tray"),
     "openarm_stack": dict(
-        state=48, act=10, cameras="0,1,3", velocity=(18, 36), move=[0, 1, 2, 5, 6, 7], grip=[4, 9],
+        # p15c: the real robot's layout (16 joint steps / grippers; state: 16 joint positions /
+        # grippers, no velocities); "move" is only a metric here (the shoulder joints' steps)
+        state=16, act=16, cameras="0,1,3", velocity=(0, 0), move=[0, 1, 2, 8, 9, 10], grip=[7, 15],
         train=["stack the cubes: red first, then green, then blue on top",
                "build a tower: red at the bottom, green in the middle, blue on top",
                "put red on the spot, green on red and blue on green",
                "stack red, green and blue in that order", "make a red green blue tower on the spot"],
         eval="stack the red, then the green, then the blue cube on the spot"),
     "openarm_handover": dict(
-        state=48, act=10, cameras="0,1,3", velocity=(18, 36), move=[0, 1, 2, 5, 6, 7], grip=[4, 9],
+        # p15c: the real robot's layout (16 joint steps / grippers; state: 16 joint positions /
+        # grippers, no velocities); "move" is only a metric here (the shoulder joints' steps)
+        state=16, act=16, cameras="0,1,3", velocity=(0, 0), move=[0, 1, 2, 8, 9, 10], grip=[7, 15],
         train=["hand the block from the left hand to the right hand and put it in the square",
                "pass the orange block to the right hand, then place it inside the green border",
                "left hand picks the block, right hand takes it and puts it down in the square",
                "hand over the block and place it in the square", "give the block to the right hand and set it in the border"],
         eval="hand the orange block to the right hand and put it in the square"),
     "openarm_drawer": dict(
-        state=48, act=10, cameras="0,1,3", velocity=(18, 36), move=[0, 1, 2, 5, 6, 7], grip=[4, 9],
+        # p15c: the real robot's layout (16 joint steps / grippers; state: 16 joint positions /
+        # grippers, no velocities); "move" is only a metric here (the shoulder joints' steps)
+        state=16, act=16, cameras="0,1,3", velocity=(0, 0), move=[0, 1, 2, 8, 9, 10], grip=[7, 15],
         train=["open the drawer, put the red marker in it and close it",
                "put the red marker in the top drawer and shut the drawer",
                "open the top drawer, drop the red marker inside, close the drawer",

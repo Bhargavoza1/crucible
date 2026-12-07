@@ -236,17 +236,20 @@ std::string ho_detail(const forge::RobotModel&, const float* p, const float* fo)
 }
 
 // ---- openarm_drawer (Phase 14) -----------------------------------------------------
-// obs: TCPs 36-38 and 42-44, openings 41 and 47; the target (red) marker 48 (xyz, then
-// quat w x y z), the other (blue) one 55; drawer 1's and drawer 2's opening 62, 63.
+// obs (p15c, openarm_drawer.h): TCPs at kObsHand (left) and + 6 (right), openings at + 5 and
+// + 11; the target (red) marker (xyz, then quat w x y z), the other (blue) one; drawer 1's
+// and drawer 2's opening. The student's state: the real robot's 16 numbers (obs 0-15).
 // World: drawer 1's floor top at z 0.11, the cabinet over x 0.53-0.70, y 0.02-0.22.
-constexpr int kDrOpenR = 47, kDrTarget = 48, kDrOther = 55, kDrD1 = 62, kDrD2 = 63;
+constexpr int kDrTcpL = Drawer::kObsHand, kDrTcpR = Drawer::kObsHand + 6, kDrOpenR = Drawer::kObsHand + 11,
+              kDrTarget = Drawer::kObsMarker, kDrOther = Drawer::kObsMarker + 7, kDrD1 = Drawer::kObsDrawer,
+              kDrD2 = Drawer::kObsDrawer + 1;
 
 bool dr_in(const float* m) {  // a marker in drawer 1 (open or shut), from its center
     return m[2] > 0.10f && m[2] < 0.16f && m[0] > 0.38f && m[0] < 0.72f && m[1] > 0.02f && m[1] < 0.22f;
 }
 bool dr_held(const float* o) {  // the right hand holds the target up
     const float* m = o + kDrTarget;
-    return o[kDrOpenR] > 0.01f && o[kDrOpenR] < 0.14f && ho_dist(m, o + kTcpR) < 0.06f && m[2] > 0.04f;
+    return o[kDrOpenR] > 0.01f && o[kDrOpenR] < 0.14f && ho_dist(m, o + kDrTcpR) < 0.06f && m[2] > 0.04f;
 }
 // The stage of an obs (about Drawer::stage): 0 start, 1 drawer 1 open (>= 10 cm), 2 the
 // target held, 3 the target in drawer 1, 4 drawer 1 shut with it inside
@@ -258,8 +261,8 @@ int dr_stage(const float* o) {
 // finished (terminated: the target in, drawer 1 shut, hands home), and the final obs agree
 // (a broken env's final obs is all zeros)
 bool dr_done(const float* fo, bool terminated) {
-    return terminated && dr_stage(fo) == 4 && !dr_in(fo + kDrOther) && fo[kDrD2] < 0.02f && fo[kTcpL + 2] > 0.12f &&
-           fo[kTcpR + 2] > 0.12f;
+    return terminated && dr_stage(fo) == 4 && !dr_in(fo + kDrOther) && fo[kDrD2] < 0.02f && fo[kDrTcpL + 2] > 0.12f &&
+           fo[kDrTcpR + 2] > 0.12f;
 }
 // The aux targets: the target marker's x y z, sin and cos of 2 x yaw (it looks about the
 // same turned by pi), drawer 1's opening: 6 numbers.
@@ -290,7 +293,12 @@ std::string dr_detail(const forge::RobotModel&, const float* p, const float* fo)
     const float* m = fo + kDrTarget;
     return fmt("stage %d at the end (max %d), marker (%.1f, %.1f, %.1f) cm, drawer 1 %.1f cm open, TCPs %.1f / %.1f cm up",
                dr_stage(fo), int(p[0]), 100.0f * m[0], 100.0f * m[1], 100.0f * m[2], 100.0f * fo[kDrD1],
-               100.0f * fo[kTcpL + 2], 100.0f * fo[kTcpR + 2]);
+               100.0f * fo[kDrTcpL + 2], 100.0f * fo[kDrTcpR + 2]);
+}
+// Hold still (p15c's joint actions): no joint steps, both grippers open.
+void dr_hold_still(float* x) {
+    for (int j = 0; j < Drawer::kActDim; ++j) x[j] = 0.0f;
+    x[Drawer::act_off(0) + Drawer::kArm] = x[Drawer::act_off(1) + Drawer::kArm] = -1.0f;
 }
 
 // ---- shared ----------------------------------------------------------------------
@@ -370,16 +378,17 @@ std::vector<VisionTask> make_vision_tasks() {
     {
         VisionTask d;
         d.name = Drawer::kName;
-        d.act = 10, d.state = 48, d.obs = Drawer::kObsDim, d.max_steps = Drawer::kMaxEpisodeSteps;
+        // p15c: the real robot's layout: 16 joint steps / grippers, 16 joint positions / openings
+        d.act = Drawer::kActDim, d.state = Drawer::kRobotDim, d.obs = Drawer::kObsDim, d.max_steps = Drawer::kMaxEpisodeSteps;
         d.physics_dt = Drawer::kPhysicsDt, d.decimation = Drawer::kDecimation;  // 30 Hz (p15a)
-        d.vel_begin = 18, d.vel_end = 36;
+        d.vel_begin = 0, d.vel_end = 0;  // no velocities in the state (the real robot gives positions)
         d.cameras = Drawer::kCameras, d.student_cameras = "0,1,3";
         d.done_text = "red marker in drawer 1, drawer shut, hands home";
         d.done_ok = dr_done;
-        d.hold_still = [](float* x) { openarm_hold_still(x, 10); };
+        d.hold_still = dr_hold_still;
         d.aux_dim = 6, d.aux = dr_aux;
         d.make_rig = VISION_RIG(DrawerRig);
-        d.grips = {4, 9};
+        d.grips = {Drawer::act_off(1) + Drawer::kArm, Drawer::act_off(0) + Drawer::kArm};  // 7, 15
         d.stream_frames = true;  // up to 900 steps (about 280 when done)
         d.progress_dim = 2, d.progress_reset = dr_reset, d.progress_step = dr_step;
         d.fail_kind = dr_kind, d.fail_detail = dr_detail;

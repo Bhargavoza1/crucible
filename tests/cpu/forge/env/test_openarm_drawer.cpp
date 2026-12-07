@@ -31,7 +31,15 @@ EnvOptions drawer_opts(int n, uint64_t seed = 1) {
 // control steps: n steps at the old 50 Hz -> the same time at kControlHz (p15a)
 constexpr int at50(int n) { return n * T::kControlHz / 50; }
 Vec3 at(const float* o, int i) { return {o[i], o[i + 1], o[i + 2]}; }
-constexpr int kTcp[2] = {36, 42};
+constexpr int kTcp[2] = {T::kObsHand, T::kObsHand + 6};
+constexpr int A = T::kActDim;
+// still, both grippers open (p15c: joint steps 0)
+std::vector<float> hold_open(int n) {
+    std::vector<float> a(size_t(n) * A, 0.0f);
+    for (int e = 0; e < n; ++e)
+        for (int s = 0; s < 2; ++s) a[size_t(e) * A + T::act_off(s) + T::kArm] = -1.0f;
+    return a;
+}
 
 std::vector<int> stages(const Env& env, const T::Params& p, const Env::HostCopy& h, int n) {
     std::vector<float> ctrl(size_t(n) * 18, 0.0f);
@@ -53,14 +61,14 @@ std::vector<int> stages(const Env& env, const T::Params& p, const Env::HostCopy&
 TEST(OpenArmDrawer, ShapesAndStart) {
     const int N = 128;
     auto env = make_env_cpu(drawer_opts(N));
-    EXPECT_EQ(env->obs_dim(), 74);
-    EXPECT_EQ(env->act_dim(), 10);
+    EXPECT_EQ(env->obs_dim(), 96);
+    EXPECT_EQ(env->act_dim(), 16);
     EXPECT_EQ(env->model().nq, 18 + 1 + 2 + 14) << "arms, cabinet, 2 drawers, 2 free markers";
     const T::Params p = T::make_params(env->model());
     Env::HostCopy h;
     env->download(h);
     for (int e = 0; e < N; ++e) {
-        const float* o = h.obs.data() + size_t(e) * 74;
+        const float* o = h.obs.data() + size_t(e) * 96;
         EXPECT_LT(length(at(o, kTcp[0]) - T::home_of(p, 0)), 0.03f) << "env " << e;
         EXPECT_LT(length(at(o, kTcp[1]) - T::home_of(p, 1)), 0.03f) << "env " << e;
         for (int k = 0; k < T::kMarkers; ++k) {
@@ -69,6 +77,13 @@ TEST(OpenArmDrawer, ShapesAndStart) {
             EXPECT_LT(x.y, -0.03f) << "env " << e << " marker " << k;
         }
         EXPECT_GT(length(at(o, T::kObsMarker) - at(o, T::kObsMarker + 7)), 0.05f);
+        // the real robot's state (p15c): right arm's joints then its gripper, then the left's
+        for (int s = 0; s < 2; ++s) {
+            for (int k = 0; k < T::kArm; ++k)
+                EXPECT_EQ(o[T::kObsRobot + T::act_off(s) + k], o[T::kObsQ + 9 * s + k]) << "side " << s << " joint " << k;
+            EXPECT_FLOAT_EQ(o[T::kObsRobot + T::act_off(s) + T::kArm], T::gripper_state(s, o[T::kObsHand + 6 * s + 5]))
+                << "side " << s;
+        }
         EXPECT_NEAR(o[T::kObsDrawer], 0.0f, 1e-5f);
         EXPECT_NEAR(o[T::kObsDrawer + 1], 0.0f, 1e-5f);
     }
@@ -82,8 +97,7 @@ TEST(OpenArmDrawer, SceneAtRest) {
     const int N = 16;
     auto env = make_env_cpu(drawer_opts(N));
     const T::Params p = T::make_params(env->model());
-    std::vector<float> a(N * 10, 0.0f);
-    for (int e = 0; e < N; ++e) a[size_t(e) * 10 + 4] = a[size_t(e) * 10 + 9] = -1.0f;
+    std::vector<float> a = hold_open(N);
     Env::HostCopy h0, h;
     env->download(h0);
     for (int t = 0; t < at50(100); ++t) env->step(a.data());
@@ -110,7 +124,7 @@ TEST(OpenArmDrawer, ExpertOpensDrawer) {
     const int N = 32;
     auto env = make_env_cpu(drawer_opts(N));
     const T::Params p = T::make_params(env->model());
-    std::vector<float> a(N * 10);
+    std::vector<float> a(N * A);
     std::vector<float> most(N, 0.0f);
     Env::HostCopy h;
     const int nq = env->model().nq;
@@ -133,7 +147,7 @@ TEST(OpenArmDrawer, ExpertDoesTask) {
     const int N = 32;
     auto env = make_env_cpu(drawer_opts(N));
     const T::Params p = T::make_params(env->model());
-    std::vector<float> a(N * 10);
+    std::vector<float> a(N * A);
     std::vector<int> ended(N, 0), best(N, 0);
     Env::HostCopy h;
     env->read_reward_terms();
@@ -185,7 +199,7 @@ TEST(OpenArmDrawer, DrawerStaysOpenWhenLetGo) {
     const int N = 16;
     auto env = make_env_cpu(drawer_opts(N));
     const T::Params p = T::make_params(env->model());
-    std::vector<float> a(N * 10);
+    std::vector<float> a(N * A);
     std::vector<float> d0(N, 0.0f);
     std::vector<int> dropped(N, 0);
     Env::HostCopy h;
@@ -218,14 +232,14 @@ TEST(OpenArmDrawer, DrawerStaysOpenWhenLetGo) {
 TEST(OpenArmDrawer, GrippersDoNotFlicker) {
     const int N = 8;
     auto env = make_env_cpu(drawer_opts(N));
-    std::vector<float> a(N * 10), last(N * 2, -1.0f);
+    std::vector<float> a(N * A), last(N * 2, -1.0f);
     std::vector<int> changes(N * 2, 0), ended(N, 0);
     Env::HostCopy h;
     for (int t = 0; t < at50(700); ++t) {
         env->expert_actions(a.data());
         for (int e = 0; e < N; ++e)
             for (int s = 0; s < 2; ++s) {
-                const float g = a[size_t(e) * 10 + 5 * s + 4];
+                const float g = a[size_t(e) * A + T::act_off(s) + T::kArm];
                 if (!ended[size_t(e)] && std::fabs(g - last[size_t(e) * 2 + s]) > 0.3f) ++changes[size_t(e) * 2 + s];
                 last[size_t(e) * 2 + s] = g;
             }
@@ -272,8 +286,7 @@ TEST(OpenArmDrawer, HandsCollideAsTheirMeshes) {
 TEST(OpenArmDrawer, ProgressHoldingStill) {
     const int N = 16;
     auto env = make_env_cpu(drawer_opts(N));
-    std::vector<float> a(N * 10, 0.0f);
-    for (int e = 0; e < N; ++e) a[size_t(e) * 10 + 4] = a[size_t(e) * 10 + 9] = -1.0f;
+    std::vector<float> a = hold_open(N);
     env->read_reward_terms();
     for (int t = 0; t < at50(100); ++t) env->step(a.data());
     const auto m = env->read_reward_terms();
@@ -282,3 +295,33 @@ TEST(OpenArmDrawer, ProgressHoldingStill) {
 }
 
 }  // namespace
+
+// The joint actions (p15c): action 1 on one joint moves that joint's target by kJointStep
+// (and the arm follows), the other joints' targets stay; a gripper +1 closes its fingers.
+TEST(OpenArmDrawer, JointActionsStepTargets) {
+    const int N = 1;
+    auto env = make_env_cpu(drawer_opts(N));
+    Env::HostCopy h0, h;
+    env->download(h0);
+    std::vector<float> a = hold_open(N);
+    a[size_t(T::act_off(1) + 3)] = 1.0f;  // right elbow (joint 4)
+    a[size_t(T::act_off(0) + T::kArm)] = 1.0f;  // left gripper: close
+    const int steps = 5;
+    for (int t = 0; t < steps; ++t) env->step(a.data());
+    env->download(h);
+    const float* o0 = h0.obs.data();
+    const float* o = h.obs.data();
+    const float moved = o[T::kObsRobot + T::act_off(1) + 3] - o0[T::kObsRobot + T::act_off(1) + 3];
+    std::printf("openarm_drawer: right elbow target +%.2f rad, moved %.3f rad; left opening %.3f -> %.3f\n",
+                steps * T::kJointStep, moved, o0[T::kObsRobot + T::act_off(0) + T::kArm],
+                o[T::kObsRobot + T::act_off(0) + T::kArm]);
+    EXPECT_GT(o0[T::kObsRobot + T::act_off(0) + T::kArm], 0.3f) << "left gripper open: + (the real robot's sign)";
+    EXPECT_LT(o0[T::kObsRobot + T::act_off(1) + T::kArm], -0.3f) << "right gripper open: -";
+    EXPECT_GT(moved, 0.5f * steps * T::kJointStep);
+    EXPECT_LT(moved, 1.2f * steps * T::kJointStep);
+    for (int k = 0; k < T::kArm; ++k) {
+        if (k == 3) continue;
+        EXPECT_NEAR(o[T::kObsRobot + T::act_off(0) + k], o0[T::kObsRobot + T::act_off(0) + k], 0.03f) << "left " << k;
+    }
+    EXPECT_LT(o[T::kObsRobot + T::act_off(0) + T::kArm], 0.5f * o0[T::kObsRobot + T::act_off(0) + T::kArm]);
+}

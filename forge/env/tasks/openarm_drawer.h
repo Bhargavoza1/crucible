@@ -33,13 +33,22 @@
 // shapes): rubber finger pads 1.0, the table 0.5, the arms' housings 0.4, wood 0.35, the
 // marker's plastic 0.3.
 //
-//   action (10): openarm_handover's (per arm: TCP move dx dy dz = 0.02 m * a[0..2],
-//      turn of the closing axis about z = 0.1 rad * a[3], both cut to +-0.35;
-//      gripper a[4]: -1 open, +1 closed).
-//   obs (74): joint positions (18), joint velocities (18), per hand (left, right) TCP
-//      position (3), sin and cos of the turn (2), finger opening (1); the target (red) marker's
-//      position (3) and quaternion w x y z (4, w >= 0) (48-54), the blue one's (55-61),
-//      drawer 1's and drawer 2's opening (m, 62-63), last action (64-73).
+//   action (16, p15c: the real robot's layout, LeRobot's bi_openarm_follower order): right
+//      arm joints 1-7, right gripper, left arm joints 1-7, left gripper. A joint: its
+//      position target moves kJointStep (0.1 rad) * a per step (a cut to +-1: at most 3
+//      rad/s), from the last target, kept in the joint's range; a gripper: -1 open, +1
+//      closed. (Before p15c: TCP moves through the IK, 10 numbers; the expert still plans
+//      that way, and its IK's joint targets become its action.) On the real robot the
+//      policy's wrapper does the same: each joint's target starts at the measured position
+//      and moves kJointStep * a per step (16 absolute targets to the robot, at 30 Hz); a
+//      gripper's target is gripper_state() of finger_open * (1 - a) / 2.
+//   obs (96): the real robot's state (0-15, the action's order: joint positions in rad,
+//      each gripper as the real robot reports it: gripper_state(), motor rad, 0 closed); joint positions (16-33), joint
+//      velocities (34-51), per hand (left, right) TCP position (3), sin and cos of the turn
+//      (2), finger opening (1) (52-63); the target (red) marker's position (3) and
+//      quaternion w x y z (4, w >= 0) (64-70), the blue one's (71-77), drawer 1's and
+//      drawer 2's opening (m, 78-79), last action (80-95). A policy for the real robot
+//      sees only 0-15 (the student's state) and the cameras.
 //   stages (stage(); task_state keeps the highest per episode, max_stage()):
 //      0 start, 1 drawer 1 open (>= 10 cm), 2 the right hand holds the red marker, 3 the
 //      red marker in drawer 1 (resting inside it, held by neither hand), 4 drawer 1
@@ -112,8 +121,22 @@ struct OpenArmDrawerTask {
     static constexpr bool kFloating = false;
     static constexpr int kArm = 7, kJoints = 9, kSides = 2, kPads = 10, kMaxQ = 40, kMaxCaps = 24;
     static constexpr float kPadOut = 0.0025f;  // pads stand this far out of the finger face (p14p)
-    static constexpr int kObsDim = 74, kActDim = 10, kMaxEpisodeSteps = 900;  // 30 s
-    static constexpr int kObsMarker = 48, kObsDrawer = 62, kObsLast = 64;  // marker k at 48 + 7 k
+    static constexpr int kObsDim = 96, kActDim = 16, kMaxEpisodeSteps = 900;  // 30 s
+    // obs blocks (p15c): the real robot's state, joint positions, velocities, the hands (6 each),
+    // marker k at kObsMarker + 7 k, the drawers, the last action
+    static constexpr int kObsRobot = 0, kObsQ = 16, kObsQd = 34, kObsHand = 52, kObsMarker = 64, kObsDrawer = 78,
+                         kObsLast = 80;
+    // the action / robot state (p15c): arm s's joints at act_off(s) .. + 6, its gripper at + 7
+    // (right arm first, as the real robot's recordings)
+    static constexpr int kRobotDim = 16;
+    FORGE_HD static int act_off(int s) { return s == 1 ? 0 : 8; }
+    static constexpr float kJointStep = 0.1f;  // rad per step at action 1 (3 rad/s at 30 Hz)
+    // A gripper in the robot's state, as the real robot reports it (LeRobot's gripper.pos): the
+    // gripper motor's angle, 0 closed, open toward + on the left and - on the right (as our
+    // finger joints), 60 deg (1.047 rad) fully open where our finger joint is at 0.7854.
+    // Taken as linear (the real linkage may not be: check with a real recording).
+    static constexpr float kGripperReal = 1.0471976f / 0.7854f;
+    FORGE_HD static float gripper_state(int s, float opening) { return kGripperReal * ms(s) * opening; }
     // 30 Hz control (p15a, was 50): the configs' physics_dt x decimation must match
     static constexpr int kControlHz = 30, kDecimation = 20;
     static constexpr float kPhysicsDt = 1.0f / 600.0f;
@@ -237,6 +260,7 @@ struct OpenArmDrawerTask {
         int cap_body[kMaxCaps] = {}, cap_side[kMaxCaps] = {};
         float cap_pos[kMaxCaps][3] = {}, cap_axis[kMaxCaps][3] = {}, cap_r[kMaxCaps] = {}, cap_hl[kMaxCaps] = {};
         float lim_lo[kSides][kArm] = {}, lim_hi[kSides][kArm] = {};
+        float jlo[kSides][kArm] = {}, jhi[kSides][kArm] = {};  // the joints' ranges (the targets stay inside)
         float touch = 0.002f;
         int pad_body[kSides][kPads] = {}, pad_side[kSides][kPads] = {};
         float pad_pos[kSides][kPads][3] = {}, pad_r[kSides][kPads] = {};
@@ -505,6 +529,8 @@ struct OpenArmDrawerTask {
                 const float mid = 0.5f * (lo + hi), half = 0.5f * (hi - lo) * p.limit_soft;
                 p.lim_lo[s][k] = m.joint_limited[size_t(b)] ? mid - half : -1e9f;
                 p.lim_hi[s][k] = m.joint_limited[size_t(b)] ? mid + half : 1e9f;
+                p.jlo[s][k] = m.joint_limited[size_t(b)] ? lo : -1e9f;
+                p.jhi[s][k] = m.joint_limited[size_t(b)] ? hi : 1e9f;
             }
         }
         p.hand = m.body_index("openarm_left_ee_base_link");
@@ -778,8 +804,10 @@ struct OpenArmDrawerTask {
         return true;
     }
 
-    FORGE_HD static void apply_action(const Params& p, const EnvView& v, int e, const float* a) {
-        float* ctrl = v.ctrl + size_t(e) * v.nu;
+    // The TCP moves a (10: per arm dx dy dz, turn, gripper; the action before p15c) through the
+    // IK: each arm's joint targets (7) and finger target, from the current targets. The
+    // expert plans this way; its joint targets become its action.
+    FORGE_HD static void cart_targets(const Params& p, const EnvView& v, int e, const float* a, float tgt[kSides][kArm + 1]) {
         for (int s = 0; s < kSides; ++s) {
             const float* as = a + 5 * s;
             float qa[kMaxQ];
@@ -797,8 +825,22 @@ struct OpenArmDrawerTask {
             const float dh = length(t - Vec3{p.home_tcp[0], p.home_tcp[1], p.home_tcp[2]});
             const float hw = fminf(fmaxf((p.home_far - dh) / (p.home_far - p.home_near), 0.0f), 1.0f);
             ik_to(p, v.model, t, turn, p.ik_steps, qa, f, false, p.pick_down[s], hold ? &level : nullptr, hw);
-            for (int k = 0; k < kArm; ++k) ctrl[s * kJoints + k] = s == 0 ? qa[p.q[0][k]] : p.sgn[k] * qa[p.q[0][k]];
-            const float g = fminf(fmaxf(as[4], -1.0f), 1.0f);
+            for (int k = 0; k < kArm; ++k) tgt[s][k] = s == 0 ? qa[p.q[0][k]] : p.sgn[k] * qa[p.q[0][k]];
+            tgt[s][kArm] = fminf(fmaxf(as[4], -1.0f), 1.0f);
+        }
+    }
+
+    // a (16, the real robot's order): each joint's target moves kJointStep * a (cut to +-1)
+    // from its last target, inside the joint's range; the grippers -1 open, +1 closed.
+    FORGE_HD static void apply_action(const Params& p, const EnvView& v, int e, const float* a) {
+        float* ctrl = v.ctrl + size_t(e) * v.nu;
+        for (int s = 0; s < kSides; ++s) {
+            const float* as = a + act_off(s);
+            for (int k = 0; k < kArm; ++k) {
+                const float t = ctrl[s * kJoints + k] + kJointStep * fminf(fmaxf(as[k], -1.0f), 1.0f);
+                ctrl[s * kJoints + k] = fminf(fmaxf(t, p.jlo[s][k]), p.jhi[s][k]);
+            }
+            const float g = fminf(fmaxf(as[kArm], -1.0f), 1.0f);
             ctrl[s * kJoints + 7] = ctrl[s * kJoints + 8] = ms(s) * p.finger_open * 0.5f * (1.0f - g);
         }
         Fk f;
@@ -812,16 +854,19 @@ struct OpenArmDrawerTask {
     FORGE_HD static void observe(const Params& p, const EnvView& v, int e, float* o) {
         const float* q = v.qpos(e);
         const float* qd = v.qvel(e);
-        for (int s = 0; s < kSides; ++s)
+        for (int s = 0; s < kSides; ++s) {
+            for (int k = 0; k < kArm; ++k) o[kObsRobot + act_off(s) + k] = q[p.q[s][k]];
+            o[kObsRobot + act_off(s) + kArm] = gripper_state(s, opening(p, v, e, s));
             for (int k = 0; k < kJoints; ++k) {
-                o[s * kJoints + k] = q[p.q[s][k]];
-                o[18 + s * kJoints + k] = qd[p.d[s][k]];
+                o[kObsQ + s * kJoints + k] = q[p.q[s][k]];
+                o[kObsQd + s * kJoints + k] = qd[p.d[s][k]];
             }
+        }
         for (int s = 0; s < kSides; ++s) {
             Vec3 h;
             float turn;
             hand_state(p, v, e, s, false, h, turn);
-            float* os = o + 36 + 6 * s;
+            float* os = o + kObsHand + 6 * s;
             os[0] = h.x, os[1] = h.y, os[2] = h.z;
             os[3] = sinf(turn), os[4] = cosf(turn);
             os[5] = opening(p, v, e, s);
@@ -1026,8 +1071,11 @@ struct OpenArmDrawerTask {
         }
         const float* prev = v.prev_action + size_t(e) * kActDim;
         float r2 = 0.0f;
-        for (int s = 0; s < kSides; ++s)
-            for (int k = 0; k < 4; ++k) r2 += (act[5 * s + k] - prev[5 * s + k]) * (act[5 * s + k] - prev[5 * s + k]);
+        for (int s = 0; s < kSides; ++s)  // the joints' steps (not the grippers)
+            for (int k = 0; k < kArm; ++k) {
+                const int i = act_off(s) + k;
+                r2 += (act[i] - prev[i]) * (act[i] - prev[i]);
+            }
         t[8] = -p.w_rate * r2 * dt;
         if (v.task_state) {
             float* ts = v.task_state + size_t(e) * kTaskState;
@@ -1297,7 +1345,8 @@ struct OpenArmDrawerTask {
         const float up_speed = n.hm.z < p.lift_slow_z ? p.lift_speed : p.carry_speed;
         write_action(p, s, n, goal, turn_goal, grip, dt < 0.03f ? p.place_speed : p.carry_speed, up_speed, a);
     }
-    FORGE_HD static void expert(const Params& p, const EnvView& v, int e, float* a) {
+    // The expert's plan: TCP moves (10 numbers, cart_targets' layout).
+    FORGE_HD static void expert_cart(const Params& p, const EnvView& v, int e, float* a) {
         Fk f;
         forward_kinematics(v.model, v.qpos(e), f.w);
         const float d1 = drawer_open(p, v, e, 0);
@@ -1341,6 +1390,21 @@ struct OpenArmDrawerTask {
             // the hand let go high over the drawer: fingers wide open (one command, no part-open
             // step near the drawer: switching made them open and close), then home
             go_home(p, 1, arm_now(p, v, e, 1), p.finger_open - 0.1f, by, p.carry_z, a + 5, -1.0f, exit, 0.12f);
+        }
+    }
+    // The expert's action (16, p15c): its planned TCP moves through the IK (cart_targets),
+    // each joint's step to that target / kJointStep (cut to +-1: the same move, as long as
+    // it is under 3 rad/s), its grippers as planned.
+    FORGE_HD static void expert(const Params& p, const EnvView& v, int e, float* a) {
+        float c[10];
+        expert_cart(p, v, e, c);
+        float tgt[kSides][kArm + 1];
+        cart_targets(p, v, e, c, tgt);
+        const float* ctrl = v.ctrl + size_t(e) * v.nu;
+        for (int s = 0; s < kSides; ++s) {
+            for (int k = 0; k < kArm; ++k)
+                a[act_off(s) + k] = fminf(fmaxf((tgt[s][k] - ctrl[s * kJoints + k]) / kJointStep, -1.0f), 1.0f);
+            a[act_off(s) + kArm] = tgt[s][kArm];
         }
     }
 };
