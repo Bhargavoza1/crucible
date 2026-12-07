@@ -96,7 +96,9 @@
 // envs, teacher_envs, rounds, data_seed, teacher_frames, dagger_frames, teacher_frac,
 // train_steps, batch, seq, burn_in, lr, seed, out, load, eval_envs, eval_seed,
 // eval_teacher, record, aux_weight, teacher_round, dagger_train_steps, keep_rounds, reset_every, teacher_noise, backend (gpu |
-// cpu env).
+// cpu env), dagger_max_steps (p15e: the student's DAgger episodes end after this many
+// steps, 0 = the task's limit: with big images a round of stuck 900-step episodes is
+// envs x 900 x 3 images in RAM; at 256 x 256, 128 envs x 900 = 68 GB).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -234,8 +236,11 @@ struct RolloutResult {
 // the teacher; a decision every c.exec steps. The teacher labels every decision
 // when 'rec' or 'track' is set (or plans, when it drives). track: every episode, every
 // step to a demo file (obs, the teacher's action, the executed action).
+// max_steps (> 0): an episode still running then is cut (counted as not done; its
+// decisions so far are recorded): a DAgger round's stuck episodes, which would else
+// keep every env's images in memory up to the task's limit.
 RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer* rec,
-                      forge::DemoWriter* track = nullptr) {
+                      forge::DemoWriter* track = nullptr, int max_steps = 0) {
     auto env = forge::make_env(task->env_options(envs, seed, c.backend));
     const int N = env->num_envs(), D = env->obs_dim();
     const bool gpu = c.backend == forge::EnvBackend::kGpu;
@@ -372,9 +377,19 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
             env->step(act.data());
         }
         env->download(h);
+        const bool cut = max_steps > 0 && t + 1 >= max_steps;
         for (int e = 0; e < N; ++e) {
             if (ended[e]) continue;
             if (track) tr[e].reward.push_back(h.reward[e]);
+            if (cut && !(h.terminated[e] || h.truncated[e])) {  // still running at max_steps: cut, not done
+                ended[e] = 1;
+                ++r.episodes;
+                if (rec) {
+                    rec->add(std::move(cur[e]));
+                    cur[e] = Episode{};
+                }
+                continue;
+            }
             if (!(h.terminated[e] || h.truncated[e])) continue;
             ended[e] = 1;
             ++r.episodes;
@@ -554,6 +569,8 @@ int main(int argc, char** argv) {
         const bool teacher_round = cfg.get_bool("teacher_round", false);
         const bool keep_rounds = cfg.get_bool("keep_rounds", false);
         const int reset_every = cfg.get_int("reset_every", 0);
+        // the student's DAgger episodes end after this many steps (p15e; 0: the task's limit)
+        const int dagger_max_steps = cfg.get_int("dagger_max_steps", 0);
         const std::string teacher_noise = cfg.get_string("teacher_noise", "fresh");
         const int L = cfg.get_int("seq", 16), burn_in = cfg.get_int("burn_in", 5);
         const float lr = cfg.get_float("lr", 3e-4f);
@@ -690,7 +707,16 @@ int main(int argc, char** argv) {
                     "buffers %d + %d decisions\n",
                     rounds, round0, envs, train_steps, dagger_train_steps, B, L, burn_in, 100.0 * teacher_frac,
                     teacher_frames, dagger_frames);
-        std::fflush(stdout);
+        {  // RAM (p15e): the images dominate; a round keeps every running episode's until it ends
+            const double frame = double(sc.cams) * sc.size * sc.size * 3, gb = 1.0 / (1024.0 * 1024.0 * 1024.0);
+            const int dsteps = dagger_max_steps > 0 ? std::min(dagger_max_steps, task->max_steps) : task->max_steps;
+            const double bufs = double(teacher_frames + dagger_frames) * frame * gb;
+            const double round_peak = double(std::max(envs * dsteps, teacher_envs * task->max_steps / 3)) * frame * gb;
+            std::printf("distill_app: RAM for images: buffers up to %.1f GB, a round's running episodes up to %.1f GB "
+                        "(%d envs x %d steps; --dagger_max_steps cuts it)\n",
+                        bufs, round_peak, envs, dsteps);
+            std::fflush(stdout);
+        }
 
         std::vector<temper::Tensor*> P, G;
         student->params(P, G);
@@ -704,7 +730,8 @@ int main(int argc, char** argv) {
             const bool student_acts = round > 0 || (!load.empty() && !teacher_round);
             const int steps = student_acts ? dagger_train_steps : train_steps;
             const RolloutResult r = rollout(c, student_acts, uint64_t(data_seed + round),
-                                            student_acts ? envs : teacher_envs, student_acts ? &dag : &teach);
+                                            student_acts ? envs : teacher_envs, student_acts ? &dag : &teach, nullptr,
+                                            student_acts ? dagger_max_steps : 0);
             char who[96];
             std::snprintf(who, sizeof(who), "round %d, %s drives", round, student_acts ? "the student" : "the teacher");
             print(who, r);
