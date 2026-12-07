@@ -96,7 +96,9 @@
 // envs, teacher_envs, rounds, data_seed, teacher_frames, dagger_frames, teacher_frac,
 // train_steps, batch, seq, burn_in, lr, seed, out, load, eval_envs, eval_seed,
 // eval_teacher, record, aux_weight, teacher_round, dagger_train_steps, keep_rounds, reset_every, teacher_noise, backend (gpu |
-// cpu env), dagger_max_steps (p15e: the student's DAgger episodes end after this many
+// cpu env), camera_video (p15f: during the eval, a video of env 0's cameras, all of
+// them, 2 per row at the render size, one frame per decision; needs ffmpeg; e.g.
+// --rounds 0 --load <student> --eval_envs 1 --camera_video cams.mp4), dagger_max_steps (p15e: the student's DAgger episodes end after this many
 // steps, 0 = the task's limit: with big images a round of stuck 900-step episodes is
 // envs x 900 x 3 images in RAM; at 256 x 256, 128 envs x 900 = 68 GB).
 #include <algorithm>
@@ -239,8 +241,10 @@ struct RolloutResult {
 // max_steps (> 0): an episode still running then is cut (counted as not done; its
 // decisions so far are recorded): a DAgger round's stuck episodes, which would else
 // keep every env's images in memory up to the task's limit.
+// cam_video (p15f): env 0's camera images, all the task's cameras side by side at the
+// render size (2 per row), one frame per decision, raw RGB to ffmpeg, until its episode ends.
 RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer* rec,
-                      forge::DemoWriter* track = nullptr, int max_steps = 0) {
+                      forge::DemoWriter* track = nullptr, int max_steps = 0, FILE* cam_video = nullptr) {
     auto env = forge::make_env(task->env_options(envs, seed, c.backend));
     const int N = env->num_envs(), D = env->obs_dim();
     const bool gpu = c.backend == forge::EnvBackend::kGpu;
@@ -283,6 +287,19 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
         if (k == 0) {  // a decision: fresh images, a new chunk
             rig->render(h, D);
             if (trig) trig->render(h, D);
+            if (cam_video && !ended[0]) {  // env 0's cameras, 2 per row (p15f)
+                const int nc = task->cameras, cols = std::min(2, nc), rows = (nc + cols - 1) / cols;
+                const size_t row_bytes = size_t(cols) * TS * 3;
+                std::vector<uint8_t> grid(row_bytes * size_t(rows) * TS, 0), one(tone);
+                for (int j = 0; j < nc; ++j) {
+                    rig->camera().copy_rgb(0, j, one.data());
+                    const int gx = j % cols, gy = j / cols;
+                    for (int y = 0; y < TS; ++y)
+                        std::memcpy(grid.data() + (size_t(gy) * TS + y) * row_bytes + size_t(gx) * TS * 3,
+                                    one.data() + size_t(y) * TS * 3, size_t(TS) * 3);
+                }
+                std::fwrite(grid.data(), 1, grid.size(), cam_video);
+            }
             for (int e = 0; e < N; ++e) {
                 for (int j = 0; j < TSC; ++j) {
                     tr_rig.camera().copy_rgb(e, c.tcams[j], tfull.data());
@@ -579,6 +596,8 @@ int main(int argc, char** argv) {
         const int eval_envs = cfg.get_int("eval_envs", 500), eval_seed = cfg.get_int("eval_seed", 1000);
         const bool eval_teacher = cfg.get_bool("eval_teacher", false);
         const std::string record = cfg.get_string("record", "");
+        // p15f: a video of env 0's cameras during the eval (needs ffmpeg)
+        const std::string camera_video = cfg.get_string("camera_video", "");
         const bool aux_given = cfg.has("aux_weight");
         float aux_weight = cfg.get_float("aux_weight", task->aux_dim > 0 ? 1.0f : 0.0f);
         for (const auto& k : cfg.unused_keys())
@@ -799,7 +818,29 @@ int main(int argc, char** argv) {
             if (c.mean.empty()) throw std::runtime_error("nothing trained or loaded to evaluate");
             std::unique_ptr<forge::DemoWriter> writer;
             if (!record.empty()) writer = std::make_unique<forge::DemoWriter>(record, task->name, task->obs, task->act);
-            print("eval: student", rollout(c, true, uint64_t(eval_seed), eval_envs, nullptr, writer.get()));
+            FILE* cam = nullptr;
+            if (!camera_video.empty()) {  // all the task's cameras of env 0, 2 per row, at the render size
+                const forge::EnvOptions eo = task->env_options(1, 0, c.backend);
+                const int fps = std::max(1, int(std::lround(1.0 / (double(eo.physics_dt) * eo.decimation) / c.exec)));
+                const int cols = std::min(2, task->cameras), rows = (task->cameras + cols - 1) / cols;
+                const std::string cmd = "ffmpeg -loglevel error -y -f rawvideo -pix_fmt rgb24 -s " +
+                                        std::to_string(cols * c.size) + "x" + std::to_string(rows * c.size) + " -r " +
+                                        std::to_string(fps) + " -i - -c:v libx264 -preset veryfast -crf 18 "
+                                        "-pix_fmt yuv420p \"" + camera_video + "\"";
+                cam = popen(cmd.c_str(), "w");
+                if (!cam) throw std::runtime_error("cannot start ffmpeg for --camera_video");
+            }
+            print("eval: student",
+                  rollout(c, true, uint64_t(eval_seed), eval_envs, nullptr, writer.get(), 0, cam));
+            if (cam) {
+                pclose(cam);
+                std::printf("wrote %s: env 0's %d cameras (%s), %dx%d each\n", camera_video.c_str(), task->cameras,
+                            task->name == "openarm_drawer" || task->name == "openarm_stack" ||
+                                    task->name == "openarm_handover"
+                                ? "head, left wrist / ceiling, right wrist"
+                                : "the task's order",
+                            c.size, c.size);
+            }
             if (writer)
                 std::printf("recorded %d episodes (obs, the teacher's action, the student's action) to %s\n",
                             writer->episodes(), record.c_str());
