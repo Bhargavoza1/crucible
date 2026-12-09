@@ -69,8 +69,19 @@ TEST(OpenArmDrawer, ShapesAndStart) {
     env->download(h);
     for (int e = 0; e < N; ++e) {
         const float* o = h.obs.data() + size_t(e) * 96;
-        EXPECT_LT(length(at(o, kTcp[0]) - T::home_of(p, 0)), 0.03f) << "env " << e;
-        EXPECT_LT(length(at(o, kTcp[1]) - T::home_of(p, 1)), 0.03f) << "env " << e;
+        // the real start (p15k): each arm within start_noise of one of the recorded starts
+        for (int s = 0; s < 2; ++s) {
+            float best = 1e9f;
+            for (int i = 0; i < OpenArmDrawerStarts::kCount; ++i) {
+                float worst = 0.0f;
+                for (int k = 0; k < T::kArm; ++k) {
+                    const int r = T::act_off(s) + k;
+                    worst = std::fmax(worst, std::fabs(o[T::kObsRobot + r] - OpenArmDrawerStarts::kState[i][r]));
+                }
+                best = std::fmin(best, worst);
+            }
+            EXPECT_LE(best, p.start_noise + 1e-4f) << "env " << e << " side " << s;
+        }
         for (int k = 0; k < T::kMarkers; ++k) {
             const Vec3 x = at(o, T::kObsMarker + 7 * k);
             EXPECT_NEAR(x.z, T::kMarkerR, 1e-4f);
@@ -89,6 +100,66 @@ TEST(OpenArmDrawer, ShapesAndStart) {
     }
     const auto s = stages(*env, p, h, N);
     for (int e = 0; e < N; ++e) EXPECT_EQ(s[size_t(e)], int(T::kStart));
+}
+
+// The start (p15k): home is the real starts' mean posture (the TCPs low in front: left
+// beside the cabinet, right over the markers' side); every one of the 204 real starts fits
+// our scene (no fingertip in the table or the cabinet: else our table or cabinet would not
+// be where Kartik's are; one comes within start_clear, 7 mm from drawer 1's front, and is
+// drawn again at reset), and the resets use most of them.
+TEST(OpenArmDrawer, RealStartPose) {
+    const int N = 256;
+    auto env = make_env_cpu(drawer_opts(N));
+    const RobotModel& m = env->model();
+    const T::Params p = T::make_params(m);
+    for (int s = 0; s < 2; ++s) {
+        const Vec3 h = T::home_of(p, s);
+        std::printf("openarm_drawer: %s home TCP (%.3f, %.3f, %.3f)\n", s == 0 ? "left" : "right", h.x, h.y, h.z);
+        EXPECT_NEAR(h.x, 0.45f, 0.02f);
+        EXPECT_NEAR(h.y, s == 0 ? 0.358f : -0.312f, 0.02f);
+        EXPECT_NEAR(h.z, s == 0 ? 0.138f : 0.173f, 0.02f);
+    }
+    Env::HostCopy h;
+    env->download(h);
+    std::vector<float> q(h.qpos.begin(), h.qpos.begin() + m.nq);
+    T::Params touch = p;  // start_clear 0: a fingertip in the table or a box
+    touch.start_clear = 0.0f;
+    int inside = 0, near = 0;
+    for (int i = 0; i < OpenArmDrawerStarts::kCount; ++i) {
+        for (int s = 0; s < 2; ++s)
+            for (int k = 0; k < T::kArm; ++k) q[size_t(p.q[s][k])] = OpenArmDrawerStarts::kState[i][T::act_off(s) + k];
+        T::Fk f;
+        forward_kinematics(m.view(), q.data(), f.w);
+        if (!T::start_clear(touch, f)) {
+            ++inside;
+            std::printf("openarm_drawer: real start %d puts a fingertip in our table or cabinet\n", i);
+        } else if (!T::start_clear(p, f)) {
+            ++near;
+        }
+    }
+    std::printf("openarm_drawer: of %d real starts, %d put a fingertip in our table or cabinet, %d come within %.0f mm\n",
+                OpenArmDrawerStarts::kCount, inside, near, 1000.0 * p.start_clear);
+    EXPECT_EQ(inside, 0);
+    EXPECT_LE(near, 2);
+    // the resets: near a real start each (ShapesAndStart checks how near); many different ones
+    std::vector<int> used(OpenArmDrawerStarts::kCount, 0);
+    for (int e = 0; e < N; ++e) {
+        const float* o = h.obs.data() + size_t(e) * 96;
+        int best = 0;
+        float bd = 1e9f;
+        for (int i = 0; i < OpenArmDrawerStarts::kCount; ++i) {
+            float d = 0.0f;
+            for (int r = 0; r < 16; ++r)
+                if (r != T::act_off(0) + T::kArm && r != T::act_off(1) + T::kArm)
+                    d = std::fmax(d, std::fabs(o[T::kObsRobot + r] - OpenArmDrawerStarts::kState[i][r]));
+            if (d < bd) bd = d, best = i;
+        }
+        used[size_t(best)] = 1;
+    }
+    int n_used = 0;
+    for (int u : used) n_used += u;
+    std::printf("openarm_drawer: %d envs used %d of the real starts\n", N, n_used);
+    EXPECT_GT(n_used, 120) << "256 draws from 204: about 146 different ones";
 }
 
 // Hands still for 2 s: the markers stay where they are, the drawers stay closed, the

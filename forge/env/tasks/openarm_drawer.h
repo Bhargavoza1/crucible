@@ -14,8 +14,12 @@
 // (approach_z_lo / hi 0.22 / 0.30); the IK's rest posture (the posture its null space pulls
 // to) is the arm with its TCP low in front (work_goal), not the start posture, so both
 // arms reach the cabinet and across the middle; within 4-10 cm of home it blends to the
-// start posture (gain 0.5), so a hand sent home ends in the start pose. Start (home): the TCP at (0.28, +-0.28,
-// 0.24), behind and above everything.
+// start posture (gain 0.5), and within 4 cm its joint targets are the start posture's,
+// so a hand sent home ends in the start pose. Start (p15k): one of the real robot's 204
+// recorded start postures (Kartik Rana's NIATphysicalAI/openarm_marker_drawer_3cam, the
+// first frame of each episode: openarm_drawer_starts.h); home: their mean: the hands low in
+// front, beside the cabinet (left) and over the markers' side (right), the TCPs at about
+// (0.45, +0.36, 0.14) and (0.45, -0.31, 0.17), fingers forward; the head camera sees both.
 //
 // The cabinet (the CAD model: 200 x 170 x 210 mm, handles 47 mm out of the drawer fronts;
 // drawn from its STL parts, nothing left out: tools/drawer_to_cmesh.py makes
@@ -56,7 +60,8 @@
 //      closed (< 1 cm) with it inside, 5 done. Every stage is a state check.
 //   done: the red marker in drawer 1, the blue one not, drawer 1 closed, drawer 2 closed
 //      (< 2 cm), both hands open, back within 4 cm of home, each arm joint within 0.1 rad
-//      of the start posture.
+//      of the start posture (the recordings' mean: their last frames end there too, mean
+//      within 0.19 rad).
 //   control: 30 Hz (physics 1/600 s x 20; p15a: the real OpenArm's recordings run at 30 fps).
 //   episode: ends (terminated) when done; at most 900 steps (30 s).
 //   reward: success +20 at the done step; penalties per second, both arms: joint_limits,
@@ -69,7 +74,9 @@
 //      (carried near the place point above the open drawer); once it is in: 20 + up to
 //      4 (drawer 1 closing) + up to 1 (the left hand at the handle while it is open) +
 //      up to 2 per hand (home, once closed). At most about 31.
-//   reset: both arms at the start posture (joints +-0.03 rad), fingers open, both
+//   reset: both arms at one of the 204 real start postures (random), each joint +- 0.03
+//      rad (uniform, kept in the joint's range); one whose fingertips come within 3 cm of
+//      the table or the cabinet is drawn again (p15k), fingers open, both
 //      drawers closed; the markers flat on the right half (x 0.36-0.44, y -0.10 to
 //      -0.26: where the right hand picks them reliably; 6 cm or more apart), each long side within +-30 degrees of the right arm's
 //      preferred grip there; which one is nearer: random. Randomization: table friction
@@ -106,6 +113,7 @@
 #include "forge/dynamics/articulated.h"
 #include "forge/dynamics/robot_work.h"
 #include "forge/env/env_view.h"
+#include "forge/env/tasks/openarm_drawer_starts.h"
 #include "forge/math/quat.h"
 #include "forge/robots/actuators.h"
 #include "forge/robots/ik.h"
@@ -138,6 +146,7 @@ struct OpenArmDrawerTask {
     // Taken as linear (the real linkage may not be: check with a real recording).
     static constexpr float kGripperReal = 1.0471976f / 0.7854f;
     FORGE_HD static float gripper_state(int s, float opening) { return kGripperReal * ms(s) * opening; }
+
     // 30 Hz control (p15a, was 50): the configs' physics_dt x decimation must match
     static constexpr int kControlHz = 30, kDecimation = 20;
     static constexpr float kPhysicsDt = 1.0f / 600.0f;
@@ -210,13 +219,14 @@ struct OpenArmDrawerTask {
         int q[kSides][kJoints] = {}, d[kSides][kJoints] = {};
         float sgn[kJoints] = {-1, -1, -1, 1, -1, -1, -1, -1, -1};  // right joint = sgn * the mirrored left joint
         IkJoints ik;
-        float start[kJoints] = {};
+        float start[kSides][kJoints] = {};  // the start posture (arm frame: the right's mirrored, sgn), fingers
+        float home_turn[kSides] = {};        // the hand's turn there (arm frame)
         int hand = 0, hand_r = 0;
         int cab_body = 0, cab_q = 0;
         int drawer_body[kDrawers] = {}, drawer_q[kDrawers] = {}, drawer_d[kDrawers] = {};
         int marker_body[kMarkers] = {}, marker_q[kMarkers] = {}, marker_d[kMarkers] = {};
         float tcp[3] = {-0.00143f, 0.0f, -0.1635f};
-        float home_tcp[3] = {};
+        float home_tcp[kSides][3] = {};  // the TCP at the start posture (arm frame)
         float turn0 = 0.0f;
         // the scene
         float cab[3] = {0.53f, 0.12f, 0.0f};  // the cabinet frame's origin (world): front face, middle, table
@@ -239,7 +249,11 @@ struct OpenArmDrawerTask {
         bool keep_level = false;  // holding a marker: point the hand so it stays level (openarm_handover's rule)
         float pick_down[2] = {1.0f, 1.25f};
         float approach_z_lo = 0.22f, approach_z_hi = 0.30f;
-        float home_goal[3] = {0.50f, 0.28f, 0.32f};  // home TCP (left arm; the right's is its mirror): beside and above the cabinet, the elbow under the shoulder
+        // the IK's rest posture is found from the cell's home joints through this TCP (the start
+        // posture before p15k: beside and above the cabinet), then to work_goal: the posture the
+        // expert was made with (from the real start the IK would end in another, the wrist near
+        // its limits)
+        float rest_via[3] = {0.50f, 0.28f, 0.32f};
         // move (m) and turn (rad) at action 1, per control step: the 50 Hz values x 50 / 30, so
         // the same action is the same speed (m/s) at 30 Hz, and the expert's speeds still hold
         float move = 0.02f * 50.0f / float(kControlHz), turn = 0.1f * 50.0f / float(kControlHz), finger_open = 0.5f,
@@ -248,7 +262,13 @@ struct OpenArmDrawerTask {
         float posture_gain = 0.2f, upright_gain = 0.5f;
         float home_posture_gain = 0.5f, home_near = 0.04f, home_far = 0.10f;  // near home: pull to the start posture
         float work_goal[3] = {0.42f, 0.10f, 0.16f};  // the IK's rest posture: the arm's TCP here (left arm frame)
-        float home_joint_noise = 0.03f, done_dist = 0.04f, done_joint = 0.10f;  // done: TCP this near home, each arm joint this near (rad) the start
+        float start_noise = 0.03f;  // a real start + this much (uniform, rad) per joint
+        // a start whose fingertips (pads, TCP) come nearer than this to the table or the
+        // cabinet's and drawers' boxes (handles included) is drawn again (the real starts' lowest
+        // fingertip: 2.4 cm over the table; start_noise moves a fingertip up to ~1.5 cm)
+        float start_clear = 0.01f;
+        int start_tries = 20;
+        float done_dist = 0.04f, done_joint = 0.10f;  // done: TCP this near home, each arm joint this near (rad) the start
         // reward (openarm_handover's)
         float w_success = 20.0f, w_wrong = 5.0f;
         float w_limits = 2.0f, limit_soft = 0.95f, w_arms = 2.0f, w_table = 10.0f, table_touch = 0.002f;
@@ -550,25 +570,41 @@ struct OpenArmDrawerTask {
             if (b < 0) throw std::runtime_error("openarm_drawer: needs the markers (edit_model)");
             p.marker_body[k] = b, p.marker_q[k] = m.qadr[b], p.marker_d[k] = m.dadr[b];
         }
-        // start posture: IK from the cell's home joints to home_goal
+        // start postures (p15k): the real robot's (OpenArmDrawerStarts), each arm in the arm
+        // frame (the right's joints mirrored: sgn); home: their mean, its TCP and turn
         const std::vector<int> armj = joint_bodies(m, 0);
-        const float home[kArm] = {0.0f, 0.0f, 0.0f, 1.5707963f, 0.0f, 0.0f, 0.0f};
         std::vector<float> q(size_t(m.nq), 0.0f);
         for (int b = 0; b < m.nbody(); ++b)
             if (m.jtype[b] == kJointFree) q[size_t(m.qadr[b] + 3)] = 1.0f;
-        for (int k = 0; k < kArm; ++k) q[size_t(p.q[0][k])] = home[k];
         Fk f;
-        forward_kinematics(m.view(), q.data(), f.w);
-        const Vec3 h0{p.home_goal[0], p.home_goal[1], p.home_goal[2]};
-        p.ik = make_ik_joints(m, std::vector<int>(armj.begin(), armj.begin() + kArm),
-                              std::vector<float>(home, home + kArm));
-        for (int it = 0; it < 200; ++it) ik_to(p, m.view(), h0, p.turn0, 1, q.data(), f, true, p.pick_down[0]);
-        for (int it = 0; it < 50; ++it) ik_to(p, m.view(), h0, p.turn0, 1, q.data(), f, false, p.pick_down[0]);
-        for (int k = 0; k < kArm; ++k) p.start[k] = q[size_t(p.q[0][k])];
-        forward_kinematics(m.view(), q.data(), f.w);
-        const Vec3 hs = tcp_pos(p, f);
-        p.home_tcp[0] = hs.x, p.home_tcp[1] = hs.y, p.home_tcp[2] = hs.z;
-        p.start[7] = p.start[8] = p.finger_open;
+        for (int s = 0; s < kSides; ++s) {
+            const int r = act_off(s);  // its numbers in the real robot's order
+            for (int k = 0; k < kArm; ++k) {
+                double mean = 0.0;
+                for (int i = 0; i < OpenArmDrawerStarts::kCount; ++i) {
+                    const float x = OpenArmDrawerStarts::kState[i][r + k];
+                    if (x < p.jlo[s][k] || x > p.jhi[s][k])
+                        throw std::runtime_error("openarm_drawer: a real start is out of a joint's range");
+                    mean += s == 0 ? x : p.sgn[k] * x;
+                }
+                p.start[s][k] = float(mean / OpenArmDrawerStarts::kCount);
+                q[size_t(p.q[0][k])] = p.start[s][k];
+            }
+            p.start[s][7] = p.start[s][8] = p.finger_open;
+            forward_kinematics(m.view(), q.data(), f.w);
+            const Vec3 hs = tcp_pos(p, f);
+            p.home_tcp[s][0] = hs.x, p.home_tcp[s][1] = hs.y, p.home_tcp[s][2] = hs.z;
+            p.home_turn[s] = hand_turn(p, f);
+        }
+        {  // the IK's rest posture: home joints -> rest_via -> work_goal (below)
+            const float home[kArm] = {0.0f, 0.0f, 0.0f, 1.5707963f, 0.0f, 0.0f, 0.0f};
+            for (int k = 0; k < kArm; ++k) q[size_t(p.q[0][k])] = home[k];
+            p.ik = make_ik_joints(m, std::vector<int>(armj.begin(), armj.begin() + kArm),
+                                  std::vector<float>(home, home + kArm));
+            const Vec3 h0{p.rest_via[0], p.rest_via[1], p.rest_via[2]};
+            for (int it = 0; it < 200; ++it) ik_to(p, m.view(), h0, p.turn0, 1, q.data(), f, true, p.pick_down[0]);
+            for (int it = 0; it < 50; ++it) ik_to(p, m.view(), h0, p.turn0, 1, q.data(), f, false, p.pick_down[0]);
+        }
         // the IK's rest posture: the arm at work_goal (in front, low), not the start: a pull to
         // the start posture would cut the arms' reach toward the cabinet and across the middle
         for (int it = 0; it < 200; ++it)
@@ -770,13 +806,13 @@ struct OpenArmDrawerTask {
     }
     FORGE_HD static void ik_to(const Params& p, const ModelView& m, Vec3 t, float turn, int steps, float* qa, Fk& f,
                                bool pull_all = false, float down0 = 1.5707963f, const Vec3* level = nullptr,
-                               float home_w = 0.0f) {
+                               float home_w = 0.0f, int side = 0) {
         IkOptions o;
         IkResult r;
         // near home (home_w > 0) the null space pulls toward the start posture instead of
         // the work posture, so a hand sent home ends in the arm's start pose
         IkJoints jt = p.ik;
-        for (int c = 0; c < jt.n; ++c) jt.posture[c] += home_w * (p.start[c] - jt.posture[c]);
+        for (int c = 0; c < jt.n; ++c) jt.posture[c] += home_w * (p.start[side][c] - jt.posture[c]);
         const float gain = p.posture_gain + home_w * (p.home_posture_gain - p.posture_gain);
         for (int k = 0; k < steps; ++k) {
             const bool pull = pull_all || k == 0 || k < steps - 2;
@@ -795,9 +831,10 @@ struct OpenArmDrawerTask {
         h = mirror(s, tcp_pos(p, f));
         turn = ms(s) * hand_turn(p, f);
     }
-    FORGE_HD static Vec3 home_of(const Params& p, int s) {
-        return mirror(s, Vec3{p.home_tcp[0], p.home_tcp[1], p.home_tcp[2]});
+    FORGE_HD static Vec3 home_arm(const Params& p, int s) {  // arm frame
+        return Vec3{p.home_tcp[s][0], p.home_tcp[s][1], p.home_tcp[s][2]};
     }
+    FORGE_HD static Vec3 home_of(const Params& p, int s) { return mirror(s, home_arm(p, s)); }  // world
 
     // Hand s holds marker k (fingers in the holding range, the marker between the pads):
     // the expert's test (the pads' contacts lag the closing fingers).
@@ -840,7 +877,10 @@ struct OpenArmDrawerTask {
     // The TCP moves a (10: per arm dx dy dz, turn, gripper; the action before p15c) through the
     // IK: each arm's joint targets (7) and finger target, from the current targets. The
     // expert plans this way; its joint targets become its action.
-    FORGE_HD static void cart_targets(const Params& p, const EnvView& v, int e, const float* a, float tgt[kSides][kArm + 1]) {
+    // homing[s] (p15k): arm s is on its way home (go_home past the hand's last job): only then
+    // near home the IK pulls to the start posture and the joint targets go to its joints.
+    FORGE_HD static void cart_targets(const Params& p, const EnvView& v, int e, const float* a, float tgt[kSides][kArm + 1],
+                                      const bool* homing = nullptr) {
         for (int s = 0; s < kSides; ++s) {
             const float* as = a + 5 * s;
             float qa[kMaxQ];
@@ -854,11 +894,18 @@ struct OpenArmDrawerTask {
             const float turn = clamp_turn(p, t.x, t.y, hand_turn(p, f) + p.turn * ms(s) * m[3]);
             Vec3 level;
             const bool hold = p.keep_level && level_pointing(p, v, e, s, f, level);
-            // the start posture's pull: full within home_near of home, none past home_far
-            const float dh = length(t - Vec3{p.home_tcp[0], p.home_tcp[1], p.home_tcp[2]});
-            const float hw = fminf(fmaxf((p.home_far - dh) / (p.home_far - p.home_near), 0.0f), 1.0f);
-            ik_to(p, v.model, t, turn, p.ik_steps, qa, f, false, p.pick_down[s], hold ? &level : nullptr, hw);
-            for (int k = 0; k < kArm; ++k) tgt[s][k] = s == 0 ? qa[p.q[0][k]] : p.sgn[k] * qa[p.q[0][k]];
+            // the start posture's pull: full within home_near of home, none past home_far; the
+            // joint targets go the same part of the way to the start posture's (p15k: the IK's
+            // hand pointing rules near the table would keep it from the real start, fingers forward)
+            const float dh = length(t - home_arm(p, s));
+            const float hw = homing && homing[s] ? fminf(fmaxf((p.home_far - dh) / (p.home_far - p.home_near), 0.0f), 1.0f)
+                                                 : 0.0f;
+            ik_to(p, v.model, t, turn, p.ik_steps, qa, f, false, p.pick_down[s], hold ? &level : nullptr, hw, s);
+            for (int k = 0; k < kArm; ++k) {
+                float j = qa[p.q[0][k]];
+                j += hw * (p.start[s][k] - j);
+                tgt[s][k] = s == 0 ? j : p.sgn[k] * j;
+            }
             tgt[s][kArm] = fminf(fmaxf(as[4], -1.0f), 1.0f);
         }
     }
@@ -951,7 +998,7 @@ struct OpenArmDrawerTask {
         float qa[kMaxQ];  // and the arm back in its start posture (not only its TCP)
         arm_qpos(p, v, e, s, false, qa);
         for (int k = 0; k < kArm; ++k)
-            if (fabsf(qa[p.q[0][k]] - p.start[k]) > p.done_joint) return false;
+            if (fabsf(qa[p.q[0][k]] - p.start[s][k]) > p.done_joint) return false;
         return true;
     }
     FORGE_HD static bool done(const Params& p, const EnvView& v, int e, const Fk& f) {
@@ -1133,6 +1180,39 @@ struct OpenArmDrawerTask {
         const float hl = kMarkerHalfX;
         return sqrtf(segment_dist2(c1 - a1 * hl, c1 + a1 * hl, c2 - a2 * hl, c2 + a2 * hl));
     }
+    // Distance from world point x to a box (center, half sizes in body b's frame).
+    FORGE_HD static float box_distance(const Fk& f, int b, const BoxDef& d, Vec3 x) {
+        const Quat qb = load_quat(f.xquat + 4 * b);
+        const Vec3 l = rotate(conjugate(qb), x - load3(f.xpos + 3 * b)) - Vec3{d.c[0], d.c[1], d.c[2]};
+        const Vec3 o{fmaxf(fabsf(l.x) - d.h[0], 0.0f), fmaxf(fabsf(l.y) - d.h[1], 0.0f), fmaxf(fabsf(l.z) - d.h[2], 0.0f)};
+        return length(o);
+    }
+    // The hands' fingertips (pads and TCP, world) are start_clear or more from the table and
+    // from every box of the cabinet and the drawers (handles included), at their poses in f (p15k).
+    FORGE_HD static bool start_clear(const Params& p, const Fk& f) {
+        const float c = p.start_clear;
+        auto clear = [&](Vec3 x, float r) {
+            if (x.z - r < c) return false;
+            for (int k = 0; k < kCabBoxes; ++k)
+                if (box_distance(f, p.cab_body, cabinet_box(k), x) - r < c) return false;
+            for (int d = 0; d < kDrawers; ++d)
+                for (int k = 0; k < kDrawerBoxes; ++k)
+                    if (box_distance(f, p.drawer_body[d], drawer_box(d, k), x) - r < c) return false;
+            return true;
+        };
+        for (int s = 0; s < kSides; ++s) {
+            for (int i = 0; i < kPads; ++i) {
+                const int b = p.pad_body[s][i];
+                const Vec3 x = load3(f.xpos + 3 * b) +
+                               rotate(load_quat(f.xquat + 4 * b), Vec3{p.pad_pos[s][i][0], p.pad_pos[s][i][1], p.pad_pos[s][i][2]});
+                if (!clear(x, p.pad_r[s][i])) return false;
+            }
+            const int h = s == 0 ? p.hand : p.hand_r;
+            if (!clear(load3(f.xpos + 3 * h) + rotate(load_quat(f.xquat + 4 * h), tcp_vec(p)), 0.0f))  // tcp y = 0: both hands
+                return false;
+        }
+        return true;
+    }
     FORGE_HD static void reset(const Params& p, const EnvView& v, int e, Rng& rng) {
         float* q = v.qpos(e);
         float* ctrl = v.ctrl + size_t(e) * v.nu;
@@ -1163,14 +1243,28 @@ struct OpenArmDrawerTask {
         }
         q[p.cab_q] = 0.0f;
         for (int d = 0; d < kDrawers; ++d) q[p.drawer_q[d]] = 0.0f;
-        for (int s = 0; s < kSides; ++s) {
-            for (int k = 0; k < kArm; ++k) {
-                const float j = p.start[k] + rng.uniform(-p.home_joint_noise, p.home_joint_noise);
-                q[p.q[s][k]] = s == 0 ? j : p.sgn[k] * j;
+        // the arms (p15k): a real start (random) + start_noise per joint, inside the joint's
+        // range; drawn again while a fingertip is near the table or the cabinet (after
+        // start_tries: the mean start, which is clear)
+        for (int attempt = 0; attempt < p.start_tries; ++attempt) {
+            const bool mean = attempt == p.start_tries - 1;
+            int pick = int(rng.uniform() * float(OpenArmDrawerStarts::kCount));
+            if (pick >= OpenArmDrawerStarts::kCount) pick = OpenArmDrawerStarts::kCount - 1;
+            for (int s = 0; s < kSides; ++s) {
+                for (int k = 0; k < kArm; ++k) {
+                    // the real start's joint (as the robot reports it: not mirrored) + the noise
+                    const float j = mean ? (s == 0 ? p.start[s][k] : p.sgn[k] * p.start[s][k])
+                                         : openarm_drawer_start(pick, act_off(s) + k) + rng.uniform(-p.start_noise, p.start_noise);
+                    q[p.q[s][k]] = fminf(fmaxf(j, p.jlo[s][k]), p.jhi[s][k]);
+                }
+                q[p.q[s][7]] = q[p.q[s][8]] = ms(s) * p.finger_open;
             }
-            q[p.q[s][7]] = q[p.q[s][8]] = ms(s) * p.finger_open;
-            for (int k = 0; k < kJoints; ++k) ctrl[s * kJoints + k] = q[p.q[s][k]];
+            Fk f;
+            forward_kinematics(v.model, q, f.w);
+            if (mean || start_clear(p, f)) break;
         }
+        for (int s = 0; s < kSides; ++s)
+            for (int k = 0; k < kJoints; ++k) ctrl[s * kJoints + k] = q[p.q[s][k]];
         if (v.task_state) {
             float* ts = v.task_state + size_t(e) * kTaskState;
             Fk f;
@@ -1238,9 +1332,11 @@ struct OpenArmDrawerTask {
     // arm frame), then up to return_z, over home, down to home.
     // grip_near: the gripper action while near 'by' (the left opens only part way at the
     // handle: wide open, a finger pushes the drawer front).
-    FORGE_HD static void go_home(const Params& p, int s, const ArmNow& n, float open_lo, Vec3 by, float up_z, float* a,
+    // Returns true on the last stretch (over home at return_z, then down to it): the hand has
+    // left 'by' (p15k: cart_targets then blends to the start posture near home).
+    FORGE_HD static bool go_home(const Params& p, int s, const ArmNow& n, float open_lo, Vec3 by, float up_z, float* a,
                                  float grip_near = -1.0f, float exit_dx = 0.0f, float exit_zone = 0.01f) {
-        const Vec3 home{p.home_tcp[0], p.home_tcp[1], p.home_tcp[2]};
+        const Vec3 home = home_arm(p, s);
         Vec3 goal = n.h;
         float turn_goal = n.plan_turn;
         const float dhome = sqrtf((n.h.x - home.x) * (n.h.x - home.x) + (n.h.y - home.y) * (n.h.y - home.y));
@@ -1248,6 +1344,7 @@ struct OpenArmDrawerTask {
         float grip = -1.0f;
         const float want_x = by.x + exit_dx;  // exit_dx != 0: first move along x to here (out from under the handle / the cabinet top)
         const bool exit_x = exit_dx > 0.0f ? n.hm.x < want_x - 0.003f : n.hm.x > want_x + 0.003f;
+        bool last = false;
         if (near) grip = grip_near;
         if (near && exit_dx != 0.0f && exit_x && n.hm.z < by.z + exit_zone)
             goal = Vec3{n.h.x + (want_x - n.hm.x), n.h.y, n.h.z};
@@ -1263,11 +1360,13 @@ struct OpenArmDrawerTask {
             const bool over_by = fabsf(n.hm.x - by.x) < 0.07f && fabsf(n.hm.y - by.y) < 0.11f;
             goal = Vec3{home.x, home.y, over_by ? fmaxf(n.h.z, p.return_z) : p.return_z};
             const float tp = turn_pref(p, n.h.x, n.h.y);  // keep a comfortable turn on the way
-            turn_goal = dhome > 0.10f ? fminf(fmaxf(n.plan_turn, tp - 0.4f), tp + 0.4f) : p.turn0;
+            turn_goal = dhome > 0.10f ? fminf(fmaxf(n.plan_turn, tp - 0.4f), tp + 0.4f) : p.home_turn[s];
+            last = true;
         }
         else
-            goal = home, turn_goal = p.turn0;
+            goal = home, turn_goal = p.home_turn[s], last = true;
         write_action(p, s, n, goal, turn_goal, grip, p.expert_return_speed, p.expert_return_speed, a);
+        return last;
     }
     // The left hand on drawer 1's handle: a pinch of the grip bar. The closing axis is turned
     // ~20 degrees from x (the hand comes in from the side and forward, so its body stays off
@@ -1379,7 +1478,9 @@ struct OpenArmDrawerTask {
         write_action(p, s, n, goal, turn_goal, grip, dt < 0.03f ? p.place_speed : p.carry_speed, up_speed, a);
     }
     // The expert's plan: TCP moves (10 numbers, cart_targets' layout).
-    FORGE_HD static void expert_cart(const Params& p, const EnvView& v, int e, float* a) {
+    // homing (p15k, may be null): each arm on the last stretch home (go_home)
+    FORGE_HD static void expert_cart(const Params& p, const EnvView& v, int e, float* a, bool* homing = nullptr) {
+        bool hm[kSides] = {false, false};
         Fk f;
         forward_kinematics(v.model, v.qpos(e), f.w);
         const float d1 = drawer_open(p, v, e, 0);
@@ -1391,7 +1492,10 @@ struct OpenArmDrawerTask {
         }
         const bool left_home = length(hand[0] - home_of(p, 0)) < p.clear_home;
         const Vec3 pp = place_point(p, v, e);
-        const bool right_clear = length(hand[1] - pp) > p.clear_dist && hand[1].z > p.clear_z;
+        // the right hand out of the drawer's way: away from the place point and high, or home (p15k:
+        // the real home is low, 17 cm)
+        const bool right_clear = length(hand[1] - pp) > p.clear_dist &&
+                                 (hand[1].z > p.clear_z || length(hand[1] - home_of(p, 1)) < p.clear_home);
         // left
         const Vec3 handle = handle_point(p, v, e, 0);
         const bool holds_bar = on_bar(p, v, e, hand[0], opening(p, v, e, 0)) && opening(p, v, e, 0) < p.bar_open - p.bar_held;
@@ -1406,8 +1510,8 @@ struct OpenArmDrawerTask {
         else if (in && (d1 > p.closed_ok || (holds_bar && d1 > p.drawer_regrip)) && right_clear)
             drawer_job(p, v, e, 0.0f, a);
         else  // let go part way, straight up off the handle, home
-            go_home(p, 0, arm_now(p, v, e, 0), p.bar_open - p.bar_held, handle, handle.z + p.handle_hover + p.leave_dz, a,
-                    grip_for(p, p.bar_open));
+            hm[0] = go_home(p, 0, arm_now(p, v, e, 0), p.bar_open - p.bar_held, handle,
+                            handle.z + p.handle_hover + p.leave_dz, a, grip_for(p, p.bar_open));
         // right
         const Vec3 tgt = marker_pos(p, v, e, kTarget);
         if (hr)
@@ -1422,17 +1526,19 @@ struct OpenArmDrawerTask {
             const float exit = hand[1].x > front - 0.04f ? (front - 0.06f) - by.x : 0.0f;
             // the hand let go high over the drawer: fingers wide open (one command, no part-open
             // step near the drawer: switching made them open and close), then home
-            go_home(p, 1, arm_now(p, v, e, 1), p.finger_open - 0.1f, by, p.carry_z, a + 5, -1.0f, exit, 0.12f);
+            hm[1] = go_home(p, 1, arm_now(p, v, e, 1), p.finger_open - 0.1f, by, p.carry_z, a + 5, -1.0f, exit, 0.12f);
         }
+        if (homing) homing[0] = hm[0], homing[1] = hm[1];
     }
     // The expert's action (16, p15c): its planned TCP moves through the IK (cart_targets),
     // each joint's step to that target / kJointStep (cut to +-1: the same move, as long as
     // it is under 3 rad/s), its grippers as planned.
     FORGE_HD static void expert(const Params& p, const EnvView& v, int e, float* a) {
         float c[10];
-        expert_cart(p, v, e, c);
+        bool homing[kSides];
+        expert_cart(p, v, e, c, homing);
         float tgt[kSides][kArm + 1];
-        cart_targets(p, v, e, c, tgt);
+        cart_targets(p, v, e, c, tgt, homing);
         const float* ctrl = v.ctrl + size_t(e) * v.nu;
         for (int s = 0; s < kSides; ++s) {
             for (int k = 0; k < kArm; ++k)
