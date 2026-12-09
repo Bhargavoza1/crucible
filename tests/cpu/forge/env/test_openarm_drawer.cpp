@@ -126,8 +126,13 @@ TEST(OpenArmDrawer, RealStartPose) {
     touch.start_clear = 0.0f;
     int inside = 0, near = 0;
     for (int i = 0; i < OpenArmDrawerStarts::kCount; ++i) {
-        for (int s = 0; s < 2; ++s)
+        for (int s = 0; s < 2; ++s) {
             for (int k = 0; k < T::kArm; ++k) q[size_t(p.q[s][k])] = OpenArmDrawerStarts::kState[i][T::act_off(s) + k];
+            // the fingers as recorded (p15m)
+            const float g = std::fmin(std::fabs(OpenArmDrawerStarts::kState[i][T::act_off(s) + T::kArm]) / T::kGripperReal,
+                                      T::kFingerOpenReal);
+            q[size_t(p.q[s][7])] = q[size_t(p.q[s][8])] = (s == 0 ? 1.0f : -1.0f) * g;
+        }
         T::Fk f;
         forward_kinematics(m.view(), q.data(), f.w);
         if (!T::start_clear(touch, f)) {

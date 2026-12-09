@@ -75,8 +75,9 @@
 //      4 (drawer 1 closing) + up to 1 (the left hand at the handle while it is open) +
 //      up to 2 per hand (home, once closed). At most about 31.
 //   reset: both arms at one of the 204 real start postures (random), each joint +- 0.03
-//      rad (uniform, kept in the joint's range); one whose fingertips come within 3 cm of
-//      the table or the cabinet is drawn again (p15k), fingers open, both
+//      rad (uniform, kept in the joint's range), the fingers as that start's grippers
+//      (p15m: mostly fully open, some part open or closed); one whose fingertips come within
+//      1 cm of the table or the cabinet is drawn again (p15k), both
 //      drawers closed; the markers flat on the right half (x 0.36-0.44, y -0.10 to
 //      -0.26: where the right hand picks them reliably; 6 cm or more apart), each long side within +-30 degrees of the right arm's
 //      preferred grip there; which one is nearer: random. Randomization: table friction
@@ -145,6 +146,11 @@ struct OpenArmDrawerTask {
     // finger joints), 60 deg (1.047 rad) fully open where our finger joint is at 0.7854.
     // Taken as linear (the real linkage may not be: check with a real recording).
     static constexpr float kGripperReal = 1.0471976f / 0.7854f;
+    // Open (p15m): the finger joint's full range (0.7854 rad = the real motor's 1.047 rad): the
+    // real robot opens this far (Kartik Rana's recordings start there: right -1.047, left
+    // +1.047 in 191 and 194 of 204 episodes); before: 0.5, the fingers half open in the
+    // wrist cameras' view, where the real ones are out of it.
+    static constexpr float kFingerOpenReal = 0.7854f;
     FORGE_HD static float gripper_state(int s, float opening) { return kGripperReal * ms(s) * opening; }
 
     // 30 Hz control (p15a, was 50): the configs' physics_dt x decimation must match
@@ -256,7 +262,7 @@ struct OpenArmDrawerTask {
         float rest_via[3] = {0.50f, 0.28f, 0.32f};
         // move (m) and turn (rad) at action 1, per control step: the 50 Hz values x 50 / 30, so
         // the same action is the same speed (m/s) at 30 Hz, and the expert's speeds still hold
-        float move = 0.02f * 50.0f / float(kControlHz), turn = 0.1f * 50.0f / float(kControlHz), finger_open = 0.5f,
+        float move = 0.02f * 50.0f / float(kControlHz), turn = 0.1f * 50.0f / float(kControlHz), finger_open = kFingerOpenReal,
               max_speed = 0.35f;
         int ik_steps = 3;
         float posture_gain = 0.2f, upright_gain = 0.5f;
@@ -299,6 +305,10 @@ struct OpenArmDrawerTask {
         float bar_open = 0.12f, bar_hold_hi = 0.13f, bar_tol = 0.012f, bar_held = 0.025f;
         float exp_xy = 0.006f, exp_turn = 0.08f, exp_z = 0.005f;
         float grasp_z_min = 0.017f, pick_shift = 0.022f;           // the TCP's lowest grasp height (the pads clear the table)
+        // over the marker (within pick_preshape_xy) the right hand closes its fingers to pick_open
+        // before the grasp (p15m: from the real full opening, 0.785, closing pushed the round
+        // marker away: 5 grasps in one episode; the pick was made with 0.5)
+        float pick_open = 0.5f, pick_preshape_xy = 0.06f;
         float hover_dz = 0.06f, carry_z = 0.33f, return_z = 0.27f;
         float place_xy = 0.02f, place_gain = 0.25f, place_speed = 0.12f, carry_speed = 0.25f, release_open = 0.16f;
         float lift_speed = 0.1f, lift_slow_z = 0.08f, settled_speed = 0.02f;  // settled_speed: the dropped marker has stopped (m/s)  // lift the picked marker this slowly up to this TCP height
@@ -1257,7 +1267,9 @@ struct OpenArmDrawerTask {
                                          : openarm_drawer_start(pick, act_off(s) + k) + rng.uniform(-p.start_noise, p.start_noise);
                     q[p.q[s][k]] = fminf(fmaxf(j, p.jlo[s][k]), p.jhi[s][k]);
                 }
-                q[p.q[s][7]] = q[p.q[s][8]] = ms(s) * p.finger_open;
+                // the fingers: the real start's gripper (its motor angle -> finger joint), or open
+                const float g = mean ? p.finger_open : fabsf(openarm_drawer_start(pick, act_off(s) + kArm)) / kGripperReal;
+                q[p.q[s][7]] = q[p.q[s][8]] = ms(s) * fminf(fmaxf(g, 0.0f), kFingerOpenReal);
             }
             Fk f;
             forward_kinematics(v.model, q, f.w);
@@ -1305,6 +1317,7 @@ struct OpenArmDrawerTask {
     struct ArmNow {
         Vec3 h, hm;
         float plan_turn, turn_m, open;
+        float target_open;  // the fingers' commanded opening (p15m: closing = it is below open)
     };
     FORGE_HD static ArmNow arm_now(const Params& p, const EnvView& v, int e, int s) {
         ArmNow n;
@@ -1317,6 +1330,7 @@ struct OpenArmDrawerTask {
         forward_kinematics(v.model, qa, f.w);
         n.hm = tcp_pos(p, f), n.turn_m = hand_turn(p, f);
         n.open = opening(p, v, e, s);
+        n.target_open = fabsf(v.ctrl[size_t(e) * v.nu + s * kJoints + 7]);
         return n;
     }
     FORGE_HD static void write_action(const Params& p, int s, const ArmNow& n, Vec3 goal, float turn_goal, float grip,
@@ -1433,11 +1447,13 @@ struct OpenArmDrawerTask {
         Vec3 goal{cg.x, cg.y, grasp_z + p.hover_dz};
         float w = fminf(fmaxf((p.turn_near_hi - dxy) / (p.turn_near_hi - p.turn_near_lo), 0.0f), 1.0f);
         w = w * w * (3.0f - 2.0f * w);
-        float turn_goal = pref + w * (want - pref), grip = -1.0f;
+        // over the marker: the fingers part closed to pick_open (p15m), else wide open
+        const float pre = dxy < p.pick_preshape_xy ? grip_for(p, p.pick_open) : -1.0f;
+        float turn_goal = pref + w * (want - pref), grip = pre;
         if (n.open <= p.exp_empty) {  // closed on nothing: up, open
             goal = Vec3{n.h.x, n.h.y, fmaxf(n.h.z, grasp_z + p.hover_dz)}, turn_goal = n.plan_turn;
         } else if ((dxy < p.exp_xy && dturn < p.exp_turn && fabsf(dz) < p.exp_z) ||
-                   (n.open < p.finger_open - 0.05f && fabsf(dz) < 2.0f * p.exp_z && dxy < 2.0f * p.exp_xy)) {
+                   (n.target_open < p.pick_open - 0.05f && fabsf(dz) < 2.0f * p.exp_z && dxy < 2.0f * p.exp_xy)) {
             goal = n.h, grip = 1.0f, turn_goal = n.plan_turn;
         } else if ((dxy < p.exp_xy && dturn < p.exp_turn) ||
                    (dz < p.hover_dz - 0.01f && dxy < 2.0f * p.exp_xy && dturn < 2.0f * p.exp_turn)) {
