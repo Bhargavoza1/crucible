@@ -20,11 +20,12 @@ public:
     // The cameras of one env from its qpos (runs forward kinematics into w): kCameras views.
     using CamerasFn = std::function<void(const forge::ModelView& mv, const float* qpos, forge::DynamicsWork& w,
                                          flux::CameraView* out)>;
-    // width x height: each image's pixels. lod (p15g): the .cmesh's level of detail the
+    // width[c] x height[c]: camera c's image (p15p: kCameras sizes). lod (p15g): the .cmesh's level of detail the
     // cameras draw: 0 all of the meshes' triangles (as the viewer), 1 the small one
     // (faster). cams (p15j): where the cameras are (null: OpenArmStackTask::cameras, the
     // cell's; openarm_drawer passes its real robot's)
-    StackCameraRig(const forge::RobotModel& m, int num_envs, int width, int height, const std::string& shader_dir,
+    StackCameraRig(const forge::RobotModel& m, int num_envs, const std::vector<int>& width, const std::vector<int>& height,
+                   const std::string& shader_dir,
                    const std::string& cmesh, int lod = 1, CamerasFn cams = nullptr);
     // qpos: num_envs * nq (host); then the images are in camera()
     // obs (num_envs x obs_dim): needed when the task has boxes that follow the obs (the

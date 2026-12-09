@@ -2,6 +2,7 @@
 // (also lavapipe, a CPU driver). Checks geometry, not just "an image came out":
 // pixels where the projection says a box is have the box's color, pixels just
 // outside do not, every tile shows only its own env, and the image is not mirrored.
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -140,3 +141,58 @@ TEST(BatchCamera, SpheresAndDepth) {
 }
 
 }  // namespace
+
+// p15p: cameras of different sizes (as the drawer's 16:9 head and 16:10 wrists). Each
+// camera's image is its own size; the box lands where project(cam, ...) says in each, the
+// image's last row and column are drawn (not the tile's padding), and the other env's
+// tiles show only their own box.
+TEST(BatchCamera, PerCameraSizes) {
+    BatchCameraOptions o = opts(2, 2, 6, 0);
+    o.cam_width = {80, 48};
+    o.cam_height = {45, 30};
+    BatchCamera cam(o);
+    EXPECT_EQ(cam.width(0), 80);
+    EXPECT_EQ(cam.height(0), 45);
+    EXPECT_EQ(cam.width(1), 48);
+    EXPECT_EQ(cam.height(1), 30);
+    Quad q[12];
+    const Vec3 h{0.05f, 0.05f, 0.05f};
+    const Vec3 centers[2] = {{0.15f, 0.10f, 0.05f}, {-0.15f, -0.10f, 0.05f}};  // env 0, env 1
+    for (int e = 0; e < 2; ++e) box_quads(centers[e], {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, h, kRed, q + 6 * e);
+    const CameraView v = top_view();
+    const CameraView views[4] = {v, v, v, v};
+    cam.render(nullptr, nullptr, nullptr, nullptr, q, views);
+    for (int e = 0; e < 2; ++e)
+        for (int c = 0; c < 2; ++c) {
+            const int W = cam.width(c), H = cam.height(c);
+            std::vector<uint8_t> img(size_t(W) * H * 3);
+            cam.copy_rgb(e, c, img.data());
+            auto at = [&](int x, int y) {
+                const uint8_t* p = img.data() + (size_t(y) * W + x) * 3;
+                return Rgb{p[0], p[1], p[2]};
+            };
+            float x, y, ox, oy;
+            ASSERT_TRUE(cam.project(c, v, centers[e] + Vec3{0, 0, h.z}, x, y));
+            ASSERT_TRUE(cam.project(c, v, centers[1 - e] + Vec3{0, 0, h.z}, ox, oy));
+            ASSERT_TRUE(x > 0 && x < W && y > 0 && y < H) << "env " << e << " camera " << c;
+            EXPECT_TRUE(is_red(at(int(x), int(y)))) << "env " << e << " camera " << c << ": its box";
+            EXPECT_FALSE(is_red(at(int(ox), int(oy)))) << "env " << e << " camera " << c << ": the other env's box";
+            // the image's corners: background, drawn (not padding)
+            for (const auto& p : {std::array<int, 2>{0, 0}, {W - 1, 0}, {0, H - 1}, {W - 1, H - 1}}) {
+                const Rgb b = at(p[0], p[1]);
+                EXPECT_NEAR(b.r, 0.55 * 255, 2) << "camera " << c << " corner " << p[0] << "," << p[1];
+                EXPECT_NEAR(b.b, 0.70 * 255, 2) << "camera " << c << " corner " << p[0] << "," << p[1];
+            }
+        }
+    // the same view (the same vertical field of view), each camera its own aspect: a point's
+    // offset from the center over half the height is the same in both
+    float x0, y0, x1, y1;
+    ASSERT_TRUE(cam.project(0, v, centers[0], x0, y0));
+    ASSERT_TRUE(cam.project(1, v, centers[0], x1, y1));
+    EXPECT_NEAR((x0 - 40.0f) / 22.5f, (x1 - 24.0f) / 15.0f, 1e-3f) << "x: each camera's own aspect";
+    EXPECT_NEAR((y0 - 22.5f) / 22.5f, (y1 - 15.0f) / 15.0f, 1e-3f) << "y";
+    BatchCameraOptions bad = opts(1, 2, 0, 0);
+    bad.cam_width = {64};
+    bad.cam_height = {64};
+    EXPECT_THROW(BatchCamera b(bad), std::invalid_argument);
+}

@@ -14,9 +14,18 @@
 namespace flux {
 
 BatchCamera::BatchCamera(const BatchCameraOptions& opt) : opt_(opt) {
-    if (opt.num_envs <= 0 || opt.num_cams <= 0 || opt.width <= 0 || opt.height <= 0)
+    if (opt.num_envs <= 0 || opt.num_cams <= 0 || (opt.cam_width.empty() && (opt.width <= 0 || opt.height <= 0)))
         throw std::invalid_argument("BatchCamera: envs, cameras, width and height must be > 0");
     if (opt.points_per_env < 0 || opt.quads_per_env < 0) throw std::invalid_argument("BatchCamera: negative counts");
+    if (opt.cam_width.empty() != opt.cam_height.empty() ||
+        (!opt.cam_width.empty() && (int(opt.cam_width.size()) != opt.num_cams || int(opt.cam_height.size()) != opt.num_cams)))
+        throw std::invalid_argument("BatchCamera: cam_width and cam_height: one size per camera, both or neither");
+    cam_w_ = opt.cam_width.empty() ? std::vector<int>(size_t(opt.num_cams), opt.width) : opt.cam_width;
+    cam_h_ = opt.cam_height.empty() ? std::vector<int>(size_t(opt.num_cams), opt.height) : opt.cam_height;
+    for (int c = 0; c < opt.num_cams; ++c)
+        if (cam_w_[size_t(c)] <= 0 || cam_h_[size_t(c)] <= 0) throw std::invalid_argument("BatchCamera: image sizes must be > 0");
+    opt_.width = *std::max_element(cam_w_.begin(), cam_w_.end());  // a tile: the largest image
+    opt_.height = *std::max_element(cam_h_.begin(), cam_h_.end());
     ContextOptions co;
     co.validation = opt.validation;
     ctx_ = std::make_unique<Context>(co);
@@ -28,11 +37,11 @@ BatchCamera::BatchCamera(const BatchCameraOptions& opt) : opt_(opt) {
     const int max_dim = static_cast<int>(props.limits.maxImageDimension2D);
     tiles_ = opt.num_envs * opt.num_cams;
     tiles_per_row_ = std::max(1, int(std::ceil(std::sqrt(double(tiles_)))));
-    tiles_per_row_ = std::min(tiles_per_row_, std::max(1, max_dim / opt.width));
+    tiles_per_row_ = std::min(tiles_per_row_, std::max(1, max_dim / opt_.width));
     tile_rows_ = (tiles_ + tiles_per_row_ - 1) / tiles_per_row_;
-    if (tile_rows_ * opt.height > max_dim || tiles_per_row_ * opt.width > max_dim)
+    if (tile_rows_ * opt_.height > max_dim || tiles_per_row_ * opt_.width > max_dim)
         throw std::runtime_error("BatchCamera: too many images for one atlas (" + std::to_string(tiles_) + " of " +
-                                 std::to_string(opt.width) + "x" + std::to_string(opt.height) + ")");
+                                 std::to_string(opt_.width) + "x" + std::to_string(opt_.height) + ")");
 
     depth_format_ = pick_depth_format(*ctx_);
     create_render_pass();
@@ -169,20 +178,20 @@ void BatchCamera::set_static_quads(const std::vector<Quad>& quads) {
     std::copy(quads.begin(), quads.end(), static_cast<Quad*>(static_buf_.mapped));
 }
 
-Mat4 BatchCamera::view_proj(const CameraView& v) const {
-    return perspective(v.fovy, float(opt_.width) / float(opt_.height), opt_.z_near, opt_.z_far) *
+Mat4 BatchCamera::view_proj(const CameraView& v, int cam) const {
+    return perspective(v.fovy, float(width(cam)) / float(height(cam)), opt_.z_near, opt_.z_far) *
            look_at(v.eye, v.target, v.up);
 }
 
-bool BatchCamera::project(const CameraView& view, Vec3 p, float& x, float& y) const {
-    const Mat4 m = view_proj(view);
+bool BatchCamera::project(int cam, const CameraView& view, Vec3 p, float& x, float& y) const {
+    const Mat4 m = view_proj(view, cam);
     const float in[4] = {p.x, p.y, p.z, 1.0f};
     float c[4] = {0, 0, 0, 0};
     for (int r = 0; r < 4; ++r)
         for (int k = 0; k < 4; ++k) c[r] += m.at(r, k) * in[k];
     if (c[3] <= 0.0f) return false;
-    x = (0.5f * c[0] / c[3] + 0.5f) * float(opt_.width);
-    y = (0.5f * c[1] / c[3] + 0.5f) * float(opt_.height);  // Vulkan clip y points down
+    x = (0.5f * c[0] / c[3] + 0.5f) * float(width(cam));
+    y = (0.5f * c[1] / c[3] + 0.5f) * float(height(cam));  // Vulkan clip y points down
     return true;
 }
 
@@ -226,12 +235,13 @@ void BatchCamera::render(const float* px, const float* py, const float* pz, cons
     for (int t = 0; t < tiles_; ++t) {
         const int e = t / opt_.num_cams;
         const CameraView& cv = views[t];
+        const int cam = t % opt_.num_cams, cw = width(cam), ch = height(cam);
         const int tx = (t % tiles_per_row_) * opt_.width, ty = (t / tiles_per_row_) * opt_.height;
-        const VkViewport vp{float(tx), float(ty), float(opt_.width), float(opt_.height), 0.0f, 1.0f};
-        const VkRect2D sc{{tx, ty}, {uint32_t(opt_.width), uint32_t(opt_.height)}};
+        const VkViewport vp{float(tx), float(ty), float(cw), float(ch), 0.0f, 1.0f};
+        const VkRect2D sc{{tx, ty}, {uint32_t(cw), uint32_t(ch)}};
         vkCmdSetViewport(cmd_, 0, 1, &vp);
         vkCmdSetScissor(cmd_, 0, 1, &sc);
-        const Mat4 m = view_proj(cv);
+        const Mat4 m = view_proj(cv, cam);
         VkDeviceSize zero = 0;
         if (static_count_ > 0) {
             vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, floor_pipeline_->pipeline);
@@ -292,16 +302,16 @@ const uint8_t* BatchCamera::pixels() const { return static_cast<const uint8_t*>(
 void BatchCamera::set_lens(int env, int cam, const Lens& lens, float render_fovy) {
     if (env < 0 || env >= opt_.num_envs || cam < 0 || cam >= opt_.num_cams)
         throw std::out_of_range("BatchCamera::set_lens: no such image");
-    if (lens.on() && (opt_.width < 2 || opt_.height < 2)) throw std::invalid_argument("BatchCamera::set_lens: image too small");
+    if (lens.on() && (width(cam) < 2 || height(cam) < 2)) throw std::invalid_argument("BatchCamera::set_lens: image too small");
     const size_t t = size_t(env * opt_.num_cams + cam);
     if (lens_.empty()) lens_.resize(size_t(tiles_)), lens_map_.resize(size_t(tiles_));
     lens_[t] = lens;
-    lens_map_[t] = lens.on() ? lens_map(lens, opt_.width, opt_.height, render_fovy) : std::vector<float>();
+    lens_map_[t] = lens.on() ? lens_map(lens, width(cam), height(cam), render_fovy) : std::vector<float>();
 }
 
 bool BatchCamera::project_lens(int env, int cam, const CameraView& v, Vec3 p, float& x, float& y) const {
     const size_t t = size_t(env * opt_.num_cams + cam);
-    if (lens_.empty() || !lens_[t].on()) return project(v, p, x, y);
+    if (lens_.empty() || !lens_[t].on()) return project(cam, v, p, x, y);
     const Vec3 f = forge::normalize(v.target - v.eye);
     const Vec3 r = forge::normalize(forge::cross(f, v.up));  // image right
     const Vec3 d = forge::cross(r, f);                         // image up
@@ -323,7 +333,7 @@ void BatchCamera::copy_rgb(int env, int cam, uint8_t* out) const {
     const size_t stride = size_t(atlas_width()) * 4;
     if (!lens_map_.empty() && !lens_map_[size_t(t)].empty()) {  // through the lens: bilinear from the render
         const float* m = lens_map_[size_t(t)].data();
-        const int W = opt_.width, H = opt_.height;
+        const int W = width(cam), H = height(cam);
         for (int y = 0; y < H; ++y)
             for (int x = 0; x < W; ++x, m += 2) {
                 const float sx = std::fmin(std::fmax(m[0] - 0.5f, 0.0f), float(W - 1));
@@ -343,10 +353,11 @@ void BatchCamera::copy_rgb(int env, int cam, uint8_t* out) const {
             }
         return;
     }
-    for (int y = 0; y < opt_.height; ++y) {
+    const int W = width(cam), H = height(cam);
+    for (int y = 0; y < H; ++y) {
         const uint8_t* row = src + size_t(ty + y) * stride + size_t(tx) * 4;
-        for (int x = 0; x < opt_.width; ++x) {
-            uint8_t* o = out + (size_t(y) * opt_.width + x) * 3;
+        for (int x = 0; x < W; ++x) {
+            uint8_t* o = out + (size_t(y) * W + x) * 3;
             o[0] = row[4 * x], o[1] = row[4 * x + 1], o[2] = row[4 * x + 2];
         }
     }

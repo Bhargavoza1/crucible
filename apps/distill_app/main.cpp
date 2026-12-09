@@ -78,7 +78,9 @@
 // noise): behavior cloning in round 0 (the expert drives --teacher_envs envs), then
 // DAgger (the student drives, the expert labels every state it visits). The expert
 // gives one action per state, so chunk 1 and a decision every step (exec 1); the
-// cameras are rendered at --image_size (128) and halved for the student. The drawer
+// cameras are rendered with camera 0 --image_size (128) wide and halved for the student
+// (p15p: each camera at its real shape, e.g. openarm_drawer 512: head 512 x 288, wrists
+// 384 x 240, the student 256 x 144 and 192 x 120; a multiple of 64). The drawer
 // task at 30 Hz, BC + DAgger (a window of --seq 32 decisions is about 1 s):
 //   ./distill_app --task openarm_drawer --teacher expert --teacher_envs 400 --envs 256 --rounds 6
 //       --seq 32 --burn_in 8 --train_steps 20000 --dagger_train_steps 4000 --keep_rounds true
@@ -89,8 +91,8 @@
 // teacher labels), the teacher acting as it does in rl_app (its own cameras at its own
 // size, rendered at twice that and halved, its GRU memory per env, its mean action,
 // no noise). Chunk 1 and exec 1 (a teacher from distill_app --teacher expert or
-// rl_app). The student's size: --image_size / 2 wide (512: a 256 x 256 student; p15j:
-// openarm_drawer's images are 16:10, the real cameras' shape: 512 -> 256 x 160). E.g.
+// rl_app). The student's size: camera 0 --image_size / 2 wide (512: a 256 x 256 student;
+// openarm_drawer, p15p: each camera its real shape, 512 -> 256 x 144 and 192 x 120). E.g.
 //   ./distill_app --task openarm_drawer --teacher runs/dr16_rl_best.bin --image_size 512
 //       --teacher_envs 200 --envs 128 --rounds 20 --seq 32 --burn_in 8 --batch 2 ...
 // Options: task (openarm_pick_place | openarm_stack | openarm_handover | openarm_drawer), teacher (an .onnx, a student .bin or expert), image_size, info, device (ONNX Runtime: cpu | cuda), student_cameras, exec,
@@ -117,6 +119,7 @@
 
 #include <cuda_runtime.h>
 
+#include "common/student_sizes.h"
 #include "common/vision_task.h"
 #include "../vla_app/vla_model.h"
 #include "forge/env/demo_file.h"
@@ -212,9 +215,10 @@ struct Ctx {
     // a student as the teacher (p15d): its policy, cameras, image size, state normalization
     temper::StudentPolicy* tstudent = nullptr;
     std::vector<int> tcams;
-    int tsize = 64, theight = 64;  // its images (width, height)
+    pipeline::ImageSizes trender;  // every camera's render size for it (its cameras: half; p15p)
     std::vector<float> tmean, tstd;
-    int size = 128, height = 128, chunk = 1;  // the cameras' render size (width, height; the student sees half), the label's actions
+    pipeline::ImageSizes render;  // every camera's render size (the student sees half; p15p: each camera its own)
+    int chunk = 1;                // the label's actions
     Info info;
     std::vector<int> scams;  // the student's cameras
     int exec = 3;            // env steps per decision
@@ -243,31 +247,35 @@ struct RolloutResult {
 // decisions so far are recorded): a DAgger round's stuck episodes, which would else
 // keep every env's images in memory up to the task's limit.
 // cam_video (p15f): env 0's camera images, all the task's cameras side by side at the
-// render size (2 per row), one frame per decision, raw RGB to ffmpeg, until its episode ends.
+// render size (2 per row, each in a cell of the largest size, top left; p15p), one frame per
+// decision, raw RGB to ffmpeg, until its episode ends.
 RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer* rec,
                       forge::DemoWriter* track = nullptr, int max_steps = 0, FILE* cam_video = nullptr) {
     auto env = forge::make_env(task->env_options(envs, seed, c.backend));
     const int N = env->num_envs(), D = env->obs_dim();
     const bool gpu = c.backend == forge::EnvBackend::kGpu;
-    const int TS = c.size, TSH = c.height, SS = TS / 2, SSH = TSH / 2;  // render, student: width, height
+    const pipeline::ImageSizes& RS = c.render;                 // every camera's render size
+    const pipeline::ImageSizes SS = RS.half().of(c.scams);     // the student's images
+    const size_t sframe = SS.total();                          // one decision's student images
     const int TC = c.teacher ? int(c.info.cameras.size()) : 0, SC = int(c.scams.size());
     const int C = c.chunk, E = c.teacher ? c.teacher->text_dim : 0, CA = C * task->act;
     const bool need_teacher = rec || track || !student_acts;
-    const std::unique_ptr<pipeline::CameraRig> rig = task->make_rig(env->model(), N, TS, TSH);
+    const std::unique_ptr<pipeline::CameraRig> rig = task->make_rig(env->model(), N, RS);
     // a student teacher (p15d): its images rendered at twice its size and halved, as it was
     // trained (a second rig when that differs from the student's render size)
-    const int TT = 2 * c.tsize, TTH = 2 * c.theight, TSC = c.tstudent ? int(c.tcams.size()) : 0;
+    const int TSC = c.tstudent ? int(c.tcams.size()) : 0;
+    const pipeline::ImageSizes TSS = TSC ? c.trender.half().of(c.tcams) : pipeline::ImageSizes{};
+    const size_t tframe = TSS.total();
     std::unique_ptr<pipeline::CameraRig> trig;
-    if (c.tstudent && (TT != TS || TTH != TSH)) trig = task->make_rig(env->model(), N, TT, TTH);
+    if (c.tstudent && !(c.trender == RS)) trig = task->make_rig(env->model(), N, c.trender);
     pipeline::CameraRig& tr_rig = trig ? *trig : *rig;
-    const size_t ttone = size_t(TT) * TTH * 3, tsone = size_t(c.tsize) * c.theight * 3;
-    std::vector<uint8_t> tfull(TSC ? ttone : 0), tsimg(size_t(N) * TSC * tsone);
+    std::vector<uint8_t> tfull(TSC ? c.trender.max_bytes() : 0), tsimg(size_t(N) * tframe);
     std::vector<float> tnst(TSC ? size_t(N) * task->state : 0);
     const int TH = c.tstudent ? c.tstudent->config().hidden : 0;
     forge::DeviceBuffer<float> tdstate(TSC ? size_t(N) * task->state : 0), thid(size_t(N) * TH);
-    forge::DeviceBuffer<uint8_t> tdimg(size_t(N) * TSC * tsone);
-    const size_t tone = size_t(TS) * TSH * 3, sone = size_t(SS) * SSH * 3;
-    std::vector<uint8_t> full(tone), timg(size_t(N) * TC * tone), simg(size_t(N) * SC * sone);
+    forge::DeviceBuffer<uint8_t> tdimg(size_t(N) * tframe);
+    const size_t tone = TC ? RS.bytes(0) : 0;  // an ONNX teacher: square images, all the same
+    std::vector<uint8_t> full(RS.max_bytes()), timg(size_t(N) * TC * tone), simg(size_t(N) * sframe);
     std::vector<float> st(size_t(N) * task->state), tx(size_t(N) * E), noise(size_t(N) * CA), tchunk(size_t(N) * CA),
         plan(size_t(N) * CA), act(size_t(N) * task->act), nst(size_t(N) * task->state);
     for (int e = 0; e < N; ++e) std::copy(c.info.text.begin(), c.info.text.end(), tx.begin() + size_t(e) * E);
@@ -275,7 +283,7 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
     forge::DeviceBuffer<float> dact(gpu ? size_t(N) * task->act : 0),
         dexp(gpu && !c.teacher && !c.tstudent ? size_t(N) * task->act : 0),
         dstate(size_t(N) * task->state), hid(size_t(N) * H);
-    forge::DeviceBuffer<uint8_t> dimg(size_t(N) * SC * sone);
+    forge::DeviceBuffer<uint8_t> dimg(size_t(N) * sframe);
     std::normal_distribution<float> gauss(0.0f, 1.0f);
     std::vector<char> ended(N, 0);
     std::vector<Episode> cur(rec ? N : 0);
@@ -291,27 +299,34 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
             if (trig) trig->render(h, D);
             if (cam_video && !ended[0]) {  // env 0's cameras, 2 per row (p15f)
                 const int nc = task->cameras, cols = std::min(2, nc), rows = (nc + cols - 1) / cols;
-                const size_t row_bytes = size_t(cols) * TS * 3;
-                std::vector<uint8_t> grid(row_bytes * size_t(rows) * TSH, 0), one(tone);
+                const int CW = RS.max_w(), CH = RS.max_h();  // a cell: the largest camera
+                const size_t row_bytes = size_t(cols) * CW * 3;
+                std::vector<uint8_t> grid(row_bytes * size_t(rows) * CH, 0), one(RS.max_bytes());
                 for (int j = 0; j < nc; ++j) {
                     rig->camera().copy_rgb(0, j, one.data());
-                    const int gx = j % cols, gy = j / cols;
-                    for (int y = 0; y < TSH; ++y)
-                        std::memcpy(grid.data() + (size_t(gy) * TSH + y) * row_bytes + size_t(gx) * TS * 3,
-                                    one.data() + size_t(y) * TS * 3, size_t(TS) * 3);
+                    const int gx = j % cols, gy = j / cols, W = RS.w[size_t(j)];
+                    for (int y = 0; y < RS.h[size_t(j)]; ++y)
+                        std::memcpy(grid.data() + (size_t(gy) * CH + y) * row_bytes + size_t(gx) * CW * 3,
+                                    one.data() + size_t(y) * W * 3, size_t(W) * 3);
                 }
                 std::fwrite(grid.data(), 1, grid.size(), cam_video);
             }
             for (int e = 0; e < N; ++e) {
+                size_t o = size_t(e) * tframe;  // each camera's image in turn (p15p)
                 for (int j = 0; j < TSC; ++j) {
-                    tr_rig.camera().copy_rgb(e, c.tcams[j], tfull.data());
-                    halve(tfull.data(), TT, TTH, tsimg.data() + (size_t(e) * TSC + j) * tsone);
+                    const int k = c.tcams[size_t(j)];
+                    tr_rig.camera().copy_rgb(e, k, tfull.data());
+                    halve(tfull.data(), c.trender.w[size_t(k)], c.trender.h[size_t(k)], tsimg.data() + o);
+                    o += TSS.bytes(j);
                 }
                 for (int j = 0; j < TC; ++j)
                     rig->camera().copy_rgb(e, c.info.cameras[j], timg.data() + (size_t(e) * TC + j) * tone);
+                o = size_t(e) * sframe;
                 for (int j = 0; j < SC; ++j) {
-                    rig->camera().copy_rgb(e, c.scams[j], full.data());
-                    halve(full.data(), TS, TSH, simg.data() + (size_t(e) * SC + j) * sone);
+                    const int k = c.scams[size_t(j)];
+                    rig->camera().copy_rgb(e, k, full.data());
+                    halve(full.data(), RS.w[size_t(k)], RS.h[size_t(k)], simg.data() + o);
+                    o += SS.bytes(j);
                 }
             }
             for (int e = 0; e < N; ++e)
@@ -364,8 +379,7 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
                                     st.begin() + size_t(e + 1) * task->state);
                     ep.label.insert(ep.label.end(), tchunk.begin() + size_t(e) * CA,
                                     tchunk.begin() + size_t(e + 1) * CA);
-                    ep.img.insert(ep.img.end(), simg.begin() + size_t(e) * SC * sone,
-                                  simg.begin() + size_t(e + 1) * SC * sone);
+                    ep.img.insert(ep.img.end(), simg.begin() + size_t(e) * sframe, simg.begin() + size_t(e + 1) * sframe);
                     if (c.aux_dim > 0) {
                         const size_t at = ep.aux.size();
                         ep.aux.resize(at + size_t(task->aux_dim));
@@ -475,8 +489,8 @@ TrainLoss train(Ctx& c, const Buffer& teach, const Buffer& dag, float teacher_fr
     const Picker pt(teach, L), pd(dag, L);
     if (pt.eps.empty() && pd.eps.empty()) throw std::runtime_error("no episode has --seq decisions");
     std::uniform_real_distribution<float> u01(0.0f, 1.0f);
-    const int SC = int(c.scams.size()), out = c.student->config().act_dim;
-    const size_t frame = size_t(SC) * c.student->config().image_bytes();
+    const int out = c.student->config().act_dim;
+    const size_t frame = c.student->config().frame_bytes();
     std::uniform_int_distribution<int> shift(0, 2 * temper::StudentPolicy::kShiftPad);
     const bool use_aux = c.aux_dim > 0 && c.aux_weight > 0.0f;
     const int X = c.aux_dim;
@@ -618,16 +632,19 @@ int main(int argc, char** argv) {
         Ctx c;
         std::unique_ptr<vla::Model> onnx;
         std::unique_ptr<temper::StudentPolicy> tstudent;
-        // the render size (the student sees half): --image_size wide, the task's shape (p15j:
-        // openarm_drawer 16:10, e.g. 512 -> 512 x 320, a 256 x 160 student)
-        auto render_height = [&]() {
-            const int h = task->image_height(image_size, true);
-            if (std::min(image_size, h) < 72)
-                throw std::runtime_error("image_size: the images must be at least 72 x 72 (the student's 36 x 36)");
-            return h;
+        // the render sizes (the student sees half): camera 0 --image_size wide, each camera its
+        // real shape (p15p: openarm_drawer 512 -> head 512 x 288, wrists 384 x 240; students
+        // 256 x 144 and 192 x 120)
+        auto render_sizes = [&](int width) {
+            const pipeline::ImageSizes s = task->image_sizes(width, true);
+            for (int k = 0; k < s.cams(); ++k)
+                if (std::min(s.w[size_t(k)], s.h[size_t(k)]) < 72)
+                    throw std::runtime_error("image_size: every camera's image must be at least 72 x 72 (the student's "
+                                             "36 x 36); " + std::to_string(width) + " makes " + s.text());
+            return s;
         };
         if (student_teacher) {
-            c.height = render_height();
+            c.render = render_sizes(image_size);
             const temper::Checkpoint k = temper::Checkpoint::load(teacher_path);
             if (k.task != task->name) throw std::runtime_error(teacher_path + ": a student for " + k.task + ", not " + task->name);
             const temper::StudentConfig tc = temper::StudentPolicy::config_from(k);
@@ -641,18 +658,13 @@ int main(int argc, char** argv) {
             tstudent->load(k);
             c.tstudent = tstudent.get();
             c.tcams.assign(it->second.begin(), it->second.end() - 1);
-            c.tsize = tc.size, c.theight = tc.h();
-            if (c.theight != task->image_height(c.tsize))
-                throw std::runtime_error(teacher_path + ": it was trained on " + std::to_string(c.tsize) + " x " +
-                                         std::to_string(c.theight) + " images; " + task->name +
-                                         "'s cameras make another shape (" + std::to_string(task->aspect_w) + ":" +
-                                         std::to_string(task->aspect_h) + ", p15j's real cameras): it must be retrained");
+            c.trender = task->image_sizes(pipeline::render_width_for(*task, tc, c.tcams, teacher_path), true);
             c.tmean = k.array("state_mean");
             c.tstd = k.array("state_std");
-            c.size = image_size, c.chunk = 1;
+            c.chunk = 1;
         } else if (expert) {
-            c.height = render_height();
-            c.size = image_size, c.chunk = 1;
+            c.render = render_sizes(image_size);
+            c.chunk = 1;
         } else {
             c.info = read_info(info_path);
             onnx = std::make_unique<vla::Model>(teacher_path, device == "cuda");
@@ -668,7 +680,8 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("an ONNX VLA teacher takes square images; " + task->name +
                                          "'s cameras are not square (use --teacher expert or a student .bin)");
             c.teacher = onnx.get();
-            c.size = c.height = teacher.size, c.chunk = teacher.chunk;
+            c.render = render_sizes(teacher.size);
+            c.chunk = teacher.chunk;
         }
         c.backend = backend == "gpu" ? forge::EnvBackend::kGpu : forge::EnvBackend::kCpu;
         c.rng.seed(uint64_t(seed));
@@ -680,8 +693,9 @@ int main(int argc, char** argv) {
             const temper::StudentConfig lc = temper::StudentPolicy::config_from(temper::Checkpoint::load(load));
             if (lc.aux_dim == 0) aux_weight = 0.0f;
         }
-        temper::StudentConfig sc{task->state, int(scams.size()), c.size / 2, c.chunk * task->act, 256,
-                                 aux_weight > 0.0f ? task->aux_dim : 0, c.height / 2};
+        temper::StudentConfig sc{task->state, int(scams.size()), 0, c.chunk * task->act, 256,
+                                 aux_weight > 0.0f ? task->aux_dim : 0};
+        sc = pipeline::with_images(sc, c.render.half().of(scams), *task);
         if (!load.empty()) {
             const temper::Checkpoint k = temper::Checkpoint::load(load);
             sc = temper::StudentPolicy::config_from(k);
@@ -703,11 +717,15 @@ int main(int argc, char** argv) {
             student = std::make_unique<temper::StudentPolicy>(sc, max_tb, uint64_t(seed));
         }
         if (sc.state_dim != task->state) throw std::runtime_error("the student is not for " + task->name);
-        if (sc.act_dim != c.chunk * task->act || sc.size != c.size / 2 || sc.h() != c.height / 2)
-            throw std::runtime_error("the student's chunk or image size (" + std::to_string(sc.size) + " x " +
-                                     std::to_string(sc.h()) + ") does not fit this teacher and --image_size (" +
-                                     std::to_string(c.size) + " x " + std::to_string(c.height) +
-                                     " rendered; the expert: chunk 1, --image_size = 2 x the student's width)");
+        if (sc.act_dim != c.chunk * task->act)
+            throw std::runtime_error("the student's chunk does not fit this teacher (the expert: chunk 1)");
+        if (!(pipeline::student_images(sc) == c.render.half().of(scams))) {
+            if (!load.empty()) pipeline::render_width_for(*task, sc, scams, load);  // throws: retrain
+            throw std::runtime_error("the student's images (" + pipeline::student_images(sc).text() +
+                                     ") do not fit this teacher and --image_size (cameras " +
+                                     c.render.half().of(scams).text() + " after halving; --image_size = 2 x the "
+                                     "student's camera 0 width at its real shape)");
+        }
         if (exec < 1 || exec > c.chunk) throw std::runtime_error("exec must be 1 .. the chunk length (the expert: 1)");
         c.scams = scams;
         c.exec = exec;
@@ -722,16 +740,18 @@ int main(int argc, char** argv) {
         if (student_teacher) {
             std::string tc_txt;
             for (int k : c.tcams) tc_txt += (tc_txt.empty() ? "" : ",") + std::to_string(k);
-            std::snprintf(teacher_txt, sizeof(teacher_txt), "the student %s (%.2f M parameters, cameras %s at %dx%d)",
-                          teacher_path.c_str(), double(c.tstudent->num_params()) / 1e6, tc_txt.c_str(), c.tsize, c.theight);
+            std::snprintf(teacher_txt, sizeof(teacher_txt), "the student %s (%.2f M parameters, cameras %s at %s)",
+                          teacher_path.c_str(), double(c.tstudent->num_params()) / 1e6, tc_txt.c_str(),
+                          pipeline::student_images(c.tstudent->config()).text().c_str());
         } else if (expert)
             std::snprintf(teacher_txt, sizeof(teacher_txt), "the scripted expert (one action per state)");
         else
             std::snprintf(teacher_txt, sizeof(teacher_txt), "%s (cameras %d..., %dx%d, chunk %d, ONNX Runtime on %s)",
-                          teacher_path.c_str(), c.info.cameras[0], c.size, c.size, c.chunk, device.c_str());
+                          teacher_path.c_str(), c.info.cameras[0], c.render.w[0], c.render.h[0], c.chunk, device.c_str());
         std::printf("distill_app: teacher %s; student CNN + GRU "
-                    "%.2f M parameters (cameras %s at %dx%d, GRU %d, chunk %d); a decision every %d steps%s\n",
-                    teacher_txt, double(student->num_params()) / 1e6, cams_txt.c_str(), sc.size, sc.h(), sc.hidden,
+                    "%.2f M parameters (cameras %s at %s, GRU %d, chunk %d); a decision every %d steps%s\n",
+                    teacher_txt, double(student->num_params()) / 1e6, cams_txt.c_str(),
+                    pipeline::student_images(sc).text().c_str(), sc.hidden,
                     sc.act_dim / task->act, exec, load.empty() ? "" : (", from " + load).c_str());
         if (c.aux_weight > 0.0f)
             std::printf("distill_app: aux head: the objects' pose from the images (%s' aux targets, %d numbers), "
@@ -747,7 +767,7 @@ int main(int argc, char** argv) {
                     rounds, round0, envs, train_steps, dagger_train_steps, B, L, burn_in, 100.0 * teacher_frac,
                     teacher_frames, dagger_frames);
         {  // RAM (p15e): the images dominate; a round keeps every running episode's until it ends
-            const double frame = double(sc.cams) * double(sc.image_bytes()), gb = 1.0 / (1024.0 * 1024.0 * 1024.0);
+            const double frame = double(sc.frame_bytes()), gb = 1.0 / (1024.0 * 1024.0 * 1024.0);
             const int dsteps = dagger_max_steps > 0 ? std::min(dagger_max_steps, task->max_steps) : task->max_steps;
             const double bufs = double(teacher_frames + dagger_frames) * frame * gb;
             const double round_peak = double(std::max(envs * dsteps, teacher_envs * task->max_steps / 3)) * frame * gb;
@@ -761,7 +781,7 @@ int main(int argc, char** argv) {
         student->params(P, G);
         temper::Adam adam(P, G, temper::AdamOptions{lr});
         temper::GradClip clip(G);
-        TrainBatch tb(L, B, sc.act_dim, sc.cams, size_t(sc.cams) * sc.image_bytes(), sc.aux_dim);
+        TrainBatch tb(L, B, sc.act_dim, sc.cams, sc.frame_bytes(), sc.aux_dim);
         Buffer teach, dag;
         teach.cap = size_t(teacher_frames);
         dag.cap = size_t(dagger_frames);
@@ -844,7 +864,8 @@ int main(int argc, char** argv) {
                 const int fps = std::max(1, int(std::lround(1.0 / (double(eo.physics_dt) * eo.decimation) / c.exec)));
                 const int cols = std::min(2, task->cameras), rows = (task->cameras + cols - 1) / cols;
                 const std::string cmd = "ffmpeg -loglevel error -y -f rawvideo -pix_fmt rgb24 -s " +
-                                        std::to_string(cols * c.size) + "x" + std::to_string(rows * c.height) + " -r " +
+                                        std::to_string(cols * c.render.max_w()) + "x" +
+                                        std::to_string(rows * c.render.max_h()) + " -r " +
                                         std::to_string(fps) + " -i - -c:v libx264 -preset veryfast -crf 18 "
                                         "-pix_fmt yuv420p \"" + camera_video + "\"";
                 cam = popen(cmd.c_str(), "w");
@@ -854,12 +875,13 @@ int main(int argc, char** argv) {
                   rollout(c, true, uint64_t(eval_seed), eval_envs, nullptr, writer.get(), 0, cam));
             if (cam) {
                 pclose(cam);
-                std::printf("wrote %s: env 0's %d cameras (%s), %dx%d each\n", camera_video.c_str(), task->cameras,
+                std::printf("wrote %s: env 0's %d cameras (%s), %s (each top left in its cell)\n", camera_video.c_str(),
+                            task->cameras,
                             task->name == "openarm_drawer" || task->name == "openarm_stack" ||
                                     task->name == "openarm_handover"
                                 ? "head, left wrist / ceiling, right wrist"
                                 : "the task's order",
-                            c.size, c.height);
+                            c.render.text().c_str());
             }
             if (writer)
                 std::printf("recorded %d episodes (obs, the teacher's action, the student's action) to %s\n",

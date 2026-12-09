@@ -18,7 +18,9 @@
 // Camera images (Phase 9c, builds with flux): --images true records the task's
 // cameras (panda_pick: front and wrist) every --image_every steps (2) at
 // --image_size x --image_size pixels (64) into the file (version 2, zlib; a task whose cameras
-// are not square, p15j's openarm_drawer 16:10: --image_size wide, the task's shape high).
+// have their real sizes, p15p's openarm_drawer: camera 0 --image_size wide, each camera its real
+// size times the same scale (1280: the real 1280 x 720 head, 960 x 600 wrists), each image
+// top-left in a tile of the largest size, the rest black).
 // A vision task: its cameras (VisionTask::make_rig; the OpenArm tasks: head, left wrist,
 // ceiling, right wrist). With VisionTask::stream_frames (openarm_stack) each env's frames
 // go into its own zlib stream as they are rendered (several cores), not kept raw: its
@@ -36,12 +38,13 @@
 // executed actions are what ran. With --only_success only the recovered episodes are
 // kept. Prints how many episodes were pushed or slipped and how many of them succeeded.
 // Options: the env keys (task, num_envs, seed, physics_dt, decimation, solver,
-// backend), episodes, out, noise, only_success, images, image_every, image_size, head_full (p15o),
+// backend), episodes, out, noise, only_success, images, image_every, image_size,
 // push_prob, push_steps, slip_prob, slip_steps.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <string>
 #include <thread>
@@ -111,6 +114,27 @@ private:
 
 }  // namespace
 
+#ifdef CRUCIBLE_HAS_FLUX
+// env e's camera images into one frame of the demo file: camera c's width(c) x height(c) image
+// top-left in its im.width x im.height tile (p15p: cameras of different sizes), the rest black
+void copy_frame(const flux::BatchCamera& cams, int e, const forge::DemoImages& im, uint8_t* frame) {
+    const size_t tile = size_t(im.width) * im.height * 3;
+    std::vector<uint8_t> one;
+    for (int c = 0; c < im.cameras; ++c) {
+        uint8_t* t = frame + size_t(c) * tile;
+        const int w = cams.width(c), h = cams.height(c);
+        if (w == im.width && h == im.height) {
+            cams.copy_rgb(e, c, t);
+            continue;
+        }
+        one.resize(size_t(w) * h * 3);
+        cams.copy_rgb(e, c, one.data());
+        std::memset(t, 0, tile);
+        for (int y = 0; y < h; ++y) std::memcpy(t + size_t(y) * im.width * 3, one.data() + size_t(y) * w * 3, size_t(w) * 3);
+    }
+}
+#endif
+
 int main(int argc, char** argv) {
     try {
         forge::Config cfg = forge::Config::from_cli(argc, argv);
@@ -121,10 +145,6 @@ int main(int argc, char** argv) {
         const bool only_success = cfg.get_bool("only_success", false);
         const bool images = cfg.get_bool("images", false);
         const int image_every = cfg.get_int("image_every", 2), image_size = cfg.get_int("image_size", 64);
-        // p15o: openarm_drawer's head camera over its whole raw 16:9 image (--image_size 1280:
-        // 1280 x 720, as the real head_right), for looking at it next to real frames; the
-        // other cameras are then not their real shape (not for training)
-        [[maybe_unused]] const bool head_full = cfg.get_bool("head_full", false);  // cameras only (CRUCIBLE_HAS_FLUX)
         const float push_prob = cfg.get_float("push_prob", 0.0f), slip_prob = cfg.get_float("slip_prob", 0.0f);
         const int push_steps = cfg.get_int("push_steps", 20), slip_steps = cfg.get_int("slip_steps", 6);
         // keys of other apps in a shared config file (algo, ppo.*) are fine here
@@ -185,15 +205,16 @@ int main(int argc, char** argv) {
         std::unique_ptr<pipeline::CameraRig> vt_rig;  // a vision task's cameras
         const flux::BatchCamera* cams = nullptr;
         if (images && vt) {
-            if (head_full && (vt->name != "openarm_drawer" || image_size % 16 != 0))
-                throw std::runtime_error("--head_full: openarm_drawer, --image_size a multiple of 16");
-            // the task's camera shape (p15j: the drawer's 16:10); --head_full: 16:9
-            const int image_h = head_full ? image_size * 9 / 16 : vt->image_height(image_size);
-            if (head_full)
-                std::printf("collect_app: --head_full: camera 0 (head) is the whole raw %d x %d image; the other cameras "
-                            "are not their real shape (for looking only)\n", image_size, image_h);
-            vt_rig = vt->make_rig(env->model(), N, image_size, image_h);
-            im = forge::DemoImages{vt->cameras, image_size, image_h, image_every};
+            // each camera its real shape (p15p: the drawer's head 16:9, wrists 16:10; camera 0
+            // --image_size wide); the file keeps one size: each image top-left in a tile of the
+            // largest, the rest black
+            const pipeline::ImageSizes sz = vt->image_sizes(image_size);
+            vt_rig = vt->make_rig(env->model(), N, sz);
+            im = forge::DemoImages{vt->cameras, *std::max_element(sz.w.begin(), sz.w.end()),
+                                   *std::max_element(sz.h.begin(), sz.h.end()), image_every};
+            if (!vt->square())
+                std::printf("collect_app: camera images %s (each top-left in a %d x %d tile of the file)\n",
+                            sz.text().c_str(), im.width, im.height);
             cams = &vt_rig->camera();
         } else if (images) {
             rig = std::make_unique<PickCameraRig>(env->model(), N, image_size, FLUX_SHADER_DIR);
@@ -293,10 +314,9 @@ int main(int argc, char** argv) {
                         for (int t = 0; t < nthreads; ++t)
                             pool.emplace_back([&, t]() {
                                 std::vector<uint8_t> frame(im.frame_bytes());
-                                const size_t one = size_t(im.width) * im.height * 3;
                                 for (int e = t; e < N; e += nthreads) {
                                     if (cur[e].reward.size() % size_t(image_every) != 0) continue;
-                                    for (int c = 0; c < im.cameras; ++c) cams->copy_rgb(e, c, frame.data() + c * one);
+                                    copy_frame(*cams, e, im, frame.data());
                                     zs[size_t(e)]->add(frame.data(), frame.size());
                                     ++frames[size_t(e)];
                                 }
@@ -306,9 +326,9 @@ int main(int argc, char** argv) {
                         for (int e = 0; e < N; ++e) {
                             if (cur[e].reward.size() % size_t(image_every) != 0) continue;
                             auto& img = cur[e].images;
-                            const size_t at = img.size(), one = size_t(im.width) * im.height * 3;
+                            const size_t at = img.size();
                             img.resize(at + im.frame_bytes());
-                            for (int c = 0; c < im.cameras; ++c) cams->copy_rgb(e, c, img.data() + at + c * one);
+                            copy_frame(*cams, e, im, img.data() + at);
                         }
                     }
                     copy_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - r1).count();

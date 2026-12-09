@@ -430,7 +430,7 @@ void expect_camera(const T::Camera& c, const Frame& f, const char* what) {
 // The cameras are the real OpenArm v2's (p15j): the mounts multiplied out here from the raw
 // fixed joints of enactic/openarm_description's v2.urdf (assets/robot/openarm_v2.0/urdf/example),
 // moved into our world by the arms' base (checked on both arms' link1); the lenses' fields of
-// view from the B0495's fx and the ZED Mini's (HD720, cut to 16:10).
+// view from the B0495's fx and the ZED Mini's (HD720).
 TEST(OpenArmDrawer, RealCameraMounts) {
     auto env = make_env_cpu(drawer_opts(1));
     const RobotModel& m = env->model();
@@ -473,13 +473,15 @@ TEST(OpenArmDrawer, RealCameraMounts) {
                           urdf(0, 0, 0.033650006075352935f, 0, 0, 1.5707963267948966f);
         expect_camera(cams[s == 0 ? 1 : 3], cam, s == 0 ? "left wrist" : "right wrist");
     }
-    // lenses: vertical fields of view (the images are 16:10)
+    // lenses: vertical fields of view (p15p: each camera its real shape)
     const float deg = 57.29578f;
     EXPECT_NEAR(cams[0].fovy * deg, 52.13f, 0.02f) << "ZED Mini HD720 (fx 736), 720 px high";
     EXPECT_NEAR(cams[1].fovy * deg, 52.89f, 0.02f) << "B0495 (fy 603.024), 600 px high";
     EXPECT_NEAR(cams[3].fovy * deg, 52.89f, 0.02f);
-    EXPECT_EQ(T::kImageW * 600, T::kImageH * 960) << "the B0495's 960 x 600 is 16:10";
-    EXPECT_EQ(T::kImageW * 720, T::kImageH * 1152) << "the head image cut to 1152 x 720";
-    const float hfov_wrist = 2.0f * std::atan(std::tan(0.5f * cams[1].fovy) * T::kImageW / T::kImageH) * deg;
+    EXPECT_EQ(T::kWristW_i, 960) << "the B0495's 960 x 600";
+    EXPECT_EQ(T::kWristH_i, 600);
+    EXPECT_EQ(T::kHeadRawW_i, 1280) << "the ZED Mini's HD720, whole (p15p)";
+    EXPECT_EQ(T::kHeadRawH_i, 720);
+    const float hfov_wrist = 2.0f * std::atan(std::tan(0.5f * cams[1].fovy) * T::kWristW_i / T::kWristH_i) * deg;
     EXPECT_NEAR(hfov_wrist, 77.04f, 0.02f) << "the B0495: 2 atan(480 / 603.024)";
 }

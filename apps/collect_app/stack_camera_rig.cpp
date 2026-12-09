@@ -20,7 +20,8 @@ forge::OpenArmStackTask::Params camera_params(const forge::RobotModel& m) {
 }
 }  // namespace
 
-StackCameraRig::StackCameraRig(const forge::RobotModel& m, int num_envs, int width, int height,
+StackCameraRig::StackCameraRig(const forge::RobotModel& m, int num_envs, const std::vector<int>& width,
+                               const std::vector<int>& height,
                                const std::string& shader_dir, const std::string& cmesh, int lod, CamerasFn cams)
     : m_(m), p_(camera_params(m)), cams_(std::move(cams)), n_(num_envs), work_(m), w_(work_.view()) {
     if (!cams_)
@@ -40,7 +41,9 @@ StackCameraRig::StackCameraRig(const forge::RobotModel& m, int num_envs, int wid
     flux::BatchCameraOptions o;
     o.num_envs = num_envs;
     o.num_cams = kCameras;
-    o.width = width, o.height = height;
+    if (int(width.size()) != kCameras || int(height.size()) != kCameras)
+        throw std::runtime_error("StackCameraRig: one image size per camera");
+    o.cam_width = width, o.cam_height = height;
     o.points_per_env = 0;
     for (const auto& vb : m.visuals)
         if (vb.obs_xy >= 0) moving_.push_back(vb);  // the handover's target border
@@ -113,9 +116,9 @@ void StackCameraRig::render(const float* qpos, const float* obs, int obs_dim) {
 void StackCameraRig::set_lens(int cam, const std::vector<flux::Lens>& per_env) {
     if (cam < 0 || cam >= kCameras || int(per_env.size()) != n_) throw std::runtime_error("StackCameraRig::set_lens: bad sizes");
     if (render_fovy_.empty()) render_fovy_.assign(size_t(n_) * kCameras, 0.0f);
-    const auto& o = cam_->options();
     for (int e = 0; e < n_; ++e) {
-        const float fovy = per_env[size_t(e)].on() ? flux::lens_render_fovy(per_env[size_t(e)], o.width, o.height) : 0.0f;
+        const float fovy =
+            per_env[size_t(e)].on() ? flux::lens_render_fovy(per_env[size_t(e)], cam_->width(cam), cam_->height(cam)) : 0.0f;
         render_fovy_[size_t(e) * kCameras + cam] = fovy;
         cam_->set_lens(e, cam, per_env[size_t(e)], fovy);
     }

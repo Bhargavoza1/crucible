@@ -14,6 +14,8 @@
 //
 // Builds without flux too (collect_app headless): then make_rig is null
 // (vision_task.cpp compiled with CRUCIBLE_NO_CAMERAS).
+#include <algorithm>
+#include <array>
 #include <memory>
 #include <string>
 #include <vector>
@@ -28,6 +30,25 @@ class BatchCamera;
 #endif
 
 namespace pipeline {
+
+// Each camera's image size (p15p: cameras may differ: openarm_drawer's head 16:9, wrists 16:10).
+struct ImageSizes {
+    std::vector<int> w, h;  // per camera
+    int cams() const { return int(w.size()); }
+    size_t bytes(int c) const { return size_t(w[size_t(c)]) * size_t(h[size_t(c)]) * 3; }  // RGB8
+    size_t total() const {  // all cameras' bytes
+        size_t n = 0;
+        for (int c = 0; c < cams(); ++c) n += bytes(c);
+        return n;
+    }
+    int max_w() const { return w.empty() ? 0 : *std::max_element(w.begin(), w.end()); }
+    int max_h() const { return h.empty() ? 0 : *std::max_element(h.begin(), h.end()); }
+    size_t max_bytes() const { return size_t(max_w()) * size_t(max_h()) * 3; }  // fits any one camera's image
+    ImageSizes half() const;                            // each / 2 (the students' 2x supersampling)
+    ImageSizes of(const std::vector<int>& ids) const;   // these cameras only, in this order
+    bool operator==(const ImageSizes& o) const { return w == o.w && h == o.h; }
+    std::string text() const;                           // "256x144, 192x120, ..."
+};
 
 // The cameras of a task: draws all envs' images from the host copy of the state.
 class CameraRig {
@@ -64,13 +85,13 @@ struct VisionTask {
     // what they are, in order.
     int start_mix_dim = 0;
     std::string start_mix_names;
-    // Every camera image's shape, width : height (p15j: openarm_drawer's real cameras are
-    // 16:10; the other tasks' square). Image sizes are given by their width (the apps'
-    // --image_size); image_height() gives the height.
-    int aspect_w = 1, aspect_h = 1;
-    // The images (each width x height pixels) of num_envs envs. null in a build without
-    // cameras (CRUCIBLE_NO_CAMERAS). height must be image_height(width).
-    std::unique_ptr<CameraRig> (*make_rig)(const forge::RobotModel& m, int num_envs, int width, int height) = nullptr;
+    // Each camera's real image size (p15p; openarm_drawer: the head ZED 1280 x 720, the wrists'
+    // B0495 960 x 600); empty: square images, all the same. The apps' --image_size is camera
+    // 0's width; every camera is its real size times the same scale (image_sizes()).
+    std::vector<std::array<int, 2>> real_size;
+    // The images of num_envs envs at sizes s (image_sizes()). null in a build without cameras
+    // (CRUCIBLE_NO_CAMERAS).
+    std::unique_ptr<CameraRig> (*make_rig)(const forge::RobotModel& m, int num_envs, const ImageSizes& s) = nullptr;
 
     // collect_app: the gripper actions (--push_prob keeps them, --slip_prob opens one);
     // stream_frames: each env's frames go into its own zlib stream as they are rendered
@@ -94,11 +115,14 @@ struct VisionTask {
     bool info_needs_task = true;
 
     forge::EnvOptions env_options(int envs, uint64_t seed, forge::EnvBackend backend) const;
-    // The image height for a width: width * aspect_h / aspect_w. Throws when that is not a
-    // whole number, or (even = true: images rendered at twice the student's size and
-    // halved) when width or height is odd.
-    int image_height(int width, bool even = false) const;
-    bool square() const { return aspect_w == aspect_h; }
+    // Every camera's image size with camera 0 'width' wide (real_size scaled by width /
+    // real width 0; square tasks: width x width). Throws when a size is not a whole number, or
+    // (even = true: images rendered at twice the student's size and halved) is odd.
+    ImageSizes image_sizes(int width, bool even = false) const;
+    // The width of camera 0 that makes camera 'cam' 'w' wide (image_sizes(that)); throws when
+    // there is no whole one.
+    int width_for(int cam, int w) const;
+    bool square() const { return real_size.empty(); }
     int critic() const { return obs + 1; }  // rl_app's critic input: obs + episode time
 };
 

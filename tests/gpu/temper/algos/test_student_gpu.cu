@@ -175,7 +175,7 @@ TEST(StudentPolicy, WideImagesSeeEveryEdge) {
     const int B = 1, W = 80, H = 50;
     StudentConfig cfg{4, 1, W, 5, 32, 0, H};
     EXPECT_EQ(cfg.h(), H);
-    EXPECT_EQ(cfg.image_bytes(), size_t(W) * H * 3);
+    EXPECT_EQ(cfg.frame_bytes(), size_t(W) * H * 3);
     StudentPolicy pol(cfg, B, 5);
     std::mt19937 g(4);
     std::uniform_int_distribution<int> u(0, 255);
@@ -254,6 +254,127 @@ TEST(StudentPolicy, DrawerSizeParameters) {
     const size_t extra = 64 * 9 * 64 + 64;
     // wide: 1 extra conv, square 256: 2; the rest (LayerNorm, state, core, GRU, head) the same
     EXPECT_EQ(count(wide) - count(sq), (convs + extra + lin_wide) - (convs + 2 * extra + lin_sq));
+    // p15p: the drawer's real shapes. The head 256 x 144: one extra conv (maps 70 x 126, 34 x
+    // 62, 16 x 30, 7 x 14), last map 5 x 12. A wrist 192 x 120: one extra too (58 x 94, 28 x
+    // 46, 13 x 22, 6 x 10), last map 4 x 8 (by p15d's rule none: 11 x 20, 3.6 M weights).
+    const StudentConfig head{16, 1, 256, 16, 256, 0, 144}, wrist{16, 1, 192, 16, 256, 0, 120};
+    const size_t rest = count(sq) - (convs + 2 * extra + lin_sq);
+    EXPECT_EQ(count(head), convs + extra + size_t(5 * 12 * 64) * 256 + 256 + rest);
+    EXPECT_EQ(count(wrist), convs + extra + size_t(4 * 8 * 64) * 256 + 256 + rest);
+}
+
+namespace {
+// p15p: two cameras of different sizes, as the drawer's head and wrists
+StudentConfig two_sizes() {
+    StudentConfig c{4, 2, 64, 5, 32, 0, 36};
+    c.cam_w = {64, 48};
+    c.cam_h = {36, 40};
+    return c;
+}
+}  // namespace
+
+TEST(StudentPolicy, PerCameraSizes) {
+    const StudentConfig cfg = two_sizes();
+    const size_t b0 = size_t(64) * 36 * 3, b1 = size_t(48) * 40 * 3;
+    EXPECT_EQ(cfg.cam_bytes(0), b0);
+    EXPECT_EQ(cfg.cam_bytes(1), b1);
+    EXPECT_EQ(cfg.cam_offset(1), b0);
+    EXPECT_EQ(cfg.frame_bytes(), b0 + b1);
+    const int B = 2;
+    StudentPolicy pol(cfg, B, 5);
+    std::mt19937 g(6);
+    std::uniform_int_distribution<int> u(0, 255);
+    std::vector<uint8_t> base(size_t(B) * cfg.frame_bytes());
+    for (auto& v : base) v = uint8_t(u(g));
+    forge::DeviceBuffer<float> dst(size_t(B) * 4);
+    CUDA_CHECK(cudaMemset(dst.data(), 0, dst.size() * 4));
+    forge::DeviceBuffer<uint8_t> dimg;
+    auto run = [&](const std::vector<uint8_t>& img) {
+        dimg.upload(img);
+        const float* y = pol.forward(dst.data(), dimg.data(), nullptr, nullptr, nullptr, 1, B, nullptr);
+        std::vector<float> a(size_t(B) * 5);
+        CUDA_CHECK(cudaMemcpy(a.data(), y, a.size() * 4, cudaMemcpyDeviceToHost));
+        return a;
+    };
+    const std::vector<float> a0 = run(base);
+    // each camera's last 4 rows (env 1, the second frame): its own size, its own place
+    struct Part { const char* name; size_t at, bytes; };
+    const Part parts[2] = {{"camera 0 (64 x 36), bottom", cfg.frame_bytes() + b0 - size_t(64) * 4 * 3, size_t(64) * 4 * 3},
+                           {"camera 1 (48 x 40), bottom", 2 * cfg.frame_bytes() - size_t(48) * 4 * 3, size_t(48) * 4 * 3}};
+    for (const Part& p : parts) {
+        std::vector<uint8_t> img = base;
+        for (size_t i = 0; i < p.bytes; ++i) img[p.at + i] = uint8_t(255 - img[p.at + i]);
+        const std::vector<float> a = run(img);
+        std::printf("student 2 cameras: %s changed: env 1 action %.6f -> %.6f, env 0 %.6f -> %.6f\n", p.name, a0[5],
+                    a[5], a0[0], a[0]);
+        EXPECT_GT(std::fabs(a[5] - a0[5]), 1e-5f) << p.name << " does not reach env 1's actions";
+        EXPECT_FLOAT_EQ(a[0], a0[0]) << p.name << " leaked into env 0";
+    }
+    // the checkpoint keeps every camera's size; a uniform student of the same cameras does not load it
+    Checkpoint k;
+    pol.save(k);
+    EXPECT_EQ(k.layer_sizes["student_cams"], (std::vector<int>{64, 36, 48, 40}));
+    const StudentConfig kc = StudentPolicy::config_from(k);
+    EXPECT_TRUE(kc.same_images(cfg));
+    StudentPolicy back(kc, B, 9);
+    back.load(k);
+    dimg.upload(base);
+    const float* y = back.forward(dst.data(), dimg.data(), nullptr, nullptr, nullptr, 1, B, nullptr);
+    std::vector<float> a2(size_t(B) * 5);
+    CUDA_CHECK(cudaMemcpy(a2.data(), y, a2.size() * 4, cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < a2.size(); ++i) EXPECT_FLOAT_EQ(a2[i], a0[i]);
+    StudentPolicy uniform(StudentConfig{4, 2, 64, 5, 32, 0, 36}, 1, 1);
+    EXPECT_THROW(uniform.load(k), std::runtime_error);
+    StudentConfig bad = cfg;
+    bad.cam_w = {64};
+    EXPECT_THROW(StudentPolicy(bad, 1, 1), std::runtime_error);
+}
+
+// the label is in camera 1 only (a bright band left or right), camera 0 is noise: the
+// student must read camera 1 at its own size and place
+TEST(StudentPolicy, PerCameraLearnsFromTheSecondCamera) {
+    const StudentConfig cfg = two_sizes();
+    const int B = 64, W = 48, H = 40;
+    StudentPolicy pol(cfg, B, 5);
+    std::mt19937 g(7);
+    std::uniform_int_distribution<int> u(100, 156);
+    const size_t frame = cfg.frame_bytes(), off = cfg.cam_offset(1);
+    std::vector<uint8_t> img(size_t(B) * frame);
+    std::vector<float> label(size_t(B) * 5, 0.0f), st(size_t(B) * 4, 0.0f), mask(size_t(B), 1.0f);
+    std::vector<Tensor*> P, G;
+    pol.params(P, G);
+    Adam adam(P, G, AdamOptions{1e-3f});
+    forge::DeviceBuffer<uint8_t> dimg;
+    forge::DeviceBuffer<float> dst, dlab, dmask, dy(size_t(B) * 5), loss(1), count(1);
+    dst.upload(st);
+    dmask.upload(mask);
+    count.upload(std::vector<float>{float(B)});
+    float last = 1e9f;
+    for (int it = 0; it < 400; ++it) {
+        for (int b = 0; b < B; ++b) {
+            uint8_t* f = img.data() + size_t(b) * frame;
+            for (size_t i = 0; i < off; ++i) f[i] = uint8_t(u(g));  // camera 0: noise
+            const bool right = g() % 2 == 0;
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x) {
+                    const bool band = right ? x >= W - 10 : x < 10;
+                    const uint8_t v = band ? 240 : uint8_t(u(g));
+                    for (int c = 0; c < 3; ++c) f[off + (size_t(y) * W + x) * 3 + c] = v;
+                }
+            label[size_t(b) * 5] = right ? 0.8f : -0.8f;
+        }
+        dimg.upload(img);
+        dlab.upload(label);
+        CUDA_CHECK(cudaMemset(loss.data(), 0, 4));
+        const float* y = pol.forward(dst.data(), dimg.data(), nullptr, nullptr, nullptr, 1, B, nullptr);
+        student::masked_mse(y, dlab.data(), dmask.data(), count.data(), B, 5, dy.data(), loss.data(), nullptr);
+        pol.backward(dy.data(), nullptr);
+        adam.step(nullptr);
+        last = loss.download()[0];
+    }
+    std::printf("student 2 cameras (64 x 36, 48 x 40), the band in camera 1: loss after 400 steps %.4f (guessing "
+                "%.4f)\n", last, 0.64f / 5.0f);
+    EXPECT_LT(last, 0.02f);
 }
 
 }  // namespace

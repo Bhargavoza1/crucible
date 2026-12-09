@@ -107,7 +107,7 @@ Result run(const VisionTask& task, Policy* model, const Info& info, const RunOpt
         if (!task.square())
             throw std::runtime_error("vla_app: the VLA takes square images; " + task.name +
                                      "'s cameras are not square (p15j's real cameras)");
-        rig = task.make_rig(env->model(), N, size, size);
+        rig = task.make_rig(env->model(), N, task.image_sizes(size));
     }
     const int E = int(info.text.size());
     const size_t one = size_t(size) * size * 3, fb = one * cams;

@@ -90,14 +90,20 @@ std::string pick_place_detail(const forge::RobotModel& m, const float* p, const 
 }
 
 #ifndef CRUCIBLE_NO_CAMERAS
-int square_size(int width, int height) {
-    if (width != height) throw std::runtime_error("this task's cameras make square images");
-    return width;
+int square_size(const ImageSizes& s) {
+    for (int c = 0; c < s.cams(); ++c)
+        if (s.w[size_t(c)] != s.h[size_t(c)] || s.w[size_t(c)] != s.w[0])
+            throw std::runtime_error("this task's cameras make square images, all the same size");
+    return s.w[0];
+}
+const ImageSizes& square_checked(const ImageSizes& s) {
+    square_size(s);
+    return s;
 }
 class PickPlaceRig : public CameraRig {
 public:
-    PickPlaceRig(const forge::RobotModel& m, int n, int width, int height)
-        : rig_(m, n, square_size(width, height), FLUX_SHADER_DIR, cell_mesh()) {}
+    PickPlaceRig(const forge::RobotModel& m, int n, const ImageSizes& s)
+        : rig_(m, n, square_size(s), FLUX_SHADER_DIR, cell_mesh()) {}
     void render(const forge::Env::HostCopy& h, int obs_dim) override {
         rig_.render(h.qpos.data(), h.obs.data(), obs_dim);
     }
@@ -166,21 +172,19 @@ std::string stack_detail(const forge::RobotModel&, const float* p, const float* 
 #ifndef CRUCIBLE_NO_CAMERAS
 // The drawer's head camera lens per env (p15o): the ZED Mini's raw lens (Drawer::kHeadRaw),
 // each env's drawn around it (kHeadRawJitter; its own random stream: env e gets the same lens
-// in every run), in the image's pixels: a 16:10 image is the raw 1280 x 720 cut by kHeadCut on
-// each side; a 16:9 one (width * 9 == height * 16, for looking only: collect_app
-// --head_full) the whole raw image. CRUCIBLE_HEAD_LENS: random (default), fixed (kHeadRaw in
-// every env), pinhole (no lens: p15j's rectified view; empty result).
+// in every run), in the image's pixels: the whole raw 1280 x 720 scaled (p15p: no cut).
+// CRUCIBLE_HEAD_LENS: random (default), fixed (kHeadRaw in every env), pinhole (no lens:
+// p15j's rectified view; empty result).
 std::vector<flux::Lens> head_lenses(int n, int width, int height) {
     const char* mode_env = std::getenv("CRUCIBLE_HEAD_LENS");
     const std::string mode = mode_env && *mode_env ? mode_env : "random";
     if (mode != "random" && mode != "fixed" && mode != "pinhole")
         throw std::runtime_error("CRUCIBLE_HEAD_LENS must be random, fixed or pinhole");
     if (mode == "pinhole") return {};
-    const bool full = width * 9 == height * 16;
-    const float cut = full ? 0.0f : Drawer::kHeadCut;
-    const float s = float(width) / (Drawer::kHeadRawW - 2.0f * cut);
+    const float cut = 0.0f;
+    const float s = float(width) / Drawer::kHeadRawW;
     if (std::fabs(Drawer::kHeadRawH * s - float(height)) > 0.5f)
-        throw std::runtime_error("the drawer's head camera: images are 16:10 (or 16:9 for --head_full)");
+        throw std::runtime_error("the drawer's head camera: its image is 16:9 (the raw 1280 x 720 scaled)");
     std::vector<flux::Lens> out(static_cast<size_t>(n));
     for (int e = 0; e < n; ++e) {
         const Drawer::RawLens& b = Drawer::kHeadRaw;
@@ -207,8 +211,8 @@ StackCameraRig::CamerasFn drawer_cameras(const forge::RobotModel& m) {
 }
 class StackRig : public CameraRig {
 public:
-    StackRig(const forge::RobotModel& m, int n, int width, int height)
-        : rig_(m, n, square_size(width, height), square_size(width, height), FLUX_SHADER_DIR, cell_mesh()) {}
+    StackRig(const forge::RobotModel& m, int n, const ImageSizes& s)
+        : rig_(m, n, square_checked(s).w, s.h, FLUX_SHADER_DIR, cell_mesh()) {}
     void render(const forge::Env::HostCopy& h, int obs_dim) override { rig_.render(h.qpos.data(), h.obs.data(), obs_dim); }
     const flux::BatchCamera& camera() const override { return rig_.camera(); }
     double fk_seconds() const override { return rig_.fk_seconds; }
@@ -218,14 +222,15 @@ private:
     StackCameraRig rig_;
 };
 // openarm_drawer: its own cmesh (the cabinet, drawers and markers) and its own cameras (p15j:
-// the real robot's mounts and lenses, 16:10 images: OpenArmDrawerTask::cameras)
+// the real robot's mounts and lenses; p15p: each camera its real shape, the head 16:9 and the
+// wrists 16:10: OpenArmDrawerTask::cameras)
 class DrawerRig : public CameraRig {
 public:
     // full detail by default (p15g): the cameras see the CAD's cabinet, drawers and handles
     // and the robot's meshes as the viewer does (the real cameras will)
-    DrawerRig(const forge::RobotModel& m, int n, int width, int height)
-        : rig_(m, n, width, height, FLUX_SHADER_DIR, drawer_mesh(), camera_lod(0), drawer_cameras(m)) {
-        const std::vector<flux::Lens> lenses = head_lenses(n, width, height);
+    DrawerRig(const forge::RobotModel& m, int n, const ImageSizes& s)
+        : rig_(m, n, s.w, s.h, FLUX_SHADER_DIR, drawer_mesh(), camera_lod(0), drawer_cameras(m)) {
+        const std::vector<flux::Lens> lenses = head_lenses(n, s.w[0], s.h[0]);
         if (!lenses.empty()) rig_.set_lens(0, lenses);
     }
     void render(const forge::Env::HostCopy& h, int obs_dim) override { rig_.render(h.qpos.data(), h.obs.data(), obs_dim); }
@@ -378,8 +383,9 @@ void openarm_hold_still(float* x, int act) {
 
 #ifndef CRUCIBLE_NO_CAMERAS
 template <typename Rig>
-std::unique_ptr<CameraRig> make(const forge::RobotModel& m, int n, int width, int height) {
-    return std::make_unique<Rig>(m, n, width, height);
+std::unique_ptr<CameraRig> make(const forge::RobotModel& m, int n, const ImageSizes& s) {
+    if (s.cams() == 0) throw std::runtime_error("make_rig: no image sizes");
+    return std::make_unique<Rig>(m, n, s);
 }
 #define VISION_RIG(R) make<R>
 #else
@@ -452,7 +458,10 @@ std::vector<VisionTask> make_vision_tasks() {
         d.physics_dt = Drawer::kPhysicsDt, d.decimation = Drawer::kDecimation;  // 30 Hz (p15a)
         d.vel_begin = 0, d.vel_end = 0;  // no velocities in the state (the real robot gives positions)
         d.cameras = Drawer::kCameras, d.student_cameras = "0,1,3";
-        d.aspect_w = Drawer::kImageW, d.aspect_h = Drawer::kImageH;  // 16:10, the real cameras' (p15j)
+        // the real cameras' sizes (p15p): the head ZED 1280 x 720, the wrists 960 x 600 (the
+        // ceiling camera, for videos only: as a wrist's)
+        d.real_size = {{Drawer::kHeadRawW_i, Drawer::kHeadRawH_i}, {Drawer::kWristW_i, Drawer::kWristH_i},
+                       {Drawer::kWristW_i, Drawer::kWristH_i}, {Drawer::kWristW_i, Drawer::kWristH_i}};
         d.done_text = "red marker in drawer 1, drawer shut, hands home";
         d.done_ok = dr_done;
         d.hold_still = dr_hold_still;
@@ -487,17 +496,57 @@ forge::EnvOptions VisionTask::env_options(int envs, uint64_t seed, forge::EnvBac
     return eo;
 }
 
-int VisionTask::image_height(int width, bool even) const {
-    if (width <= 0 || (width * aspect_h) % aspect_w != 0)
-        throw std::runtime_error(fmt("%s: image width %d does not give a whole height (images are %d:%d; the width must be "
-                                     "a multiple of %d)",
-                                     name.c_str(), width, aspect_w, aspect_h, aspect_w));
-    const int h = width * aspect_h / aspect_w;
-    if (even && (width % 2 != 0 || h % 2 != 0))
-        throw std::runtime_error(fmt("%s: image %d x %d must be even both ways (it is halved for the student; width: a "
-                                     "multiple of %d)",
-                                     name.c_str(), width, h, 2 * aspect_w));
-    return h;
+ImageSizes VisionTask::image_sizes(int width, bool even) const {
+    ImageSizes out;
+    if (width <= 0) throw std::runtime_error(name + ": image width must be > 0");
+    for (int c = 0; c < cameras; ++c) {
+        int w = width, h = width;
+        if (!real_size.empty()) {
+            const int rw = real_size[size_t(c)][0], rh = real_size[size_t(c)][1], r0 = real_size[0][0];
+            if ((width * rw) % r0 != 0 || (width * rh) % r0 != 0)
+                throw std::runtime_error(fmt("%s: image width %d does not give camera %d a whole size (its real %d x %d; "
+                                             "use a multiple of 64)",
+                                             name.c_str(), width, c, rw, rh));
+            w = width * rw / r0, h = width * rh / r0;
+        }
+        if (even && (w % 2 != 0 || h % 2 != 0))
+            throw std::runtime_error(fmt("%s: camera %d's image %d x %d must be even both ways (it is halved for the "
+                                         "student; use a multiple of 64)",
+                                         name.c_str(), c, w, h));
+        out.w.push_back(w), out.h.push_back(h);
+    }
+    return out;
+}
+
+int VisionTask::width_for(int cam, int w) const {
+    if (cam < 0 || cam >= cameras) throw std::runtime_error(fmt("%s: no camera %d", name.c_str(), cam));
+    if (real_size.empty()) return w;
+    const int rw = real_size[size_t(cam)][0], r0 = real_size[0][0];
+    if ((w * r0) % rw != 0)
+        throw std::runtime_error(fmt("%s: no camera 0 width makes camera %d %d wide", name.c_str(), cam, w));
+    return w * r0 / rw;
+}
+
+ImageSizes ImageSizes::half() const {
+    ImageSizes o;
+    for (int c = 0; c < cams(); ++c) o.w.push_back(w[size_t(c)] / 2), o.h.push_back(h[size_t(c)] / 2);
+    return o;
+}
+
+ImageSizes ImageSizes::of(const std::vector<int>& ids) const {
+    ImageSizes o;
+    for (int c : ids) {
+        if (c < 0 || c >= cams()) throw std::runtime_error("ImageSizes::of: no camera " + std::to_string(c));
+        o.w.push_back(w[size_t(c)]), o.h.push_back(h[size_t(c)]);
+    }
+    return o;
+}
+
+std::string ImageSizes::text() const {
+    std::string t;
+    for (int c = 0; c < cams(); ++c)
+        t += (c ? ", " : "") + std::to_string(w[size_t(c)]) + "x" + std::to_string(h[size_t(c)]);
+    return t;
 }
 
 const VisionTask* find_vision_task(const std::string& name) {

@@ -73,7 +73,7 @@ std::unique_ptr<pipeline::CameraRig> square_rig(const forge::RobotModel& m, int 
     if (!task->square())
         throw std::runtime_error("vla_rl_app: the VLA takes square images; " + task->name +
                                  "'s cameras are not square (p15j's real cameras)");
-    return task->make_rig(m, N, size, size);
+    return task->make_rig(m, N, task->image_sizes(size));
 }
 struct Eyes {
     std::unique_ptr<pipeline::CameraRig> rig;

@@ -1,11 +1,13 @@
 #pragma once
 // CNN + GRU student policy (Phase 10: distilled from the OpenArm VLA, then RL
 // fine-tuned). Small and fast: camera images at 64 x 64 (the VLA's 128 x 128 halved), or
-// any width x height (p15j: openarm_drawer's 16:10 real-camera shape, e.g. 256 x 160).
+// any width x height (p15j), each camera its own (p15p: openarm_drawer's real shapes, the
+// head 16:9 and the wrists 16:10, e.g. 256 x 144 and 192 x 120).
 //
 //   per camera:  Conv 3->32 5x5/2, ReLU, Conv 32->64 3x3/2, ReLU, Conv 64->64 3x3/2,
-//                ReLU, [128 and up (p15d): Conv 64->64 3x3/2, ReLU, once per doubling of
-//                the shorter side: 128 once, 256 twice (256 x 160: once)], Conv 64->64
+//                ReLU, [bigger images (p15d): Conv 64->64 3x3/2, ReLU, while the map's
+//                shorter side is 12 or more (p15p): 128 once, 256 twice, 256 x 144 and
+//                192 x 120 once], Conv 64->64
 //                3x3/1, ReLU, Linear -> 256,
 //                LayerNorm (BcPolicy's)
 //   state:       Linear state_dim -> 128, ReLU
@@ -21,7 +23,9 @@
 // see all T * B frames at once; the GRU runs through the T steps (temper::Gru, BPTT
 // in backward). reset [T * B] (1 = an episode starts at that frame) zeroes the
 // memory there. Acting: T = 1, h0 = each env's memory, then last_hidden(). Images
-// go in as uint8 [T * B][cams][height][width][3]; shifts as BcPolicy (DrQ, training).
+// go in as uint8 [T * B][frame], a frame: each camera's [height][width][3] in turn (p15p: each
+// camera its own size; all the same: [cams][height][width][3]); shifts as BcPolicy (DrQ, training).
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -41,8 +45,24 @@ struct StudentConfig {
     int hidden = 256;  // GRU size
     int aux_dim = 0;   // the aux head's outputs (0: no aux head)
     int height = 0;    // image height, at least 36 (0: = size, square; p15j)
+    // p15p: each camera its own image size (cams values each; empty: size x h() for all)
+    std::vector<int> cam_w{}, cam_h{};
     int h() const { return height > 0 ? height : size; }
-    size_t image_bytes() const { return size_t(size) * h() * 3; }  // one camera's image (RGB8)
+    int w_of(int c) const { return cam_w.empty() ? size : cam_w[size_t(c)]; }
+    int h_of(int c) const { return cam_h.empty() ? h() : cam_h[size_t(c)]; }
+    size_t cam_bytes(int c) const { return size_t(w_of(c)) * h_of(c) * 3; }  // camera c's image (RGB8)
+    size_t cam_offset(int c) const {  // where camera c's image starts in a frame
+        size_t o = 0;
+        for (int k = 0; k < c; ++k) o += cam_bytes(k);
+        return o;
+    }
+    size_t frame_bytes() const { return cam_offset(cams); }  // all cameras' images of one frame
+    bool same_images(const StudentConfig& o) const {
+        if (cams != o.cams) return false;
+        for (int c = 0; c < cams; ++c)
+            if (w_of(c) != o.w_of(c) || h_of(c) != o.h_of(c)) return false;
+        return true;
+    }
 };
 
 class StudentPolicy {
@@ -77,7 +97,8 @@ public:
     // Weights to / from checkpoint arrays "student.0", ... (params() order; the aux head
     // last) and layer_sizes["student"] = {state_dim, cams, size, act_dim, hidden} (then
     // aux_dim, when there is an aux head: older checkpoints load as aux_dim 0; then the
-    // height when the images are not square (p15j): aux_dim is written then, 0 or not).
+    // height when the images are not square (p15j): aux_dim is written then, 0 or not);
+    // per-camera sizes (p15p) in layer_sizes["student_cams"] = {w0, h0, w1, h1, ...}.
     void save(Checkpoint& c);
     void load(const Checkpoint& c);
     static StudentConfig config_from(const Checkpoint& c);
@@ -88,7 +109,8 @@ private:
     std::vector<std::unique_ptr<Sequential>> enc_;
     Sequential state_, pre_, head_, aux_;
     Gru gru_;
-    Tensor img_;                  // [cams * max_tb][3 * height * width]
+    Tensor img_;                  // the encoders' inputs: camera c's [max_tb][3][h][w] at img_off_[c]
+    std::vector<size_t> img_off_;
     Tensor cat_, dcat_;           // [max_tb][cat_dim]
     Tensor gy_, dgy_, dpre_;      // GRU output and gradients [max_tb][hidden]
     Tensor denc_, dstate_;

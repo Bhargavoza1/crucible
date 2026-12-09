@@ -701,11 +701,10 @@ struct OpenArmDrawerTask {
     //      + Brown-Conrady distortion, kHeadRaw (a real ZED Mini's factory [RIGHT_CAM_HD]
     //      calibration, published in openvslam issue 143: fx 701.2, center (665.3, 343.0), k1
     //      -0.1710, k2 0.0255; Kartik's own unit differs: each env's lens is drawn around it,
-    //      kHeadRawJitter; his file SN<serial>.conf would narrow that): about 96 x 56 deg. Cut
-    //      to 1152 x 720 (64 px off each side), so all the cameras have the 16:10 shape
-    //      (kImageW : kImageH). The real robot's head image must be cut the same way before it
-    //      is scaled down. (p15j had the rectified image, fx 736: 82 x 52 deg; head_fovy(), the
-    //      pinhole the camera rig renders without a lens, CRUCIBLE_HEAD_LENS=pinhole.)
+    //      kHeadRawJitter; his file SN<serial>.conf would narrow that): about 95 x 57 deg, the
+    //      whole 16:9 image (p15p: each camera its own shape; p15j-p15o cut it to 16:10). (p15j
+    //      had the rectified image, fx 736: 82 x 52 deg; head_fovy(), the pinhole the camera rig
+    //      renders without a lens, CRUCIBLE_HEAD_LENS=pinhole.)
     // The ceiling camera is not on the real robot (it is for videos only): straight down,
     // 92 deg wide.
     struct Camera {
@@ -714,16 +713,16 @@ struct OpenArmDrawerTask {
     };
     static constexpr int kCameras = 4;
     static constexpr float kTableFront = 0.273f;  // the real table's front edge (world x, p15n; drawn: tools/drawer_to_cmesh.py)
-    static constexpr int kImageW = 16, kImageH = 10;  // every camera image's shape (width : height)
-    static constexpr float kHeadFx = 736.0f, kHeadCutH = 720.0f;     // the head image: fx, height (px)
+    // the real images (p15p): the head ZED's 1280 x 720 (16:9), the wrists' B0495 960 x 600 (16:10)
+    static constexpr int kHeadRawW_i = 1280, kHeadRawH_i = 720, kWristW_i = 960, kWristH_i = 600;
+    static constexpr float kHeadFx = 736.0f, kHeadCutH = 720.0f;     // the rectified head image: fx, height (px)
     static constexpr float kWristFy = 603.024182f, kWristH = 600.0f;  // the wrist images
     static constexpr int kHeadLens = -1;  // the ZED lens: -1 right, +1 left
-    // the head camera's raw lens (p15o), in the raw HD720 image's pixels; the rig cuts
-    // kHeadCut px off each side for the 16:10 image
+    // the head camera's raw lens (p15o), in the raw HD720 image's pixels
     struct RawLens {
         float fx, fy, cx, cy, k1, k2, k3, p1, p2;
     };
-    static constexpr float kHeadRawW = 1280.0f, kHeadRawH = 720.0f, kHeadCut = 64.0f;
+    static constexpr float kHeadRawW = 1280.0f, kHeadRawH = 720.0f;
     static constexpr RawLens kHeadRaw{701.2f, 701.2f, 665.295f, 343.014f, -0.171044f, 0.0255164f, 0.0f, 0.0f, 0.0f};
     // each env's lens: kHeadRaw +- these (uniform): focal x (1 +- f), center +- c px, k1, k2
     // (the published unit's two lenses differ by 0.3% in f, 39 / 18 px in the center, 0.003 in k1)
@@ -738,7 +737,7 @@ struct OpenArmDrawerTask {
         out[0] = Camera{head, head + Vec3{0.469472f, 0.0f, -0.882948f}, {0.882948f, 0.0f, 0.469472f}, head_fovy()};
         const float ceiling_hfov = 92.0f * 0.01745329f;
         out[2] = Camera{{0.245f, 0.0f, 0.795f}, {0.245f, 0.0f, -0.205f}, {1.0f, 0.0f, 0.0f},
-                        2.0f * std::atan(std::tan(0.5f * ceiling_hfov) * float(kImageH) / float(kImageW))};
+                        2.0f * std::atan(std::tan(0.5f * ceiling_hfov) * float(kWristH_i) / float(kWristW_i))};
         forward_kinematics(m, qpos, w);
         auto wrist = [&](int body, float side) {
             const Vec3 h = load3(w.xpos + 3 * body);

@@ -57,6 +57,10 @@ struct CameraView {
 struct BatchCameraOptions {
     int num_envs = 1, num_cams = 1;
     int width = 64, height = 64;  // pixels per image
+    // p15p: each camera its own image size (num_cams values each; empty: width x height for
+    // all). Each tile of the atlas is then the largest of them; camera c's image is its
+    // top-left width(c) x height(c).
+    std::vector<int> cam_width, cam_height;
     int points_per_env = 0, quads_per_env = 0;
     float color_height = 1.0f;    // sphere color: blue at z = 0, orange at this height (m)
     float z_near = 0.02f, z_far = 10.0f;
@@ -90,7 +94,10 @@ public:
     const uint8_t* pixels() const;
     int atlas_width() const { return tiles_per_row_ * opt_.width; }
     int atlas_height() const { return tile_rows_ * opt_.height; }
-    // One image as RGB8 (width * height * 3 bytes, row 0 = top) into out. Through its lens
+    // camera cam's image size (p15p: options' cam_width / cam_height, else width x height)
+    int width(int cam) const { return cam_w_[size_t(cam)]; }
+    int height(int cam) const { return cam_h_[size_t(cam)]; }
+    // One image as RGB8 (width(cam) * height(cam) * 3 bytes, row 0 = top) into out. Through its lens
     // when it has one (set_lens: each pixel bilinear from the pinhole render).
     void copy_rgb(int env, int cam, uint8_t* out) const;
     // A real lens for image (env, cam) (p15o, flux/lens.h; in this image's pixels): its view
@@ -103,8 +110,10 @@ public:
     // without a lens: project()). Returns false if it is behind the camera.
     bool project_lens(int env, int cam, const CameraView& view, Vec3 p, float& x, float& y) const;
     // Where a world point lands in the image of (env, cam): pixel x, y (x right, y
-    // down, pixel centers at +0.5). Returns false if it is behind the camera.
-    bool project(const CameraView& view, Vec3 p, float& x, float& y) const;
+    // down, pixel centers at +0.5). Returns false if it is behind the camera. Without cam:
+    // camera 0's size.
+    bool project(const CameraView& view, Vec3 p, float& x, float& y) const { return project(0, view, p, x, y); }
+    bool project(int cam, const CameraView& view, Vec3 p, float& x, float& y) const;
 
     const BatchCameraOptions& options() const { return opt_; }
     const char* device_name() const { return device_name_.c_str(); }
@@ -112,9 +121,10 @@ public:
 private:
     void create_targets();
     void create_render_pass();
-    Mat4 view_proj(const CameraView& v) const;
+    Mat4 view_proj(const CameraView& v, int cam) const;
 
     BatchCameraOptions opt_;
+    std::vector<int> cam_w_, cam_h_;  // per camera
     int tiles_ = 0, tiles_per_row_ = 0, tile_rows_ = 0;
     std::unique_ptr<Context> ctx_;
     std::string device_name_;

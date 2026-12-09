@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include "forge/util/cuda_check.h"
+#include "common/student_sizes.h"
 #include "forge/util/device_buffer.h"
 #include "temper/algos/student/student_policy.h"
 #include "temper/common/checkpoint.h"
@@ -37,19 +38,19 @@ using pipeline::VisionTask;
 class ChunkPolicy : public VisionPolicy {
 public:
     // task: its actions per step (VisionTask::act), cameras and hold-still action; the
-    // images: width x height (they must have the task's camera shape, p15j)
-    ChunkPolicy(const forge::RobotModel& m, int n, int width, int height, int chunk, int exec, const VisionTask& task)
+    // images: every camera's render size (task.image_sizes(); p15p)
+    ChunkPolicy(const forge::RobotModel& m, int n, const pipeline::ImageSizes& sizes, int chunk, int exec,
+                const VisionTask& task)
         : task_(task), n_(n), chunk_(chunk), exec_(exec), act_(task.act), wait_(n, 0), fresh_(n, 1),
-          plan_(size_t(n) * chunk * task.act, 0.0f), rig_(make_rig(m, n, width, height, task)) {
+          plan_(size_t(n) * chunk * task.act, 0.0f), sizes_(sizes), rig_(task.make_rig(m, n, sizes)) {
         if (exec < 1 || exec > chunk) throw std::runtime_error("exec must be 1 .. the chunk length");
     }
-    static std::unique_ptr<pipeline::CameraRig> make_rig(const forge::RobotModel& m, int n, int width, int height,
-                                                         const VisionTask& task) {
-        if (height != task.image_height(width))
-            throw std::runtime_error("this policy takes " + std::to_string(width) + " x " + std::to_string(height) +
-                                     " images; " + task.name + "'s cameras make " + std::to_string(task.aspect_w) + ":" +
-                                     std::to_string(task.aspect_h) + " images (p15j's real cameras): retrain it");
-        return task.make_rig(m, n, width, height);
+    // a VLA's or ACT's images: square, all cameras size x size
+    static pipeline::ImageSizes square_sizes(const VisionTask& task, int size) {
+        if (!task.square())
+            throw std::runtime_error("this policy takes square images; " + task.name +
+                                     "'s cameras are not square (their real shapes): use a student");
+        return task.image_sizes(size);
     }
     // k >= 0: ACT's temporal ensembling (as vla_app --ensemble): every env plans at every
     // step; its action is the weighted mean of its plans' actions for this step over the
@@ -95,6 +96,7 @@ protected:
     int n_, chunk_, exec_, act_, step_ = 0;
     std::vector<char> wait_, fresh_;  // waiting for the next decision; starts an episode at it
     std::vector<float> plan_;
+    pipeline::ImageSizes sizes_;  // every camera's render size
     float ensemble_ = -1.0f;
 
 private:
@@ -131,7 +133,9 @@ public:
     // the task's state (obs 0 .. VisionTask::state - 1) and actions (VisionTask::act per step)
     StudentPolicy(const forge::RobotModel& m, int n, const temper::Checkpoint& k, const temper::StudentConfig& sc,
                   std::vector<int> cams, int exec, std::string path, const VisionTask& task)
-        : ChunkPolicy(m, n, 2 * sc.size, 2 * sc.h(), sc.act_dim / task.act, exec, task), state_(task.state),
+        : ChunkPolicy(m, n, task.image_sizes(pipeline::render_width_for(task, sc, cams, path), true),
+                      sc.act_dim / task.act, exec, task),
+          state_(task.state),
           obs_dim_(task.obs),
           cfg_(sc),
           cams_(std::move(cams)), path_(std::move(path)), pol_(sc, n, 1), mean_(k.array("state_mean")),
@@ -140,9 +144,8 @@ public:
             throw std::runtime_error(path_ + ": the student's state or action size does not fit its task");
         pol_.load(k);
         CUDA_CHECK(cudaStreamCreate(&stream_));
-        const size_t sone = sc.image_bytes();
-        full_.resize(sone * 4);
-        simg_.resize(size_t(n) * cams_.size() * sone);
+        full_.resize(sizes_.max_bytes());
+        simg_.resize(size_t(n) * sc.frame_bytes());
         st_.resize(size_t(n) * state_);
         out_.resize(size_t(n) * sc.act_dim);
         dimg_.resize(simg_.size());
@@ -155,7 +158,7 @@ public:
         std::string c;
         for (int k : cams_) c += (c.empty() ? "" : ",") + std::to_string(k);
         return "student " + path_ + " (CNN + GRU " + std::to_string(cfg_.hidden) + ", cameras " + c + " at " +
-               std::to_string(cfg_.size) + "x" + std::to_string(cfg_.h()) + ", chunk " + std::to_string(chunk_) +
+               pipeline::student_images(cfg_).text() + ", chunk " + std::to_string(chunk_) +
                ", runs " + std::to_string(exec_) + " of each)";
     }
 
@@ -163,11 +166,13 @@ protected:
     void plan(const forge::Env::HostCopy& h, const std::vector<char>& new_episode,
               const std::vector<char>& decide) override {
         const int C = int(cams_.size());
-        const size_t sone = cfg_.image_bytes();
+        const size_t frame = cfg_.frame_bytes();
         for (int e = 0; e < n_; ++e)
-            for (int j = 0; j < C; ++j) {
-                cams().copy_rgb(e, cams_[j], full_.data());
-                pipeline::halve(full_.data(), 2 * cfg_.size, 2 * cfg_.h(), simg_.data() + (size_t(e) * C + j) * sone);
+            for (int j = 0; j < C; ++j) {  // each camera's image in turn (p15p: each its own size)
+                const int k = cams_[size_t(j)];
+                cams().copy_rgb(e, k, full_.data());
+                pipeline::halve(full_.data(), sizes_.w[size_t(k)], sizes_.h[size_t(k)],
+                                simg_.data() + size_t(e) * frame + cfg_.cam_offset(j));
             }
         for (int e = 0; e < n_; ++e)
             for (int j = 0; j < state_; ++j)
@@ -211,7 +216,7 @@ class TemperVlaPolicy : public ChunkPolicy {
 public:
     TemperVlaPolicy(const forge::RobotModel& m, int n, const temper::Checkpoint& c, const temper::VlaConfig& k,
                     int exec, std::string path, const VisionTask& task, bool zero_noise, int flow_steps)
-        : ChunkPolicy(m, n, k.size, k.size, k.chunk, exec, task), net_(c, n), path_(std::move(path)), obs_dim_(task.obs),
+        : ChunkPolicy(m, n, square_sizes(task, k.size), k.chunk, exec, task), net_(c, n), path_(std::move(path)), obs_dim_(task.obs),
           zero_noise_(zero_noise), steps_(flow_steps > 0 ? flow_steps : k.flow_steps) {
         for (int cam : net_.cameras())
             if (cam < 0 || cam >= task.cameras) throw std::runtime_error(path_ + ": a camera id the task does not have");
@@ -281,7 +286,7 @@ class TemperActPolicy : public ChunkPolicy {
 public:
     TemperActPolicy(const forge::RobotModel& m, int n, const temper::Checkpoint& c, const temper::ActConfig& k,
                     int exec, std::string path, const VisionTask& task)
-        : ChunkPolicy(m, n, k.size, k.size, k.chunk, exec, task), net_(c, n, false), path_(std::move(path)),
+        : ChunkPolicy(m, n, square_sizes(task, k.size), k.chunk, exec, task), net_(c, n, false), path_(std::move(path)),
           obs_dim_(task.obs) {
         for (int cam : net_.cameras())
             if (cam < 0 || cam >= task.cameras) throw std::runtime_error(path_ + ": a camera id the task does not have");
@@ -363,7 +368,7 @@ class VlaPolicy : public ChunkPolicy {
 public:
     VlaPolicy(const forge::RobotModel& m, int n, std::unique_ptr<vla::Model> model, std::vector<int> cams,
               std::vector<float> text, int exec, std::string path, const VisionTask& task, bool zero_noise)
-        : ChunkPolicy(m, n, model->size, model->size, model->chunk, exec, task), model_(std::move(model)),
+        : ChunkPolicy(m, n, square_sizes(task, model->size), model->chunk, exec, task), model_(std::move(model)),
           cams_(std::move(cams)),
           path_(std::move(path)), obs_dim_(task.obs), zero_noise_(zero_noise) {
         if (model_->cams != int(cams_.size()) || model_->text_dim != int(text.size()))
