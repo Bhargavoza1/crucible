@@ -350,7 +350,11 @@ struct OpenArmDrawerTask {
         // further away the stretched arm's tilted hand rests a finger on the bar 5.5 mm above it;
         // the 10 mm bar is still between the pads; aiming lower does not get it down)
         float bar_z = 0.008f;
-        float grasp_z_min = 0.017f, pick_shift = 0.022f;           // the TCP's lowest grasp height (the pads clear the table)
+        // the TCP's lowest grasp height (p15x: 14 mm, was 17: higher, the pads closed above the
+        // round marker's middle and squeezed it out of the grip while lifting: 9 of 64 envs
+        // closed, lost it and closed again, up to 80 gripper switches in an episode of the IK
+        // data; at 14 mm 1 of 64. 12 mm: also 1, but the pads touch the table more)
+        float grasp_z_min = 0.014f, pick_shift = 0.022f;
         // over the marker (within pick_preshape_xy) the right hand closes its fingers to pick_open
         // before the grasp (p15m: from the real full opening, 0.785, closing pushed the round
         // marker away: 5 grasps in one episode; the pick was made with 0.5)

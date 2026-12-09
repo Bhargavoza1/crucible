@@ -412,6 +412,39 @@ TEST(OpenArmDrawer, GrippersDoNotFlicker) {
     EXPECT_LE(worst_r, 6);
 }
 
+// p15x: the right hand picks the red marker on the first try: the pads close around its
+// middle and it stays in the grip while lifted. Before (the TCP's grasp height 17 mm) the
+// pads squeezed the round marker out from above in 9 of 64 envs (close, lose it, open,
+// close again: the gripper flickered in the IK data); now 1 of 64.
+TEST(OpenArmDrawer, PickHoldsFirstTry) {
+    const int N = 64;
+    auto env = make_env_cpu(drawer_opts(N, 7));
+    const T::Params p = T::make_params(env->model());
+    std::vector<float> a(size_t(N) * A), prev(N, -1.0f);
+    std::vector<int> sw(N, 0), ended(N, 0), lifted(N, 0);
+    Env::HostCopy h;
+    const int nq = env->model().nq;
+    for (int t = 0; t < 10 * T::kControlHz; ++t) {  // 10 s: the pick and the carry
+        env->expert_actions(a.data());
+        for (int e = 0; e < N; ++e) {
+            const float g = a[size_t(e) * A + T::act_off(1) + T::kArm];
+            if (!ended[e] && t > 0 && ((g > 0.0f) != (prev[e] > 0.0f))) ++sw[e];
+            prev[e] = g;
+        }
+        env->step(a.data());
+        env->download(h);
+        for (int e = 0; e < N; ++e) {
+            if (h.terminated[e] || h.truncated[e]) ended[e] = 1;
+            if (!ended[e] && h.qpos[size_t(e) * nq + p.marker_q[T::kTarget] + 2] > 0.10f) lifted[e] = 1;
+        }
+    }
+    int retry = 0, up = 0;
+    for (int e = 0; e < N; ++e) retry += sw[e] > 2, up += lifted[e];
+    std::printf("openarm_drawer pick: %d / %d envs needed a second grasp; the marker lifted 10 cm in %d\n", retry, N, up);
+    EXPECT_LE(retry, 4);
+    EXPECT_EQ(up, N);
+}
+
 // The hands collide as their meshes (p14l, p14m): 3 boxes on each finger's blade (the tip
 // keeps its pad spheres), 3 on each hand housing, none drawn; the middle of a finger (5 cm
 // below its joint) is inside one of its boxes.
