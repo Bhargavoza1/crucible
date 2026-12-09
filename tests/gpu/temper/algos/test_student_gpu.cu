@@ -107,32 +107,36 @@ TEST(StudentPolicy, LearnsAColorItSawAtTheStart) {
     EXPECT_LT(last, 0.01f) << "remembers the first frame's color through the GRU";
 }
 
-// p15j: images wider than high (openarm_drawer's real cameras, 16:10). The encoder sees the
-// whole width: a white dot in the right-most 15 columns or the left-most 15 (both outside
-// a centered square of the image's height) is told apart. The height is saved in the
-// checkpoint (a square student's sizes are written as before).
-TEST(StudentPolicy, WideImages) {
-    const int B = 64, W = 80, H = 50;
-    StudentConfig cfg{4, 1, W, 5, 32, 0, H};
-    EXPECT_EQ(cfg.h(), H);
-    EXPECT_EQ(cfg.image_bytes(), size_t(W) * H * 3);
-    StudentPolicy pol(cfg, B, 5);
+// p15j / p15l: images wider than high (openarm_drawer's real cameras, 16:10).
+// 1. Every pixel reaches the actions: on an untrained student, changing only the left-most,
+//    right-most, top or bottom 8 pixel lines changes the output (a width / height mix-up in
+//    the image layout or the convolutions' sizes would cut off a side or read out of place).
+// 2. It learns from both edges: a bright band in the left-most or the right-most 12 columns
+//    (outside a centered square of the image's height) gives +-0.8. The same task on a
+//    square image is the control: the wide one must learn as well as it.
+// 3. The checkpoint keeps the height (a square student's sizes are written as before).
+namespace {
+// one forward of B images, the first action number of each
+std::vector<float> first_actions(StudentPolicy& pol, const std::vector<uint8_t>& img, int B, int act) {
+    forge::DeviceBuffer<uint8_t> dimg;
+    forge::DeviceBuffer<float> dst(size_t(B) * 4);
+    CUDA_CHECK(cudaMemset(dst.data(), 0, dst.size() * 4));
+    dimg.upload(img);
+    const float* y = pol.forward(dst.data(), dimg.data(), nullptr, nullptr, nullptr, 1, B, nullptr);
+    std::vector<float> a(size_t(B) * act);
+    std::vector<float> out(static_cast<size_t>(B));
+    CUDA_CHECK(cudaMemcpy(a.data(), y, a.size() * 4, cudaMemcpyDeviceToHost));
+    for (int b = 0; b < B; ++b) out[size_t(b)] = a[size_t(b) * act];
+    return out;
+}
+// 400 Adam steps on the band task (W x H images, batch 64); returns the last loss
+float band_task(int W, int H) {
+    const int B = 64;
+    StudentPolicy pol(StudentConfig{4, 1, W, 5, 32, 0, H}, B, 5);
     std::mt19937 g(3);
-    std::uniform_int_distribution<int> u(100, 156), col(0, 14), row(0, H - 1);
+    std::uniform_int_distribution<int> u(100, 156);
     std::vector<uint8_t> img(size_t(B) * W * H * 3);
     std::vector<float> label(size_t(B) * 5, 0.0f), st(size_t(B) * 4, 0.0f), mask(size_t(B), 1.0f);
-    auto fill = [&]() {
-        for (int b = 0; b < B; ++b) {
-            uint8_t* p = img.data() + size_t(b) * W * H * 3;
-            for (int k = 0; k < W * H; ++k) p[3 * k] = p[3 * k + 1] = p[3 * k + 2] = uint8_t(u(g));
-            const bool right = g() % 2 == 0;
-            const int x0 = right ? W - 15 + col(g) % 13 : col(g) % 13, y0 = row(g) % (H - 2);
-            for (int y = y0; y < y0 + 3; ++y)
-                for (int x = x0; x < x0 + 3; ++x)
-                    for (int c = 0; c < 3; ++c) p[(size_t(y) * W + x) * 3 + c] = 255;
-            label[size_t(b) * 5] = right ? 0.8f : -0.8f;
-        }
-    };
     std::vector<Tensor*> P, G;
     pol.params(P, G);
     Adam adam(P, G, AdamOptions{1e-3f});
@@ -143,7 +147,17 @@ TEST(StudentPolicy, WideImages) {
     count.upload(std::vector<float>{float(B)});
     float last = 1e9f;
     for (int it = 0; it < 400; ++it) {
-        fill();
+        for (int b = 0; b < B; ++b) {
+            uint8_t* p = img.data() + size_t(b) * W * H * 3;
+            const bool right = g() % 2 == 0;
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x) {
+                    const bool band = right ? x >= W - 12 : x < 12;
+                    const uint8_t v = band ? 240 : uint8_t(u(g));
+                    for (int c = 0; c < 3; ++c) p[(size_t(y) * W + x) * 3 + c] = v;
+                }
+            label[size_t(b) * 5] = right ? 0.8f : -0.8f;
+        }
         dimg.upload(img);
         dlab.upload(label);
         CUDA_CHECK(cudaMemset(loss.data(), 0, 4));
@@ -153,10 +167,53 @@ TEST(StudentPolicy, WideImages) {
         adam.step(nullptr);
         last = loss.download()[0];
     }
-    std::printf("student wide images (80 x 50): left / right dot, loss after 400 steps %.4f (guessing: %.4f)\n", last,
-                0.64f / 5.0f);
-    EXPECT_LT(last, 0.02f) << "sees both edges of a wide image";
+    return last;
+}
+}  // namespace
 
+TEST(StudentPolicy, WideImagesSeeEveryEdge) {
+    const int B = 1, W = 80, H = 50;
+    StudentConfig cfg{4, 1, W, 5, 32, 0, H};
+    EXPECT_EQ(cfg.h(), H);
+    EXPECT_EQ(cfg.image_bytes(), size_t(W) * H * 3);
+    StudentPolicy pol(cfg, B, 5);
+    std::mt19937 g(4);
+    std::uniform_int_distribution<int> u(0, 255);
+    std::vector<uint8_t> base(size_t(W) * H * 3);
+    for (auto& v : base) v = uint8_t(u(g));
+    const float a0 = first_actions(pol, base, B, 5)[0];
+    struct Edge { const char* name; int x0, x1, y0, y1; };
+    const Edge edges[4] = {{"left", 0, 8, 0, H}, {"right", W - 8, W, 0, H}, {"top", 0, W, 0, 8}, {"bottom", 0, W, H - 8, H}};
+    for (const Edge& ed : edges) {
+        std::vector<uint8_t> img = base;
+        for (int y = ed.y0; y < ed.y1; ++y)
+            for (int x = ed.x0; x < ed.x1; ++x)
+                for (int c = 0; c < 3; ++c) img[(size_t(y) * W + x) * 3 + c] = uint8_t(255 - img[(size_t(y) * W + x) * 3 + c]);
+        const float a = first_actions(pol, img, B, 5)[0];
+        std::printf("student 80 x 50: the %s 8 lines changed: action %.6f -> %.6f\n", ed.name, a0, a);
+        EXPECT_GT(std::fabs(a - a0), 1e-5f) << "the " << ed.name << " edge does not reach the actions";
+    }
+}
+
+TEST(StudentPolicy, WideImagesLearnBothSides) {
+    const float wide = band_task(80, 50), square = band_task(50, 50);
+    std::printf("student band task (left / right 12 columns), loss after 400 steps: 80 x 50 %.4f, 50 x 50 %.4f "
+                "(guessing: %.4f)\n", wide, square, 0.64f / 5.0f);
+    EXPECT_LT(square, 0.02f) << "the control (square) did not learn: the task, not the shape";
+    EXPECT_LT(wide, 0.02f) << "the wide student did not learn what the square one did";
+}
+
+TEST(StudentPolicy, WideImagesCheckpoint) {
+    const int B = 4, W = 80, H = 50;
+    StudentPolicy pol(StudentConfig{4, 1, W, 5, 32, 0, H}, B, 5);
+    std::mt19937 g(5);
+    std::uniform_int_distribution<int> u(0, 255);
+    std::vector<uint8_t> img(size_t(B) * W * H * 3);
+    for (auto& v : img) v = uint8_t(u(g));
+    forge::DeviceBuffer<uint8_t> dimg;
+    forge::DeviceBuffer<float> dst(size_t(B) * 4);
+    CUDA_CHECK(cudaMemset(dst.data(), 0, dst.size() * 4));
+    dimg.upload(img);
     // the checkpoint keeps the height; loading gives the same actions
     Checkpoint k;
     pol.save(k);
