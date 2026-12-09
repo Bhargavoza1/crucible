@@ -304,13 +304,16 @@ std::string ho_detail(const forge::RobotModel&, const float* p, const float* fo)
 // obs (p15c, openarm_drawer.h): TCPs at kObsHand (left) and + 6 (right), openings at + 5 and
 // + 11; the target (red) marker (xyz, then quat w x y z), the other (blue) one; drawer 1's
 // and drawer 2's opening. The student's state: the real robot's 16 numbers (obs 0-15).
-// World: drawer 1's floor top at z 0.11, the cabinet over x 0.53-0.70, y 0.02-0.22.
+// World: drawer 1's floor top at z 0.11; the cabinet's front at Params::cab (p15n: x 0.585,
+// y 0.10), 0.17 deep, 0.20 wide.
 constexpr int kDrTcpL = Drawer::kObsHand, kDrTcpR = Drawer::kObsHand + 6, kDrOpenR = Drawer::kObsHand + 11,
               kDrTarget = Drawer::kObsMarker, kDrOther = Drawer::kObsMarker + 7, kDrD1 = Drawer::kObsDrawer,
               kDrD2 = Drawer::kObsDrawer + 1;
 
 bool dr_in(const float* m) {  // a marker in drawer 1 (open or shut), from its center
-    return m[2] > 0.10f && m[2] < 0.16f && m[0] > 0.38f && m[0] < 0.72f && m[1] > 0.02f && m[1] < 0.22f;
+    static const Drawer::Params dp;  // the cabinet's place (its default)
+    const float x0 = dp.cab[0] - dp.open_max - 0.02f, x1 = dp.cab[0] + 0.19f, y0 = dp.cab[1] - 0.10f, y1 = dp.cab[1] + 0.10f;
+    return m[2] > 0.10f && m[2] < 0.16f && m[0] > x0 && m[0] < x1 && m[1] > y0 && m[1] < y1;
 }
 bool dr_held(const float* o) {  // the right hand holds the target up
     const float* m = o + kDrTarget;

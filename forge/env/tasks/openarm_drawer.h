@@ -23,7 +23,12 @@
 //
 // The cabinet (the CAD model: 200 x 170 x 210 mm, handles 47 mm out of the drawer fronts;
 // drawn from its STL parts, nothing left out: tools/drawer_to_cmesh.py makes
-// openarm_drawer.cmesh) stands with its front face at x = 0.53, centered at y = 0.12. It
+// openarm_drawer.cmesh) stands with its front face at x = 0.585, centered at y = 0.10 (p15n:
+// where Kartik Rana's is: fitted to its corners and handles in his head camera's frame, the
+// camera checked on his recordings' gripper positions; x 0.57-0.60 by the fit's table height;
+// before: x 0.53, y 0.12, 4-7 cm too near, and his wrist cameras saw its front where ours saw
+// its side). The table's front edge is at x = 0.273 (kTableFront: fitted the same way; the
+// physics' table is still the whole z = 0 plane, nothing reaches behind the edge). It
 // is a body on a slide joint held to +-0.1 mm (solver contacts need a body that can
 // move); each drawer is its child on a slide joint along -x (opening toward the robot, 0
 // to 13 cm, dry friction 4 N, damping 5 N s/m). Collision: boxes cut to the CAD sizes (the cabinet's walls,
@@ -235,7 +240,7 @@ struct OpenArmDrawerTask {
         float home_tcp[kSides][3] = {};  // the TCP at the start posture (arm frame)
         float turn0 = 0.0f;
         // the scene
-        float cab[3] = {0.53f, 0.12f, 0.0f};  // the cabinet frame's origin (world): front face, middle, table
+        float cab[3] = {0.585f, 0.10f, 0.0f};  // the cabinet frame's origin (world): front face, middle, table (p15n)
         float open_max = 0.13f;     // drawer travel
         float open_goal = 0.12f;    // the expert opens drawer 1 this far
         float open_ok = 0.10f;      // stage 1, and the right hand may place from here
@@ -304,6 +309,10 @@ struct OpenArmDrawerTask {
         // below bar_open - bar_held)
         float bar_open = 0.12f, bar_hold_hi = 0.13f, bar_tol = 0.012f, bar_held = 0.025f;
         float exp_xy = 0.006f, exp_turn = 0.08f, exp_z = 0.005f;
+        // the left hand closes on the bar within this height of its middle (p15n: with the cabinet
+        // further away the stretched arm's tilted hand rests a finger on the bar 5.5 mm above it;
+        // the 10 mm bar is still between the pads; aiming lower does not get it down)
+        float bar_z = 0.008f;
         float grasp_z_min = 0.017f, pick_shift = 0.022f;           // the TCP's lowest grasp height (the pads clear the table)
         // over the marker (within pick_preshape_xy) the right hand closes its fingers to pick_open
         // before the grasp (p15m: from the real full opening, 0.785, closing pushed the round
@@ -704,6 +713,7 @@ struct OpenArmDrawerTask {
         float fovy;  // rad, vertical
     };
     static constexpr int kCameras = 4;
+    static constexpr float kTableFront = 0.273f;  // the real table's front edge (world x, p15n; drawn: tools/drawer_to_cmesh.py)
     static constexpr int kImageW = 16, kImageH = 10;  // every camera image's shape (width : height)
     static constexpr float kHeadFx = 736.0f, kHeadCutH = 720.0f;     // the head image: fx, height (px)
     static constexpr float kWristFy = 603.024182f, kWristH = 600.0f;  // the wrist images
@@ -1439,7 +1449,7 @@ struct OpenArmDrawerTask {
             goal = past ? n.h : Vec3{n.h.x - d, n.h.y + (g.y - n.hm.y), n.h.z + (g.z - n.hm.z)};
             turn_goal = n.plan_turn;
             speed = p.expert_pull_speed;
-        } else if (dxy < p.exp_xy && dturn < p.exp_turn && fabsf(dz) < p.exp_z) {
+        } else if (dxy < p.exp_xy && dturn < p.exp_turn && fabsf(dz) < p.bar_z) {
             goal = n.h, grip = 1.0f;  // around the bar: close
         } else if ((dxy < p.exp_xy && dturn < p.exp_turn) || (dz < p.handle_hover - 0.01f && dxy < 2.0f * p.exp_xy)) {
             goal = g, sz = 2.0f * p.expert_land_speed;  // over it, turned: down

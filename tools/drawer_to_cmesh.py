@@ -13,6 +13,14 @@ the body 95 mm (white or black), the cap 40 mm, 19 mm thick (blue or red), long 
 LOD 1 (camera images): the cabinet and drawers as their bounding boxes per part, the
 markers with 8 sides.
 
+The scene (p15n: Kartik Rana's real setup, from his recordings' camera frames): the cell's
+table and its frame are left out (his robot stands at an office table, not in the OpenArm
+cell); kept: the robot's body pillar. His table: white, 1 cm dark edge at the front, the
+front at x = 0.273 (forge OpenArmDrawerTask::kTableFront), to x 1.6 and y +-1.0, 3 cm thick.
+Colours as his: the cabinet black, the drawer fronts dark gray, the handles green; the target
+marker black with a black cap and a red ring where the cap starts; the other silver with a
+blue cap; the gripper fingers white (their pads stay black).
+
   conda activate crucible-tools
   python tools/drawer_to_cmesh.py --stl_dir ~/Downloads/drawer_stl \
       --out assets/robots/openarm/openarm_drawer.cmesh
@@ -29,11 +37,19 @@ from cmesh import write_cmesh
 HERE = os.path.dirname(os.path.abspath(__file__))
 CELL = os.path.join(HERE, "..", "assets", "robots", "openarm", "openarm_cell.cmesh")
 
-CABINET = (0.88, 0.88, 0.86)
-FRONT = (0.07, 0.07, 0.08)   # the drawers: black
-HANDLE = (0.10, 0.62, 0.22)  # their handles: green
-MARKER = {"marker_blue": ((0.95, 0.95, 0.93), (0.10, 0.30, 0.90)),
-          "marker_red": ((0.06, 0.06, 0.07), (0.85, 0.10, 0.10))}
+CABINET = (0.08, 0.08, 0.09)  # black (p15n: as Kartik's; before light gray)
+FRONT = (0.22, 0.23, 0.24)    # the drawer fronts: dark gray
+HANDLE = (0.15, 0.70, 0.30)   # their handles: green
+# marker: body, ring (where the cap starts, 4 mm; None: none), cap
+MARKER = {"marker_blue": ((0.80, 0.82, 0.84), None, (0.10, 0.20, 0.65)),     # silver, blue cap
+          "marker_red": ((0.06, 0.06, 0.07), (0.80, 0.12, 0.12), (0.06, 0.06, 0.07))}  # black, red ring, black cap
+TABLE_FRONT = 0.273           # forge OpenArmDrawerTask::kTableFront
+TABLE = (0.92, 0.92, 0.91)
+TABLE_EDGE = (0.15, 0.15, 0.16)
+PILLAR = (63, 63, 63)         # the cell link's robot body pillar (its colour in openarm_cell.cmesh)
+# the fingers: white plastic, black pads (as the real v2 gripper; openarm_cell.cmesh has the body
+# mid gray (127) and its trim light gray (165); the pads (62) stay)
+FINGER_FROM, FINGER_TO = ((127, 127, 127), (165, 165, 165)), (235, 235, 233)
 
 
 def read_stl(path):
@@ -137,12 +153,38 @@ def main():
         "drawer2": (join(colored(part[2], FRONT), colored(part[3], HANDLE)),
                     join(lod1_box(part[2], FRONT), lod1_box(part[3], HANDLE))),
     }
-    for name, (body, cap) in MARKER.items():
+    for name, (body, ring, cap) in MARKER.items():
         lod = []
         for sides in (24, 8):
-            lod.append(join(colored(cylinder(-0.0675, 0.0275, 0.009, sides), body),
-                            colored(cylinder(0.0275, 0.0675, 0.0095, sides), cap)))
+            c0 = 0.0275 + (0.004 if ring else 0.0)
+            parts = [colored(cylinder(-0.0675, 0.0275, 0.009, sides), body)]
+            if ring:
+                parts.append(colored(cylinder(0.0275, c0, 0.0096, sides), ring))
+            parts.append(colored(cylinder(c0, 0.0675, 0.0095, sides), cap))
+            lod.append(join(*parts))
         links[name] = tuple(lod)
+
+    # the scene (p15n): the cell link keeps only the robot's body pillar; Kartik's table
+    table = join(colored(box_tris(np.array([TABLE_FRONT + 0.01, -1.0, -0.03]), np.array([1.6, 1.0, 0.0])), TABLE),
+                 colored(box_tris(np.array([TABLE_FRONT, -1.0, -0.03]), np.array([TABLE_FRONT + 0.01, 1.0, 0.0])),
+                         TABLE_EDGE))
+    ci = list(names).index("openarm_cell")
+    cell_lods = []
+    for lod in (0, 1):
+        tri, col = cell[lod][ci]
+        keep = (col == np.array(PILLAR, dtype=col.dtype)).all(1)
+        if not keep.any():
+            raise SystemExit(f"{a.cell}: no body pillar (colour {PILLAR}) in the cell link")
+        cell_lods.append(join((tri[keep], col[keep]), table))
+    cell[0][ci], cell[1][ci] = cell_lods[0], cell_lods[1]
+    for i, n in enumerate(names):  # the fingers' grays -> white (p15n)
+        if n.endswith("_finger"):
+            for lod in (0, 1):
+                tri, col = cell[lod][i]
+                col = col.copy()
+                for c in FINGER_FROM:
+                    col[(col == np.array(c, dtype=col.dtype)).all(1)] = FINGER_TO
+                cell[lod][i] = (tri, col)
 
     all_names = list(names) + list(links)
     per_link = [[cell[0][i], cell[1][i]] for i in range(len(names))]
