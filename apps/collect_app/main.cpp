@@ -347,7 +347,9 @@ int main(int argc, char** argv) {
             }
             step();
             env->download(h);
+#ifdef CRUCIBLE_HAS_FLUX
             if (vt_rig) vt_rig->note_step(h);  // p15q: a new look per episode
+#endif
             // Episodes that ended this step: compress their images on all cores at
             // once (all envs often end together), then write them in env order.
             std::vector<int> done;
