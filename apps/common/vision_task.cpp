@@ -164,6 +164,39 @@ std::string stack_detail(const forge::RobotModel&, const float* p, const float* 
 }
 
 #ifndef CRUCIBLE_NO_CAMERAS
+// The drawer's head camera lens per env (p15o): the ZED Mini's raw lens (Drawer::kHeadRaw),
+// each env's drawn around it (kHeadRawJitter; its own random stream: env e gets the same lens
+// in every run), in the image's pixels: a 16:10 image is the raw 1280 x 720 cut by kHeadCut on
+// each side; a 16:9 one (width * 9 == height * 16, for looking only: collect_app
+// --head_full) the whole raw image. CRUCIBLE_HEAD_LENS: random (default), fixed (kHeadRaw in
+// every env), pinhole (no lens: p15j's rectified view; empty result).
+std::vector<flux::Lens> head_lenses(int n, int width, int height) {
+    const char* mode_env = std::getenv("CRUCIBLE_HEAD_LENS");
+    const std::string mode = mode_env && *mode_env ? mode_env : "random";
+    if (mode != "random" && mode != "fixed" && mode != "pinhole")
+        throw std::runtime_error("CRUCIBLE_HEAD_LENS must be random, fixed or pinhole");
+    if (mode == "pinhole") return {};
+    const bool full = width * 9 == height * 16;
+    const float cut = full ? 0.0f : Drawer::kHeadCut;
+    const float s = float(width) / (Drawer::kHeadRawW - 2.0f * cut);
+    if (std::fabs(Drawer::kHeadRawH * s - float(height)) > 0.5f)
+        throw std::runtime_error("the drawer's head camera: images are 16:10 (or 16:9 for --head_full)");
+    std::vector<flux::Lens> out(static_cast<size_t>(n));
+    for (int e = 0; e < n; ++e) {
+        const Drawer::RawLens& b = Drawer::kHeadRaw;
+        const Drawer::RawLensJitter& j = Drawer::kHeadRawJitter;
+        forge::Rng rng(0x4c454e53ull, uint64_t(e), 0);  // "LENS"
+        const bool jit = mode == "random";
+        const float df = jit ? rng.uniform(-j.f, j.f) : 0.0f, dcx = jit ? rng.uniform(-j.c, j.c) : 0.0f,
+                    dcy = jit ? rng.uniform(-j.c, j.c) : 0.0f, dk1 = jit ? rng.uniform(-j.k1, j.k1) : 0.0f,
+                    dk2 = jit ? rng.uniform(-j.k2, j.k2) : 0.0f;
+        flux::Lens& L = out[size_t(e)];
+        L.fx = b.fx * (1.0f + df) * s, L.fy = b.fy * (1.0f + df) * s;
+        L.cx = (b.cx + dcx - cut) * s, L.cy = (b.cy + dcy) * s;
+        L.k1 = b.k1 + dk1, L.k2 = b.k2 + dk2, L.k3 = b.k3, L.p1 = b.p1, L.p2 = b.p2;
+    }
+    return out;
+}
 StackCameraRig::CamerasFn drawer_cameras(const forge::RobotModel& m) {
     const Drawer::Params p = Drawer::make_params(m);
     return [p](const forge::ModelView& mv, const float* q, forge::DynamicsWork& w, flux::CameraView* out) {
@@ -191,7 +224,10 @@ public:
     // full detail by default (p15g): the cameras see the CAD's cabinet, drawers and handles
     // and the robot's meshes as the viewer does (the real cameras will)
     DrawerRig(const forge::RobotModel& m, int n, int width, int height)
-        : rig_(m, n, width, height, FLUX_SHADER_DIR, drawer_mesh(), camera_lod(0), drawer_cameras(m)) {}
+        : rig_(m, n, width, height, FLUX_SHADER_DIR, drawer_mesh(), camera_lod(0), drawer_cameras(m)) {
+        const std::vector<flux::Lens> lenses = head_lenses(n, width, height);
+        if (!lenses.empty()) rig_.set_lens(0, lenses);
+    }
     void render(const forge::Env::HostCopy& h, int obs_dim) override { rig_.render(h.qpos.data(), h.obs.data(), obs_dim); }
     const flux::BatchCamera& camera() const override { return rig_.camera(); }
     double fk_seconds() const override { return rig_.fk_seconds; }

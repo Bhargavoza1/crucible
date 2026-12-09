@@ -74,6 +74,10 @@ void StackCameraRig::render(const float* qpos, const float* obs, int obs_dim) {
     for (int e = 0; e < n_; ++e) {
         const float* q = qpos + size_t(e) * m_.nq;
         cams_(mv, q, w_, &views_[size_t(e) * kCameras]);  // runs forward kinematics
+        if (!render_fovy_.empty())
+            for (int c = 0; c < kCameras; ++c)
+                if (render_fovy_[size_t(e) * kCameras + c] > 0.0f)
+                    views_[size_t(e) * kCameras + c].fovy = render_fovy_[size_t(e) * kCameras + c];
         for (size_t k = 0; k < nl; ++k) {
             const int b = mesh_bodies_[k];
             const forge::Mat3 R = forge::quat_to_mat3(forge::load_quat(w_.xquat + 4 * b));
@@ -104,4 +108,15 @@ void StackCameraRig::render(const float* qpos, const float* obs, int obs_dim) {
     cam_->render(nullptr, nullptr, nullptr, nullptr, quads_.data(), views_.data(), poses_.data());
     fk_seconds += std::chrono::duration<double>(t1 - t0).count();
     draw_seconds += std::chrono::duration<double>(Clock::now() - t1).count();
+}
+
+void StackCameraRig::set_lens(int cam, const std::vector<flux::Lens>& per_env) {
+    if (cam < 0 || cam >= kCameras || int(per_env.size()) != n_) throw std::runtime_error("StackCameraRig::set_lens: bad sizes");
+    if (render_fovy_.empty()) render_fovy_.assign(size_t(n_) * kCameras, 0.0f);
+    const auto& o = cam_->options();
+    for (int e = 0; e < n_; ++e) {
+        const float fovy = per_env[size_t(e)].on() ? flux::lens_render_fovy(per_env[size_t(e)], o.width, o.height) : 0.0f;
+        render_fovy_[size_t(e) * kCameras + cam] = fovy;
+        cam_->set_lens(e, cam, per_env[size_t(e)], fovy);
+    }
 }

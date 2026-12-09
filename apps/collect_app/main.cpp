@@ -36,7 +36,7 @@
 // executed actions are what ran. With --only_success only the recovered episodes are
 // kept. Prints how many episodes were pushed or slipped and how many of them succeeded.
 // Options: the env keys (task, num_envs, seed, physics_dt, decimation, solver,
-// backend), episodes, out, noise, only_success, images, image_every, image_size,
+// backend), episodes, out, noise, only_success, images, image_every, image_size, head_full (p15o),
 // push_prob, push_steps, slip_prob, slip_steps.
 #include <algorithm>
 #include <chrono>
@@ -121,6 +121,10 @@ int main(int argc, char** argv) {
         const bool only_success = cfg.get_bool("only_success", false);
         const bool images = cfg.get_bool("images", false);
         const int image_every = cfg.get_int("image_every", 2), image_size = cfg.get_int("image_size", 64);
+        // p15o: openarm_drawer's head camera over its whole raw 16:9 image (--image_size 1280:
+        // 1280 x 720, as the real head_right), for looking at it next to real frames; the
+        // other cameras are then not their real shape (not for training)
+        [[maybe_unused]] const bool head_full = cfg.get_bool("head_full", false);  // cameras only (CRUCIBLE_HAS_FLUX)
         const float push_prob = cfg.get_float("push_prob", 0.0f), slip_prob = cfg.get_float("slip_prob", 0.0f);
         const int push_steps = cfg.get_int("push_steps", 20), slip_steps = cfg.get_int("slip_steps", 6);
         // keys of other apps in a shared config file (algo, ppo.*) are fine here
@@ -181,7 +185,13 @@ int main(int argc, char** argv) {
         std::unique_ptr<pipeline::CameraRig> vt_rig;  // a vision task's cameras
         const flux::BatchCamera* cams = nullptr;
         if (images && vt) {
-            const int image_h = vt->image_height(image_size);  // the task's camera shape (p15j: the drawer's 16:10)
+            if (head_full && (vt->name != "openarm_drawer" || image_size % 16 != 0))
+                throw std::runtime_error("--head_full: openarm_drawer, --image_size a multiple of 16");
+            // the task's camera shape (p15j: the drawer's 16:10); --head_full: 16:9
+            const int image_h = head_full ? image_size * 9 / 16 : vt->image_height(image_size);
+            if (head_full)
+                std::printf("collect_app: --head_full: camera 0 (head) is the whole raw %d x %d image; the other cameras "
+                            "are not their real shape (for looking only)\n", image_size, image_h);
             vt_rig = vt->make_rig(env->model(), N, image_size, image_h);
             im = forge::DemoImages{vt->cameras, image_size, image_h, image_every};
             cams = &vt_rig->camera();

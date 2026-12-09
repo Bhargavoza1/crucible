@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "flux/camera.h"
+#include "flux/lens.h"
 #include "flux/memory.h"
 #include "flux/pipeline/quad_pipeline.h"
 #include "flux/robot_mesh.h"
@@ -89,8 +90,18 @@ public:
     const uint8_t* pixels() const;
     int atlas_width() const { return tiles_per_row_ * opt_.width; }
     int atlas_height() const { return tile_rows_ * opt_.height; }
-    // One image as RGB8 (width * height * 3 bytes, row 0 = top) into out.
+    // One image as RGB8 (width * height * 3 bytes, row 0 = top) into out. Through its lens
+    // when it has one (set_lens: each pixel bilinear from the pinhole render).
     void copy_rgb(int env, int cam, uint8_t* out) const;
+    // A real lens for image (env, cam) (p15o, flux/lens.h; in this image's pixels): its view
+    // must then be rendered with field of view render_fovy (lens_render_fovy: a pinhole
+    // render that covers the lens image), and copy_rgb bends it through the lens. A lens
+    // with fx = 0 removes it.
+    void set_lens(int env, int cam, const Lens& lens, float render_fovy);
+    const Lens& lens(int env, int cam) const { return lens_[size_t(env * opt_.num_cams + cam)]; }
+    // Where a world point lands in image (env, cam) through its lens (the view as rendered;
+    // without a lens: project()). Returns false if it is behind the camera.
+    bool project_lens(int env, int cam, const CameraView& view, Vec3 p, float& x, float& y) const;
     // Where a world point lands in the image of (env, cam): pixel x, y (x right, y
     // down, pixel centers at +0.5). Returns false if it is behind the camera.
     bool project(const CameraView& view, Vec3 p, float& x, float& y) const;
@@ -117,6 +128,8 @@ private:
     std::unique_ptr<MeshDrawer> mesh_;
     HostBuffer point_buf_, quad_buf_, static_buf_, readback_;
     uint32_t static_count_ = 0;
+    std::vector<Lens> lens_;                // per image (env * num_cams + cam)
+    std::vector<std::vector<float>> lens_map_;  // per image: lens_map (empty: no lens)
     VkCommandPool pool_ = VK_NULL_HANDLE;
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;

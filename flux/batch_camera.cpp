@@ -289,6 +289,31 @@ void BatchCamera::render(const float* px, const float* py, const float* pz, cons
 
 const uint8_t* BatchCamera::pixels() const { return static_cast<const uint8_t*>(readback_.mapped); }
 
+void BatchCamera::set_lens(int env, int cam, const Lens& lens, float render_fovy) {
+    if (env < 0 || env >= opt_.num_envs || cam < 0 || cam >= opt_.num_cams)
+        throw std::out_of_range("BatchCamera::set_lens: no such image");
+    if (lens.on() && (opt_.width < 2 || opt_.height < 2)) throw std::invalid_argument("BatchCamera::set_lens: image too small");
+    const size_t t = size_t(env * opt_.num_cams + cam);
+    if (lens_.empty()) lens_.resize(size_t(tiles_)), lens_map_.resize(size_t(tiles_));
+    lens_[t] = lens;
+    lens_map_[t] = lens.on() ? lens_map(lens, opt_.width, opt_.height, render_fovy) : std::vector<float>();
+}
+
+bool BatchCamera::project_lens(int env, int cam, const CameraView& v, Vec3 p, float& x, float& y) const {
+    const size_t t = size_t(env * opt_.num_cams + cam);
+    if (lens_.empty() || !lens_[t].on()) return project(v, p, x, y);
+    const Vec3 f = forge::normalize(v.target - v.eye);
+    const Vec3 r = forge::normalize(forge::cross(f, v.up));  // image right
+    const Vec3 d = forge::cross(r, f);                         // image up
+    const Vec3 q = p - v.eye;
+    const float z = forge::dot(q, f);
+    if (z <= 0.0f) return false;
+    float xd, yd;
+    lens_distort(lens_[t], forge::dot(q, r) / z, -forge::dot(q, d) / z, xd, yd);
+    x = lens_[t].cx + lens_[t].fx * xd, y = lens_[t].cy + lens_[t].fy * yd;
+    return true;
+}
+
 void BatchCamera::copy_rgb(int env, int cam, uint8_t* out) const {
     if (env < 0 || env >= opt_.num_envs || cam < 0 || cam >= opt_.num_cams)
         throw std::out_of_range("BatchCamera::copy_rgb: no such image");
@@ -296,6 +321,28 @@ void BatchCamera::copy_rgb(int env, int cam, uint8_t* out) const {
     const int tx = (t % tiles_per_row_) * opt_.width, ty = (t / tiles_per_row_) * opt_.height;
     const uint8_t* src = pixels();
     const size_t stride = size_t(atlas_width()) * 4;
+    if (!lens_map_.empty() && !lens_map_[size_t(t)].empty()) {  // through the lens: bilinear from the render
+        const float* m = lens_map_[size_t(t)].data();
+        const int W = opt_.width, H = opt_.height;
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x, m += 2) {
+                const float sx = std::fmin(std::fmax(m[0] - 0.5f, 0.0f), float(W - 1));
+                const float sy = std::fmin(std::fmax(m[1] - 0.5f, 0.0f), float(H - 1));
+                const int x0 = std::min(int(sx), W - 2), y0 = std::min(int(sy), H - 2);  // W, H >= 2
+                const float ax = sx - float(x0), ay = sy - float(y0);
+                const uint8_t* p00 = src + size_t(ty + y0) * stride + size_t(tx + x0) * 4;
+                const uint8_t* p10 = p00 + 4;
+                const uint8_t* p01 = p00 + stride;
+                const uint8_t* p11 = p01 + 4;
+                uint8_t* o = out + (size_t(y) * W + x) * 3;
+                for (int c = 0; c < 3; ++c) {
+                    const float top = float(p00[c]) + ax * (float(p10[c]) - float(p00[c]));
+                    const float bot = float(p01[c]) + ax * (float(p11[c]) - float(p01[c]));
+                    o[c] = uint8_t(std::lround(top + ay * (bot - top)));
+                }
+            }
+        return;
+    }
     for (int y = 0; y < opt_.height; ++y) {
         const uint8_t* row = src + size_t(ty + y) * stride + size_t(tx) * 4;
         for (int x = 0; x < opt_.width; ++x) {

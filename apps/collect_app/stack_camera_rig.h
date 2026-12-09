@@ -31,6 +31,9 @@ public:
     // handover's target border)
     void render(const float* qpos, const float* obs = nullptr, int obs_dim = 0);
     const flux::BatchCamera& camera() const { return *cam_; }
+    // A real lens per env for camera cam (p15o, flux/lens.h, in this rig's image pixels):
+    // that camera is then rendered as a pinhole wide enough for its lens and bent through it.
+    void set_lens(int cam, const std::vector<flux::Lens>& per_env);
     static constexpr int kCameras = forge::OpenArmStackTask::kCameras;
     // Seconds spent in render() so far: forward kinematics + quads (host), and the Vulkan
     // draw + copy of the atlas to the host. For timing only (rl_app --timing).
@@ -50,4 +53,5 @@ private:
     int quads_per_env_ = 0;
     std::vector<flux::Quad> quads_;
     std::vector<flux::CameraView> views_;
+    std::vector<float> render_fovy_;  // per image (env * kCameras + cam): > 0: the lens's pinhole render
 };

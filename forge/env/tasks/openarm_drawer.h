@@ -686,11 +686,17 @@ struct OpenArmDrawerTask {
     // Lenses (pinhole, no distortion):
     //   wrist: B0495 (openarm_description assets/sensor/b0495/config/cam_param): 960 x 600,
     //      fx = fy = 603.024, center (480, 300): 77.0 x 52.9 deg.
-    //   head: ZED Mini at HD720 (1280 x 720), rectified, fx = fy = 736 (Stereolabs' typical
-    //      value for HD720; each camera's own is in its calibration file SN<serial>.conf,
-    //      [RIGHT_CAM_HD]): 82 x 52 deg. Cut to 1152 x 720 (64 px off each side), so all
-    //      the cameras have the 16:10 shape (kImageW : kImageH): 76.1 x 52.1 deg. The real
-    //      robot's head image must be cut the same way before it is scaled down.
+    //   head (p15o): ZED Mini at HD720 (1280 x 720), the RAW image of the right lens (OpenArm's
+    //      setup reads the ZED as a plain video device, /dev/camera_head_stereo: no ZED SDK, no
+    //      rectification; Kartik Rana's head_right frames show its barrel distortion): pinhole
+    //      + Brown-Conrady distortion, kHeadRaw (a real ZED Mini's factory [RIGHT_CAM_HD]
+    //      calibration, published in openvslam issue 143: fx 701.2, center (665.3, 343.0), k1
+    //      -0.1710, k2 0.0255; Kartik's own unit differs: each env's lens is drawn around it,
+    //      kHeadRawJitter; his file SN<serial>.conf would narrow that): about 96 x 56 deg. Cut
+    //      to 1152 x 720 (64 px off each side), so all the cameras have the 16:10 shape
+    //      (kImageW : kImageH). The real robot's head image must be cut the same way before it
+    //      is scaled down. (p15j had the rectified image, fx 736: 82 x 52 deg; head_fovy(), the
+    //      pinhole the camera rig renders without a lens, CRUCIBLE_HEAD_LENS=pinhole.)
     // The ceiling camera is not on the real robot (it is for videos only): straight down,
     // 92 deg wide.
     struct Camera {
@@ -702,6 +708,19 @@ struct OpenArmDrawerTask {
     static constexpr float kHeadFx = 736.0f, kHeadCutH = 720.0f;     // the head image: fx, height (px)
     static constexpr float kWristFy = 603.024182f, kWristH = 600.0f;  // the wrist images
     static constexpr int kHeadLens = -1;  // the ZED lens: -1 right, +1 left
+    // the head camera's raw lens (p15o), in the raw HD720 image's pixels; the rig cuts
+    // kHeadCut px off each side for the 16:10 image
+    struct RawLens {
+        float fx, fy, cx, cy, k1, k2, k3, p1, p2;
+    };
+    static constexpr float kHeadRawW = 1280.0f, kHeadRawH = 720.0f, kHeadCut = 64.0f;
+    static constexpr RawLens kHeadRaw{701.2f, 701.2f, 665.295f, 343.014f, -0.171044f, 0.0255164f, 0.0f, 0.0f, 0.0f};
+    // each env's lens: kHeadRaw +- these (uniform): focal x (1 +- f), center +- c px, k1, k2
+    // (the published unit's two lenses differ by 0.3% in f, 39 / 18 px in the center, 0.003 in k1)
+    struct RawLensJitter {
+        float f, c, k1, k2;
+    };
+    static constexpr RawLensJitter kHeadRawJitter{0.04f, 25.0f, 0.02f, 0.01f};
     static float head_fovy() { return 2.0f * std::atan(0.5f * kHeadCutH / kHeadFx); }
     static float wrist_fovy() { return 2.0f * std::atan(0.5f * kWristH / kWristFy); }
     static void cameras(const Params& p, const ModelView& m, const float* qpos, DynamicsWork& w, Camera* out) {
