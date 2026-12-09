@@ -119,7 +119,7 @@ void compute_invweight0(const RobotModel& m, std::vector<float>& bw, std::vector
     }
 }
 
-ConstraintModel::ConstraintModel(const RobotModel& m, const ConstraintOptions& o) : opt(o), nbody(m.nbody()), nv(m.nv) {
+ConstraintModel::ConstraintModel(const RobotModel& m, const ConstraintOptions& o) : opt(o), nbody(m.nbody()), nv(m.nv), nq(m.nq) {
     for (int b = 0; b < m.nbody(); ++b) {
         const int t = m.jtype[b];
         if ((t == kJointRevolute || t == kJointPrismatic) && m.joint_limited[b]) {

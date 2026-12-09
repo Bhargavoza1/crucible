@@ -338,14 +338,18 @@ std::string ho_detail(const forge::RobotModel&, const float* p, const float* fo)
 // + 11; the target (red) marker (xyz, then quat w x y z), the other (blue) one; drawer 1's
 // and drawer 2's opening. The student's state: the real robot's 16 numbers (obs 0-15).
 // World: drawer 1's floor top at z 0.11; the cabinet's front at Params::cab (p15n: x 0.585,
-// y 0.10), 0.17 deep, 0.20 wide.
+// y 0.10; p15s: moved up to +-3 cm, turned up to +-5 degrees per episode), 0.17 deep, 0.20 wide.
 constexpr int kDrTcpL = Drawer::kObsHand, kDrTcpR = Drawer::kObsHand + 6, kDrOpenR = Drawer::kObsHand + 11,
               kDrTarget = Drawer::kObsMarker, kDrOther = Drawer::kObsMarker + 7, kDrD1 = Drawer::kObsDrawer,
               kDrD2 = Drawer::kObsDrawer + 1;
 
 bool dr_in(const float* m) {  // a marker in drawer 1 (open or shut), from its center
     static const Drawer::Params dp;  // the cabinet's place (its default)
-    const float x0 = dp.cab[0] - dp.open_max - 0.02f, x1 = dp.cab[0] + 0.19f, y0 = dp.cab[1] - 0.10f, y1 = dp.cab[1] + 0.10f;
+    // p15s: the cabinet moves up to cab_shift and turns up to cab_turn per episode (the obs
+    // does not have its place): the box grows by that (+ 2 cm for the turn: 0.17 * sin 5 deg)
+    const float g = dp.cab_shift + 0.02f;
+    const float x0 = dp.cab[0] - dp.open_max - 0.02f - g, x1 = dp.cab[0] + 0.19f + g, y0 = dp.cab[1] - 0.10f - g,
+                y1 = dp.cab[1] + 0.10f + g;
     return m[2] > 0.10f && m[2] < 0.16f && m[0] > x0 && m[0] < x1 && m[1] > y0 && m[1] < y1;
 }
 bool dr_held(const float* o) {  // the right hand holds the target up

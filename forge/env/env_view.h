@@ -43,6 +43,7 @@ struct EnvView {
     float* rand_kp = nullptr;          // [num_envs] PD gain factors
     float* rand_kv = nullptr;
     float* rand_strength = nullptr;    // [num_envs] motor strength
+    float* rand_limit_shift = nullptr; // [num_envs * model.nq] joint limits moved (ConstraintView::limit_shift)
 
     FORGE_HD float* qpos(int e) const { return state.qpos + size_t(e) * model.nq; }
     FORGE_HD float* qvel(int e) const { return state.qvel + size_t(e) * model.nv; }

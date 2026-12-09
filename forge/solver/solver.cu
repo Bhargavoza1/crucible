@@ -242,6 +242,7 @@ __global__ void warp_constrained_kernel(ModelView m, ConstraintView c, ActuatorV
     const EnvRandom rnd = cb.random_at(e);  // domain randomization (same as forward_dynamics_constrained)
     ConstraintView ce = c;
     if (rnd.friction >= 0.0f) ce.friction = rnd.friction;
+    ce.limit_shift = rnd.limit_shift;
     if (lane == 0) {
         forward_kinematics(m, qpos, w);
         body_inertias(m, w);
@@ -447,6 +448,8 @@ ConstraintBatchDevice::ConstraintBatchDevice(const ConstraintModel& c, int nu, i
     rand_kp.upload(std::vector<float>(N, 1.0f));
     rand_kv.upload(std::vector<float>(N, 1.0f));
     rand_strength.upload(std::vector<float>(N, 1.0f));
+    nq_ = c.nq;
+    rand_limit_shift.upload(std::vector<float>(N * size_t(c.nq), 0.0f));
 }
 
 ConstraintBatchView ConstraintBatchDevice::view() {
@@ -482,6 +485,8 @@ ConstraintBatchView ConstraintBatchDevice::view() {
     b.rand_kp = rand_kp.data();
     b.rand_kv = rand_kv.data();
     b.rand_strength = rand_strength.data();
+    b.nq = nq_;
+    b.rand_limit_shift = rand_limit_shift.data();
     return b;
 }
 

@@ -1065,7 +1065,7 @@ FORGE_HD int limit_rows(const ConstraintView& c, int nv, const float* qpos, cons
         ++r;
     }
     for (int l = 0; l < c.nlimit; ++l) {
-        const float q = qpos[c.limit_qadr[l]];
+        const float q = qpos[c.limit_qadr[l]] - (c.limit_shift ? c.limit_shift[c.limit_qadr[l]] : 0.0f);
         for (int side = -1; side <= 1; side += 2) {
             const float dist = side < 0 ? q - c.limit_lower[l] : c.limit_upper[l] - q;
             if (!(dist < 0.0f) || r >= c.max_rows) continue;

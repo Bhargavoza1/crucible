@@ -242,6 +242,7 @@ private:
     v.rand_kp = cbatch_.rand_kp.data();
     v.rand_kv = cbatch_.rand_kv.data();
     v.rand_strength = cbatch_.rand_strength.data();
+    v.rand_limit_shift = cbatch_.rand_limit_shift.data();
         return v;
     }
     PhysicsViews physics() {

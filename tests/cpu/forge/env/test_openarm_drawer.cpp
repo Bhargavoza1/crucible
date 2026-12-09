@@ -64,7 +64,7 @@ TEST(OpenArmDrawer, ShapesAndStart) {
     auto env = make_env_cpu(drawer_opts(N));
     EXPECT_EQ(env->obs_dim(), 96);
     EXPECT_EQ(env->act_dim(), 16);
-    EXPECT_EQ(env->model().nq, 18 + 1 + 2 + 14) << "arms, cabinet, 2 drawers, 2 free markers";
+    EXPECT_EQ(env->model().nq, 18 + 3 + 2 + 14) << "arms, cabinet (x, y, turn), 2 drawers, 2 free markers";
     const T::Params p = T::make_params(env->model());
     Env::HostCopy h;
     env->download(h);
@@ -172,7 +172,8 @@ TEST(OpenArmDrawer, RealStartPose) {
 }
 
 // Hands still for 2 s: the markers stay where they are, the drawers stay closed, the
-// cabinet does not move (its joint holds it within 0.1 mm).
+// cabinet does not move from its episode's place (p15s: its joints hold it within 0.1 mm;
+// the turn: within 0.5 mrad, 0.1 mm at its back).
 TEST(OpenArmDrawer, SceneAtRest) {
     const int N = 16;
     auto env = make_env_cpu(drawer_opts(N));
@@ -190,7 +191,9 @@ TEST(OpenArmDrawer, SceneAtRest) {
         for (int k = 0; k < T::kMarkers; ++k)
             for (int i = 0; i < 3; ++i) worst_m = std::fmax(worst_m, std::fabs(q[p.marker_q[k] + i] - q0[p.marker_q[k] + i]));
         for (int d = 0; d < T::kDrawers; ++d) worst_d = std::fmax(worst_d, std::fabs(q[p.drawer_q[d]]));
-        worst_c = std::fmax(worst_c, std::fabs(q[p.cab_q]));
+        worst_c = std::fmax(worst_c, std::fabs(q[p.cab_qx] - q0[p.cab_qx]));
+        worst_c = std::fmax(worst_c, std::fabs(q[p.cab_qy] - q0[p.cab_qy]));
+        worst_c = std::fmax(worst_c, 0.17f * std::fabs(q[p.cab_qr] - q0[p.cab_qr]));
     }
     std::printf("openarm_drawer at rest: marker moved %.4f m, drawer %.4f m, cabinet %.5f m\n", worst_m, worst_d, worst_c);
     EXPECT_LT(worst_m, 0.003f);
@@ -270,6 +273,54 @@ TEST(OpenArmDrawer, ExpertDoesTask) {
         std::printf(" %s %.2f", names[k].c_str(), m[k] * T::kMaxEpisodeSteps * N / std::max(1, done_all));
     std::printf("; return %.2f\n", ret / std::max(1, done));
     EXPECT_GE(done, N * 85 / 100);
+}
+
+// p15s: each episode places the cabinet anew (+-3 cm in x and y, +-5 degrees), the envs
+// differ, and the cabinet stays at its place while the expert pulls drawer 1 open (its
+// joints' limits are moved per env: without that they would pull it back to the middle).
+TEST(OpenArmDrawer, CabinetPlacedPerEpisode) {
+    const int N = 32;
+    auto env = make_env_cpu(drawer_opts(N));
+    const T::Params p = T::make_params(env->model());
+    const int nq = env->model().nq;
+    Env::HostCopy h0, h;
+    env->download(h0);
+    float min_x = 1, max_x = -1, min_y = 1, max_y = -1, min_t = 1, max_t = -1;
+    for (int e = 0; e < N; ++e) {
+        const float* q = h0.qpos.data() + size_t(e) * nq;
+        EXPECT_LE(std::fabs(q[p.cab_qx]), p.cab_shift + 1e-6f);
+        EXPECT_LE(std::fabs(q[p.cab_qy]), p.cab_shift + 1e-6f);
+        EXPECT_LE(std::fabs(q[p.cab_qr]), p.cab_turn + 1e-6f);
+        min_x = std::fmin(min_x, q[p.cab_qx]), max_x = std::fmax(max_x, q[p.cab_qx]);
+        min_y = std::fmin(min_y, q[p.cab_qy]), max_y = std::fmax(max_y, q[p.cab_qy]);
+        min_t = std::fmin(min_t, q[p.cab_qr]), max_t = std::fmax(max_t, q[p.cab_qr]);
+    }
+    EXPECT_GT(max_x - min_x, p.cab_shift) << "32 draws from +-3 cm spread over more than 3 cm";
+    EXPECT_GT(max_y - min_y, p.cab_shift);
+    EXPECT_GT(max_t - min_t, p.cab_turn);
+    std::vector<float> a(size_t(N) * A);
+    std::vector<float> most(size_t(N), 0.0f);
+    float worst = 0.0f;
+    for (int t = 0; t < at50(300); ++t) {  // 6 s: the left hand opens drawer 1 (ExpertOpensDrawer)
+        env->expert_actions(a.data());
+        env->step(a.data());
+        env->download(h);
+        for (int e = 0; e < N; ++e) {
+            const float* q0 = h0.qpos.data() + size_t(e) * nq;
+            const float* q = h.qpos.data() + size_t(e) * nq;
+            worst = std::fmax(worst, std::fabs(q[p.cab_qx] - q0[p.cab_qx]));
+            worst = std::fmax(worst, std::fabs(q[p.cab_qy] - q0[p.cab_qy]));
+            worst = std::fmax(worst, 0.17f * std::fabs(q[p.cab_qr] - q0[p.cab_qr]));
+            most[size_t(e)] = std::fmax(most[size_t(e)], q[p.drawer_q[0]]);
+        }
+    }
+    int opened = 0;
+    for (int e = 0; e < N; ++e) opened += most[size_t(e)] >= p.exp_reopen;
+    std::printf("openarm_drawer cabinet: x %.3f..%.3f, y %.3f..%.3f m, turn %.3f..%.3f rad; moved at most %.5f m "
+                "while drawer 1 opened (%d / %d open)\n",
+                min_x, max_x, min_y, max_y, min_t, max_t, worst, opened, N);
+    EXPECT_LT(worst, 0.0003f);
+    EXPECT_GE(opened, N * 9 / 10);
 }
 
 // CRUCIBLE_ROBOT_NOISE for one env's making (Params read it then)

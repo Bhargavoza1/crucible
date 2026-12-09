@@ -23,6 +23,7 @@ struct EnvRandom {
     float friction = -1.0f;            // >= 0: this env's contact friction instead of the model's
     const float* body_scale = nullptr; // [nbody] mass factor per body (mass and inertia; com unchanged)
     float kp = 1.0f, kv = 1.0f, strength = 1.0f;  // PD gain factors, motor strength
+    const float* limit_shift = nullptr;  // [nq] the joint limits moved by this (ConstraintView::limit_shift)
 };
 
 // tau and ctrl may be null (zero). Leaves the state unchanged; fills qacc and cw.
@@ -33,6 +34,7 @@ FORGE_HD int forward_dynamics_constrained(const ModelView& m, const ConstraintVi
     const int nv = m.nv;
     ConstraintView c = c_model;
     if (rnd.friction >= 0.0f) c.friction = rnd.friction;
+    c.limit_shift = rnd.limit_shift;
     forward_kinematics(m, qpos, w);
     body_inertias(m, w);
     if (rnd.body_scale)

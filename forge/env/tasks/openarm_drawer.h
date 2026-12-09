@@ -27,10 +27,14 @@
 // where Kartik Rana's is: fitted to its corners and handles in his head camera's frame, the
 // camera checked on his recordings' gripper positions; x 0.57-0.60 by the fit's table height;
 // before: x 0.53, y 0.12, 4-7 cm too near, and his wrist cameras saw its front where ours saw
-// its side). The table's front edge is at x = 0.273 (kTableFront: fitted the same way; the
+// its side). p15s: with randomize, each episode moves it (its frame's origin, the front face's
+// middle on the table) by up to +-3 cm in x and y and turns it by up to +-5 degrees about the
+// vertical there (cab_shift, cab_turn: the real cabinet is put down by hand; the range is an
+// assumption, not measured). The table's front edge is at x = 0.273 (kTableFront: fitted the same way; the
 // physics' table is still the whole z = 0 plane, nothing reaches behind the edge). It
-// is a body on a slide joint held to +-0.1 mm (solver contacts need a body that can
-// move); each drawer is its child on a slide joint along -x (opening toward the robot, 0
+// is a body on three joints (slide x, slide y, hinge z), each held to its episode's value
+// within +-0.1 mm (+-0.5 mrad) by its limits, moved per env (EnvView::rand_limit_shift;
+// solver contacts need a body that can move); each drawer is its child on a slide joint along -x (opening toward the robot, 0
 // to 13 cm, dry friction 4 N, damping 5 N s/m). Collision: boxes cut to the CAD sizes (the cabinet's walls,
 // bottom, shelf and top; each drawer's front, floor, walls and its D-shaped handle: the
 // grip bar and both legs). The cabinet and drawers touch the arms, the pads and the
@@ -261,7 +265,7 @@ struct OpenArmDrawerTask {
         float start[kSides][kJoints] = {};  // the start posture (arm frame: the right's mirrored, sgn), fingers
         float home_turn[kSides] = {};        // the hand's turn there (arm frame)
         int hand = 0, hand_r = 0;
-        int cab_body = 0, cab_q = 0;
+        int cab_body = 0, cab_qx = 0, cab_qy = 0, cab_qr = 0;  // p15s: slide x, slide y, hinge z
         int drawer_body[kDrawers] = {}, drawer_q[kDrawers] = {}, drawer_d[kDrawers] = {};
         int marker_body[kMarkers] = {}, marker_q[kMarkers] = {}, marker_d[kMarkers] = {};
         float tcp[3] = {-0.00143f, 0.0f, -0.1635f};
@@ -269,6 +273,7 @@ struct OpenArmDrawerTask {
         float turn0 = 0.0f;
         // the scene
         float cab[3] = {0.585f, 0.10f, 0.0f};  // the cabinet frame's origin (world): front face, middle, table (p15n)
+        float cab_shift = 0.03f, cab_turn = 0.0872665f;  // p15s, randomize: +- this in x and y (m), turned +- (rad)
         float open_max = 0.13f;     // drawer travel
         float open_goal = 0.12f;    // the expert opens drawer 1 this far
         float open_ok = 0.10f;      // stage 1, and the right hand may place from here
@@ -396,14 +401,15 @@ struct OpenArmDrawerTask {
             if (b < 0) throw std::runtime_error("openarm_drawer: needs " + s + "joint1-7 and finger_joint1-2");
         return j;
     }
-    // A body on a slide joint (axis in the parent frame), uniform box inertia; returns it.
+    // A body on a slide (or, hinge: a hinge) joint (axis in the parent frame), uniform box
+    // inertia; returns it.
     static int add_slide_body(RobotModel& m, const std::string& name, int parent, Vec3 axis, Vec3 pos, float mass,
-                              Vec3 half, float lo, float hi) {
+                              Vec3 half, float lo, float hi, bool hinge = false) {
         const int b = m.nbody();
         m.body_name.push_back(name);
-        m.joint_name.push_back(name + "_slide");
+        m.joint_name.push_back(name + (hinge ? "_hinge" : "_slide"));
         m.parent.push_back(parent);
-        m.jtype.push_back(kJointPrismatic);
+        m.jtype.push_back(hinge ? kJointRevolute : kJointPrismatic);
         m.qadr.push_back(m.nq);
         m.dadr.push_back(m.nv);
         m.dof_body.push_back(b);
@@ -533,9 +539,14 @@ struct OpenArmDrawerTask {
             m.boxes.push_back(bx);
         }
         const Params p0{};
-        // the cabinet, held in place by its joint's limits; the drawers on it
-        const int cab = add_slide_body(m, "cabinet", -1, {1, 0, 0}, {p0.cab[0], p0.cab[1], p0.cab[2]}, 3.0f,
-                                       {0.085f, 0.1f, 0.105f}, -1e-4f, 1e-4f);
+        // the cabinet, held in place by its joints' limits (p15s: slide x, slide y, hinge z; each
+        // env's place: the limits moved by rand_limit_shift); the drawers on it
+        const int cab_x = add_slide_body(m, "cabinet_x", -1, {1, 0, 0}, {p0.cab[0], p0.cab[1], p0.cab[2]}, 0.1f,
+                                         {0.01f, 0.01f, 0.01f}, -1e-4f, 1e-4f);
+        const int cab_y = add_slide_body(m, "cabinet_y", cab_x, {0, 1, 0}, {0, 0, 0}, 0.1f, {0.01f, 0.01f, 0.01f},
+                                         -1e-4f, 1e-4f);
+        const int cab = add_slide_body(m, "cabinet", cab_y, {0, 0, 1}, {0, 0, 0}, 3.0f, {0.085f, 0.1f, 0.105f},
+                                       -5e-4f, 5e-4f, true);
         // collide: false for the parts nothing can reach (the cabinet's back, bottom and shelf;
         // the inside of drawer 2, which stays closed): drawn only, out of the solver
         auto solid = [&](int body, const BoxDef& d, const float* rgb, bool collide = true) {
@@ -579,7 +590,8 @@ struct OpenArmDrawerTask {
                 m.dof_damping[size_t(m.dadr[j[k]])] = damp[k];
             }
         }
-        m.dof_armature[size_t(m.dadr[cab])] = 1.0f, m.dof_damping[size_t(m.dadr[cab])] = 500.0f;
+        // the cabinet's joints: as its one slide before p15s (the hinge's: kg m^2, N m s / rad)
+        for (int b : {cab_x, cab_y, cab}) m.dof_armature[size_t(m.dadr[b])] = 1.0f, m.dof_damping[size_t(m.dadr[b])] = 500.0f;
         for (int d = 0; d < kDrawers; ++d) {
             const int b = m.body_index(d == 0 ? "drawer1" : "drawer2");
             m.dof_armature[size_t(m.dadr[b])] = 0.05f, m.dof_damping[size_t(m.dadr[b])] = kDrawerDamping;
@@ -621,7 +633,9 @@ struct OpenArmDrawerTask {
         if (p.hand < 0 || p.hand_r < 0) throw std::runtime_error("openarm_drawer: needs both ee_base_links");
         p.cab_body = m.body_index("cabinet");
         if (p.cab_body < 0) throw std::runtime_error("openarm_drawer: needs the cabinet (edit_model)");
-        p.cab_q = m.qadr[p.cab_body];
+        p.cab_qx = m.qadr[m.body_index("cabinet_x")];
+        p.cab_qy = m.qadr[m.body_index("cabinet_y")];
+        p.cab_qr = m.qadr[p.cab_body];
         for (int d = 0; d < kDrawers; ++d) {
             const int b = m.body_index(d == 0 ? "drawer1" : "drawer2");
             if (b < 0) throw std::runtime_error("openarm_drawer: needs drawer1 and drawer2 (edit_model)");
@@ -864,12 +878,22 @@ struct OpenArmDrawerTask {
     FORGE_HD static float drawer_open(const Params& p, const EnvView& v, int e, int d) {
         return v.qpos(e)[p.drawer_q[d]];
     }
+    // the cabinet frame (p15s: moved and turned per episode): its origin (world) and its turn
+    // about z
     FORGE_HD static Vec3 cab_origin(const Params& p, const EnvView& v, int e) {
-        return Vec3{p.cab[0] + v.qpos(e)[p.cab_q], p.cab[1], p.cab[2]};
+        const float* q = v.qpos(e);
+        return Vec3{p.cab[0] + q[p.cab_qx], p.cab[1] + q[p.cab_qy], p.cab[2]};
     }
+    FORGE_HD static float cab_yaw(const Params& p, const EnvView& v, int e) { return v.qpos(e)[p.cab_qr]; }
+    FORGE_HD static Vec3 turn_z(Vec3 a, float t) {  // a turned by t about z
+        const float c = cosf(t), s = sinf(t);
+        return Vec3{c * a.x - s * a.y, s * a.x + c * a.y, a.z};
+    }
+    // a world direction in the cabinet frame
+    FORGE_HD static Vec3 to_cab(const Params& p, const EnvView& v, int e, Vec3 w) { return turn_z(w, -cab_yaw(p, v, e)); }
     // a point of drawer d's frame in the world (the drawer pulled out by its opening)
     FORGE_HD static Vec3 drawer_point(const Params& p, const EnvView& v, int e, int d, Vec3 local) {
-        return cab_origin(p, v, e) + Vec3{local.x - drawer_open(p, v, e, d), local.y, local.z};
+        return cab_origin(p, v, e) + turn_z(Vec3{local.x - drawer_open(p, v, e, d), local.y, local.z}, cab_yaw(p, v, e));
     }
     FORGE_HD static Vec3 handle_point(const Params& p, const EnvView& v, int e, int d) {  // the bar's middle
         const BoxDef b = drawer_box(d, 5);
@@ -1116,7 +1140,7 @@ struct OpenArmDrawerTask {
     FORGE_HD static bool in_drawer(const Params& p, const EnvView& v, int e, const Fk& f, int k, int d) {
         const Vec3 x = marker_pos(p, v, e, k);
         const Vec3 o = drawer_point(p, v, e, d, Vec3{0, 0, 0});
-        const Vec3 l = x - o;  // drawer frame (it does not turn)
+        const Vec3 l = to_cab(p, v, e, x - o);  // drawer frame
         const float m = kMarkerR + p.inside_margin;
         if (l.x < kInsideX0 + m || l.x > kInsideX1 - m || fabsf(l.y) > kInsideY - m) return false;
         if (l.z < floor_top(d) || l.z > floor_top(d) + 0.035f) return false;
@@ -1373,14 +1397,27 @@ struct OpenArmDrawerTask {
             mq[0] = c[k].x, mq[1] = -c[k].y, mq[2] = kMarkerR;
             mq[3] = cosf(0.5f * yaw), mq[4] = 0.0f, mq[5] = 0.0f, mq[6] = sinf(0.5f * yaw);
         }
-        q[p.cab_q] = 0.0f;
         for (int d = 0; d < kDrawers; ++d) q[p.drawer_q[d]] = 0.0f;
-        // the arms (p15k): a real start (random) + start_noise per joint, inside the joint's
-        // range; drawn again while a fingertip is near the table or the cabinet (after
-        // start_tries: the mean start, which is clear)
         const int given = v.task_input && v.task_input[0] >= 0.0f
                               ? int(fminf(v.task_input[0], float(OpenArmDrawerStarts::kCount - 1)))
                               : -1;  // p15r: replay_app's start
+        // the cabinet's place (p15s; its own stream: the rest of reset draws as before): with
+        // randomize, moved and turned; replay_app's start (given): where the real one stood
+        {
+            Rng rc(v.seed ^ 0xCAB1E7ull, uint64_t(e), uint64_t(v.episode_index ? v.episode_index[e] : 0));
+            const bool move = p.randomize && given < 0;
+            const float cx = move ? rc.uniform(-p.cab_shift, p.cab_shift) : 0.0f;
+            const float cy = move ? rc.uniform(-p.cab_shift, p.cab_shift) : 0.0f;
+            const float ct = move ? rc.uniform(-p.cab_turn, p.cab_turn) : 0.0f;
+            q[p.cab_qx] = cx, q[p.cab_qy] = cy, q[p.cab_qr] = ct;
+            if (v.rand_limit_shift) {
+                float* sh = v.rand_limit_shift + size_t(e) * v.model.nq;
+                sh[p.cab_qx] = cx, sh[p.cab_qy] = cy, sh[p.cab_qr] = ct;
+            }
+        }
+        // the arms (p15k): a real start (random) + start_noise per joint, inside the joint's
+        // range; drawn again while a fingertip is near the table or the cabinet (after
+        // start_tries: the mean start, which is clear)
         for (int attempt = 0; attempt < p.start_tries; ++attempt) {
             const bool mean = given < 0 && attempt == p.start_tries - 1;
             int pick = int(rng.uniform() * float(OpenArmDrawerStarts::kCount));
@@ -1528,15 +1565,18 @@ struct OpenArmDrawerTask {
     // the drawer front): one finger goes into the handle's opening behind the bar, the other
     // in front of it; the fingers close on the bar; the hand slides the drawer to 'want' (m)
     // and lets go (opening only part way: wide open, the back finger would push the front).
+    // (p15s: in the cabinet frame: the pinch turns with the cabinet)
     FORGE_HD static Vec3 pinch_point(const Params& p, const EnvView& v, int e) {
-        return handle_point(p, v, e, 0) + Vec3{0.0f, p.pinch_dy, p.pinch_dz};
+        return handle_point(p, v, e, 0) + turn_z(Vec3{0.0f, p.pinch_dy, p.pinch_dz}, cab_yaw(p, v, e));
     }
-    FORGE_HD static float pinch_turn(const Params& p, Vec3 g) { return turn_pref(p, g.x, g.y) + p.pinch_turn; }
+    FORGE_HD static float pinch_turn(const Params& p, const EnvView& v, int e, Vec3 g) {
+        return turn_pref(p, g.x, g.y) + p.pinch_turn + cab_yaw(p, v, e);
+    }
     // the left hand (measured TCP hm, arm frame = world; finger opening op) has the bar between its pads
     FORGE_HD static bool on_bar(const Params& p, const EnvView& v, int e, Vec3 hm, float op) {
-        const Vec3 g = pinch_point(p, v, e);
-        return op > p.exp_empty && op < p.bar_hold_hi && fabsf(hm.x - g.x) < p.bar_tol && fabsf(hm.y - g.y) < 0.025f &&
-               fabsf(hm.z - g.z) < p.bar_tol;
+        const Vec3 l = to_cab(p, v, e, hm - pinch_point(p, v, e));  // cabinet frame: x across the bar, y along it
+        return op > p.exp_empty && op < p.bar_hold_hi && fabsf(l.x) < p.bar_tol && fabsf(l.y) < 0.025f &&
+               fabsf(l.z) < p.bar_tol;
     }
     FORGE_HD static void drawer_job(const Params& p, const EnvView& v, int e, float want, float* a) {
         const ArmNow n = arm_now(p, v, e, 0);
@@ -1544,7 +1584,7 @@ struct OpenArmDrawerTask {
         const float cur = drawer_open(p, v, e, 0);
         const float dx = n.hm.x - g.x, dy = n.hm.y - g.y, dz = n.hm.z - g.z;
         const float dxy = sqrtf(dx * dx + dy * dy);
-        const float pt = pinch_turn(p, g);
+        const float pt = pinch_turn(p, v, e, g);
         const float dturn = fabsf(wrap_pi(pt - n.turn_m));
         const float part_open = grip_for(p, p.bar_open);
         // on the way: while the hand still has to turn a lot, move slower and 5 cm higher (a
@@ -1556,9 +1596,11 @@ struct OpenArmDrawerTask {
         if (on_bar(p, v, e, n.hm, n.open) && n.open < p.bar_open - p.bar_held) {  // holding the bar
             const bool opening = want > 0.0f;
             const bool past = opening ? cur >= want : cur <= p.drawer_tol;
-            const float d = (opening ? want + 0.01f : -0.01f) - cur;  // the drawer opens along -x
+            const float d = (opening ? want + 0.01f : -0.01f) - cur;  // the drawer opens along the cabinet's -x
             grip = past ? part_open : 1.0f;
-            goal = past ? n.h : Vec3{n.h.x - d, n.h.y + (g.y - n.hm.y), n.h.z + (g.z - n.hm.z)};
+            // along the drawer by d, back onto the bar's middle across it (the cabinet's y) and in z
+            const Vec3 off = to_cab(p, v, e, g - n.hm);
+            goal = past ? n.h : n.h + turn_z(Vec3{-d, off.y, off.z}, cab_yaw(p, v, e));
             turn_goal = n.plan_turn;
             speed = p.expert_pull_speed;
         } else if (dxy < p.exp_xy && dturn < p.exp_turn && fabsf(dz) < p.bar_z) {
@@ -1678,7 +1720,10 @@ struct OpenArmDrawerTask {
         else
         {
             // under the cabinet's top (past its front): back out along -x first, else straight up
-            const float front = cab_origin(p, v, e).x;
+            // (p15s: the front face's x at the hand's y; the cabinet may be turned)
+            const Vec3 co = cab_origin(p, v, e);
+            const float cyaw = cab_yaw(p, v, e);
+            const float front = co.x - tanf(cyaw) * (hand[1].y - co.y);
             const Vec3 by = mirror(1, pp);
             const float exit = hand[1].x > front - 0.04f ? (front - 0.06f) - by.x : 0.0f;
             // the hand let go high over the drawer: fingers wide open (one command, no part-open

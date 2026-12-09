@@ -38,12 +38,13 @@ struct ConstraintBatchView {
     // Per-env domain randomization (doc 6.2), written by the task at reset. Allocated
     // with neutral values (model friction, factors 1), so a task that never writes
     // them gets exactly the shared model. null = not used.
-    int nbody = 0;
+    int nbody = 0, nq = 0;
     float* rand_friction = nullptr;    // [num_envs]
     float* rand_body_scale = nullptr;  // [num_envs * nbody]
     float* rand_kp = nullptr;          // [num_envs]
     float* rand_kv = nullptr;          // [num_envs]
     float* rand_strength = nullptr;    // [num_envs]
+    float* rand_limit_shift = nullptr; // [num_envs * nq] (EnvRandom::limit_shift)
 
     FORGE_HD EnvRandom random_at(int e) const {
         EnvRandom r;
@@ -52,6 +53,7 @@ struct ConstraintBatchView {
         if (rand_kp) r.kp = rand_kp[e];
         if (rand_kv) r.kv = rand_kv[e];
         if (rand_strength) r.strength = rand_strength[e];
+        if (rand_limit_shift) r.limit_shift = rand_limit_shift + size_t(nq) * e;
         return r;
     }
 

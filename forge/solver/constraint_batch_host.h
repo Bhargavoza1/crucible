@@ -20,6 +20,8 @@ public:
         rand_kp.assign(N, 1.0f);
         rand_kv.assign(N, 1.0f);
         rand_strength.assign(N, 1.0f);
+        nq_ = c.nq;
+        rand_limit_shift.assign(N * size_t(c.nq), 0.0f);
         type.resize(r);
         id.resize(r);
         J.resize(r * nv_);
@@ -74,6 +76,8 @@ public:
         b.rand_kp = rand_kp.data();
         b.rand_kv = rand_kv.data();
         b.rand_strength = rand_strength.data();
+        b.nq = nq_;
+        b.rand_limit_shift = rand_limit_shift.data();
         return b;
     }
 
@@ -81,7 +85,7 @@ public:
     int max_rows() const { return max_rows_; }
 
 private:
-    int nv_, max_rows_, nu_, nbody_ = 0;
+    int nv_, max_rows_, nu_, nbody_ = 0, nq_ = 0;
 
 public:
     std::vector<float> ctrl;
@@ -90,7 +94,7 @@ public:
     std::vector<float> J, pos, aref, R, D, jar, Jd, force;
     std::vector<int> state;
     std::vector<float> qfrc_smooth, qacc_smooth, H, LH, grad, dir, Ma, Mdir;
-    std::vector<float> rand_friction, rand_body_scale, rand_kp, rand_kv, rand_strength;
+    std::vector<float> rand_friction, rand_body_scale, rand_kp, rand_kv, rand_strength, rand_limit_shift;
 };
 
 // CPU loops over all envs (the answer key for the GPU kernels).

@@ -46,6 +46,10 @@ struct ConstraintView {
     const int* limit_dadr = nullptr;       // [nlimit]
     const float* limit_lower = nullptr;    // [nlimit]
     const float* limit_upper = nullptr;    // [nlimit]
+    // per env (EnvRandom::limit_shift; null: none): each limited joint's range moved by
+    // limit_shift[its qpos address] (a body held in place by tight limits, as openarm_drawer's
+    // cabinet, then stands at a different place in each env)
+    const float* limit_shift = nullptr;    // [nq]
     int nfriction = 0;                     // dofs with dry friction (Phase 14, MuJoCo frictionloss)
     const int* friction_dadr = nullptr;    // [nfriction]
     const float* friction_loss = nullptr;  // [nfriction] the most force the row holds (N or N m)
@@ -129,7 +133,7 @@ public:
     std::vector<float> body_invweight0, dof_invweight0;
     std::vector<int> parent_of;    // [nbody] the model's parents (max_rows' pair tests)
     std::vector<char> moves;       // [nbody] 1: the body or an ancestor has a moving joint
-    int nbody = 0, nv = 0;
+    int nbody = 0, nv = 0, nq = 0;
 };
 
 // MuJoCo's body_invweight0 and dof_invweight0 (engine_setconst.c, setInertia0):
