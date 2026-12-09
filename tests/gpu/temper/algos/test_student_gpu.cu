@@ -5,6 +5,7 @@
 //     or blue, later images are gray noise; the label at every step is +1 (red) or -1
 //     (blue). Only the GRU can carry the color to the later steps.
 #ifdef TEMPER_HAS_CUDNN
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <random>
@@ -171,28 +172,62 @@ float band_task(int W, int H) {
 }
 }  // namespace
 
+// Every image edge, one line wide, reaches the actions (p15q: full_view; before it the
+// encoder never saw the last 7-15 rows and columns)
 TEST(StudentPolicy, WideImagesSeeEveryEdge) {
-    const int B = 1, W = 80, H = 50;
-    StudentConfig cfg{4, 1, W, 5, 32, 0, H};
-    EXPECT_EQ(cfg.h(), H);
-    EXPECT_EQ(cfg.frame_bytes(), size_t(W) * H * 3);
-    StudentPolicy pol(cfg, B, 5);
-    std::mt19937 g(4);
+    const int B = 1;
+    for (const auto& wh : {std::array<int, 2>{80, 50}, {64, 36}, {48, 40}, {64, 64}, {192, 120}}) {
+        const int W = wh[0], H = wh[1];
+        StudentConfig cfg{4, 1, W, 5, 32, 0, H};
+        EXPECT_EQ(cfg.h(), H);
+        EXPECT_EQ(cfg.frame_bytes(), size_t(W) * H * 3);
+        StudentPolicy pol(cfg, B, 5);
+        std::mt19937 g(4);
+        std::uniform_int_distribution<int> u(0, 255);
+        std::vector<uint8_t> base(size_t(W) * H * 3);
+        for (auto& v : base) v = uint8_t(u(g));
+        const float a0 = first_actions(pol, base, B, 5)[0];
+        struct Edge { const char* name; int x0, x1, y0, y1; };
+        const Edge edges[4] = {{"left", 0, 1, 0, H}, {"right", W - 1, W, 0, H}, {"top", 0, W, 0, 1}, {"bottom", 0, W, H - 1, H}};
+        for (const Edge& ed : edges) {
+            std::vector<uint8_t> img = base;
+            for (int y = ed.y0; y < ed.y1; ++y)
+                for (int x = ed.x0; x < ed.x1; ++x)
+                    for (int c = 0; c < 3; ++c) img[(size_t(y) * W + x) * 3 + c] = uint8_t(255 - img[(size_t(y) * W + x) * 3 + c]);
+            const float a = first_actions(pol, img, B, 5)[0];
+            std::printf("student %d x %d: the %s line changed: action %.6f -> %.6f\n", W, H, ed.name, a0, a);
+            EXPECT_GT(std::fabs(a - a0), 1e-6f) << W << " x " << H << ": the " << ed.name << " line does not reach the actions";
+        }
+    }
+}
+
+// Before p15q (full_view false, and every older checkpoint): a 64 x 64 image's last 7 rows
+// never reach the actions; such checkpoints still load as they were trained
+TEST(StudentPolicy, OldLayoutMissedTheLastRows) {
+    const int W = 64, H = 64;
+    StudentConfig old{4, 1, W, 5, 32};
+    old.full_view = false;
+    StudentPolicy pol(old, 1, 5);
+    std::mt19937 g(9);
     std::uniform_int_distribution<int> u(0, 255);
     std::vector<uint8_t> base(size_t(W) * H * 3);
     for (auto& v : base) v = uint8_t(u(g));
-    const float a0 = first_actions(pol, base, B, 5)[0];
-    struct Edge { const char* name; int x0, x1, y0, y1; };
-    const Edge edges[4] = {{"left", 0, 8, 0, H}, {"right", W - 8, W, 0, H}, {"top", 0, W, 0, 8}, {"bottom", 0, W, H - 8, H}};
-    for (const Edge& ed : edges) {
-        std::vector<uint8_t> img = base;
-        for (int y = ed.y0; y < ed.y1; ++y)
-            for (int x = ed.x0; x < ed.x1; ++x)
-                for (int c = 0; c < 3; ++c) img[(size_t(y) * W + x) * 3 + c] = uint8_t(255 - img[(size_t(y) * W + x) * 3 + c]);
-        const float a = first_actions(pol, img, B, 5)[0];
-        std::printf("student 80 x 50: the %s 8 lines changed: action %.6f -> %.6f\n", ed.name, a0, a);
-        EXPECT_GT(std::fabs(a - a0), 1e-5f) << "the " << ed.name << " edge does not reach the actions";
-    }
+    const float a0 = first_actions(pol, base, 1, 5)[0];
+    std::vector<uint8_t> img = base;
+    for (size_t i = size_t(H - 7) * W * 3; i < img.size(); ++i) img[i] = uint8_t(255 - img[i]);
+    EXPECT_EQ(first_actions(pol, img, 1, 5)[0], a0) << "the old layout's blind rows";
+    Checkpoint k;
+    pol.save(k);
+    EXPECT_EQ(k.layer_sizes.count("student_view"), 0u) << "written as before p15q";
+    EXPECT_FALSE(StudentPolicy::config_from(k).full_view);
+    StudentPolicy back(StudentPolicy::config_from(k), 1, 9);
+    back.load(k);
+    EXPECT_EQ(first_actions(back, base, 1, 5)[0], a0);
+    StudentPolicy now(StudentConfig{4, 1, W, 5, 32}, 1, 9);
+    EXPECT_THROW(now.load(k), std::runtime_error) << "a full_view student does not take an old checkpoint";
+    Checkpoint k2;
+    now.save(k2);
+    EXPECT_TRUE(StudentPolicy::config_from(k2).full_view);
 }
 
 TEST(StudentPolicy, WideImagesLearnBothSides) {
@@ -241,26 +276,29 @@ TEST(StudentPolicy, WideImagesCheckpoint) {
     EXPECT_THROW(other.load(k), std::runtime_error);
 }
 
-// p15j: the drawer's 256 x 160 student: one extra stride-2 conv (its shorter side is 160),
-// so its last map is 6 x 12; the encoder's Linear then has 6 * 12 * 64 inputs.
+// The encoders' sizes. Old layout (p15j-p15p, full_view false): the 256 x 160 student had one
+// extra stride-2 conv and a 6 x 12 last map, the square 256 two and 4 x 4. p15q (full_view):
+// padded stride-2 convs halve each side rounding up, so the drawer's head 256 x 144 goes
+// 128 x 72, 64 x 36, 32 x 18, one extra (min side 18 >= 12) 16 x 9, the last 3x3 conv 14 x 7;
+// a wrist 192 x 120: 96 x 60, 48 x 30, 24 x 15, extra 12 x 8, last 10 x 6.
 TEST(StudentPolicy, DrawerSizeParameters) {
     auto count = [](const StudentConfig& c) {
         StudentPolicy p(c, 1, 1);
         return p.num_params();
     };
-    const StudentConfig wide{16, 1, 256, 16, 256, 0, 160}, sq{16, 1, 256, 16, 256};
     const size_t convs = (3 * 25 * 32 + 32) + (32 * 9 * 64 + 64) + (64 * 9 * 64 + 64) * 2;  // c1 c2 c3, c4
-    const size_t lin_wide = size_t(6 * 12 * 64) * 256 + 256, lin_sq = size_t(4 * 4 * 64) * 256 + 256;
     const size_t extra = 64 * 9 * 64 + 64;
-    // wide: 1 extra conv, square 256: 2; the rest (LayerNorm, state, core, GRU, head) the same
-    EXPECT_EQ(count(wide) - count(sq), (convs + extra + lin_wide) - (convs + 2 * extra + lin_sq));
-    // p15p: the drawer's real shapes. The head 256 x 144: one extra conv (maps 70 x 126, 34 x
-    // 62, 16 x 30, 7 x 14), last map 5 x 12. A wrist 192 x 120: one extra too (58 x 94, 28 x
-    // 46, 13 x 22, 6 x 10), last map 4 x 8 (by p15d's rule none: 11 x 20, 3.6 M weights).
+    auto lin = [](int h, int w) { return size_t(h * w * 64) * 256 + 256; };
+    StudentConfig wide{16, 1, 256, 16, 256, 0, 160}, sq{16, 1, 256, 16, 256};
+    wide.full_view = sq.full_view = false;
+    const size_t rest = count(sq) - (convs + 2 * extra + lin(4, 4));  // LayerNorm, state, core, GRU, head
+    EXPECT_EQ(count(wide), convs + extra + lin(6, 12) + rest) << "old layout, p15j's numbers";
     const StudentConfig head{16, 1, 256, 16, 256, 0, 144}, wrist{16, 1, 192, 16, 256, 0, 120};
-    const size_t rest = count(sq) - (convs + 2 * extra + lin_sq);
-    EXPECT_EQ(count(head), convs + extra + size_t(5 * 12 * 64) * 256 + 256 + rest);
-    EXPECT_EQ(count(wrist), convs + extra + size_t(4 * 8 * 64) * 256 + 256 + rest);
+    EXPECT_TRUE(head.full_view);
+    EXPECT_EQ(count(head), convs + extra + lin(7, 14) + rest);
+    EXPECT_EQ(count(wrist), convs + extra + lin(6, 10) + rest);
+    std::printf("drawer student encoders: head 256 x 144 %.2f M, wrist 192 x 120 %.2f M parameters\n",
+                double(convs + extra + lin(7, 14)) / 1e6, double(convs + extra + lin(6, 10)) / 1e6);
 }
 
 namespace {
@@ -297,10 +335,10 @@ TEST(StudentPolicy, PerCameraSizes) {
         return a;
     };
     const std::vector<float> a0 = run(base);
-    // each camera's last 4 rows (env 1, the second frame): its own size, its own place
+    // each camera's last row (env 1, the second frame): its own size, its own place
     struct Part { const char* name; size_t at, bytes; };
-    const Part parts[2] = {{"camera 0 (64 x 36), bottom", cfg.frame_bytes() + b0 - size_t(64) * 4 * 3, size_t(64) * 4 * 3},
-                           {"camera 1 (48 x 40), bottom", 2 * cfg.frame_bytes() - size_t(48) * 4 * 3, size_t(48) * 4 * 3}};
+    const Part parts[2] = {{"camera 0 (64 x 36), bottom", cfg.frame_bytes() + b0 - size_t(64) * 3, size_t(64) * 3},
+                           {"camera 1 (48 x 40), bottom", 2 * cfg.frame_bytes() - size_t(48) * 3, size_t(48) * 3}};
     for (const Part& p : parts) {
         std::vector<uint8_t> img = base;
         for (size_t i = 0; i < p.bytes; ++i) img[p.at + i] = uint8_t(255 - img[p.at + i]);

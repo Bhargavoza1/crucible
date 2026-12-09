@@ -4,7 +4,8 @@
 // any width x height (p15j), each camera its own (p15p: openarm_drawer's real shapes, the
 // head 16:9 and the wrists 16:10, e.g. 256 x 144 and 192 x 120).
 //
-//   per camera:  Conv 3->32 5x5/2, ReLU, Conv 32->64 3x3/2, ReLU, Conv 64->64 3x3/2,
+//   per camera (the stride-2 convs padded 2 / 1 so every pixel counts, p15q: full_view):
+//                Conv 3->32 5x5/2, ReLU, Conv 32->64 3x3/2, ReLU, Conv 64->64 3x3/2,
 //                ReLU, [bigger images (p15d): Conv 64->64 3x3/2, ReLU, while the map's
 //                shorter side is 12 or more (p15p): 128 once, 256 twice, 256 x 144 and
 //                192 x 120 once], Conv 64->64
@@ -47,6 +48,11 @@ struct StudentConfig {
     int height = 0;    // image height, at least 36 (0: = size, square; p15j)
     // p15p: each camera its own image size (cams values each; empty: size x h() for all)
     std::vector<int> cam_w{}, cam_h{};
+    // p15q: the stride-2 convs padded (5x5: 2, 3x3: 1) so every pixel reaches the features.
+    // Without (p15d-p15p, and every checkpoint from before p15q): each valid stride-2 conv
+    // drops its input's last row and column when they do not fit, and over the chain the
+    // encoder never saw the last 7-15 rows and columns (64 x 64: 7, 256 x 144: 15).
+    bool full_view = true;
     int h() const { return height > 0 ? height : size; }
     int w_of(int c) const { return cam_w.empty() ? size : cam_w[size_t(c)]; }
     int h_of(int c) const { return cam_h.empty() ? h() : cam_h[size_t(c)]; }
@@ -58,7 +64,7 @@ struct StudentConfig {
     }
     size_t frame_bytes() const { return cam_offset(cams); }  // all cameras' images of one frame
     bool same_images(const StudentConfig& o) const {
-        if (cams != o.cams) return false;
+        if (cams != o.cams || full_view != o.full_view) return false;
         for (int c = 0; c < cams; ++c)
             if (w_of(c) != o.w_of(c) || h_of(c) != o.h_of(c)) return false;
         return true;
@@ -98,7 +104,8 @@ public:
     // last) and layer_sizes["student"] = {state_dim, cams, size, act_dim, hidden} (then
     // aux_dim, when there is an aux head: older checkpoints load as aux_dim 0; then the
     // height when the images are not square (p15j): aux_dim is written then, 0 or not);
-    // per-camera sizes (p15p) in layer_sizes["student_cams"] = {w0, h0, w1, h1, ...}.
+    // per-camera sizes (p15p) in layer_sizes["student_cams"] = {w0, h0, w1, h1, ...};
+    // full_view (p15q) as layer_sizes["student_view"] = {1} (missing: an older one, false).
     void save(Checkpoint& c);
     void load(const Checkpoint& c);
     static StudentConfig config_from(const Checkpoint& c);

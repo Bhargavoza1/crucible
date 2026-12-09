@@ -31,9 +31,10 @@ StudentPolicy::StudentPolicy(const StudentConfig& cfg, int max_tb, uint64_t seed
         img_off_.push_back(img_total);
         img_total += size_t(max_tb) * 3 * H * W;
         auto e = std::make_unique<Sequential>();
-        auto c1 = std::make_unique<Conv2d>(3, H, W, 32, 5, 2, 0, ++s);
-        auto c2 = std::make_unique<Conv2d>(32, c1->out_height(), c1->out_width(), 64, 3, 2, 0, ++s);
-        auto c3 = std::make_unique<Conv2d>(64, c2->out_height(), c2->out_width(), 64, 3, 2, 0, ++s);
+        const int p5 = cfg.full_view ? 2 : 0, p3 = cfg.full_view ? 1 : 0;  // p15q: every pixel seen
+        auto c1 = std::make_unique<Conv2d>(3, H, W, 32, 5, 2, p5, ++s);
+        auto c2 = std::make_unique<Conv2d>(32, c1->out_height(), c1->out_width(), 64, 3, 2, p3, ++s);
+        auto c3 = std::make_unique<Conv2d>(64, c2->out_height(), c2->out_width(), 64, 3, 2, p3, ++s);
         const int n1 = c1->out_dim(), n2 = c2->out_dim(), n3 = c3->out_dim();
         int h = c3->out_height(), w = c3->out_width();
         e->add(std::move(c1));
@@ -48,13 +49,13 @@ StudentPolicy::StudentPolicy(const StudentConfig& cfg, int max_tb, uint64_t seed
         // same as p15d's "one per doubling of the shorter side from 128" for the sizes used
         // before: 64: 0, 128: 1, 256: 2, 256 x 160: 1; it differs at 105-127 and 209-255)
         while (std::min(h, w) >= 12) {
-            auto cx = std::make_unique<Conv2d>(64, h, w, 64, 3, 2, 0, ++s);
+            auto cx = std::make_unique<Conv2d>(64, h, w, 64, 3, 2, p3, ++s);
             h = cx->out_height(), w = cx->out_width();
             const int nx = cx->out_dim();
             e->add(std::move(cx));
             e->add(std::make_unique<Relu>(nx));
         }
-        auto c4 = std::make_unique<Conv2d>(64, h, w, 64, 3, 1, 0, ++s);
+        auto c4 = std::make_unique<Conv2d>(64, h, w, 64, 3, 1, 0, ++s);  // stride 1: sees all as it is
         const int n4 = c4->out_dim();
         e->add(std::move(c4));
         e->add(std::make_unique<Relu>(n4));
@@ -167,6 +168,7 @@ void StudentPolicy::save(Checkpoint& c) {
         for (int k = 0; k < cfg_.cams; ++k) wh.push_back(cfg_.cam_w[size_t(k)]), wh.push_back(cfg_.cam_h[size_t(k)]);
         c.layer_sizes["student_cams"] = wh;
     }
+    if (cfg_.full_view) c.layer_sizes["student_view"] = {1};
     std::vector<Tensor*> p, g;
     params(p, g);
     for (size_t k = 0; k < p.size(); ++k) c.arrays["student." + std::to_string(k)] = p[k]->download();
@@ -178,6 +180,8 @@ StudentConfig StudentPolicy::config_from(const Checkpoint& c) {
         throw std::runtime_error("checkpoint has no student policy");
     const auto& v = it->second;
     StudentConfig k{v[0], v[1], v[2], v[3], v[4], v.size() >= 6 ? v[5] : 0, v.size() == 7 ? v[6] : 0};
+    auto fv = c.layer_sizes.find("student_view");  // p15q; missing: before it
+    k.full_view = fv != c.layer_sizes.end() && !fv->second.empty() && fv->second[0] == 1;
     auto pc = c.layer_sizes.find("student_cams");  // p15p
     if (pc != c.layer_sizes.end()) {
         if (int(pc->second.size()) != 2 * k.cams) throw std::runtime_error("checkpoint: bad student_cams");
