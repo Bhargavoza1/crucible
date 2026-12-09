@@ -1519,6 +1519,19 @@ struct OpenArmDrawerTask {
         a[3] = ms(s) * fminf(fmaxf(wrap_pi(turn_goal - n.plan_turn) / p.turn, -speed), speed);
         a[4] = grip;
     }
+    // As write_action, but the TCP moves straight toward 'goal' (p15t): one factor scales all
+    // three axes to the speed cap (write_action caps each axis on its own, which bends a
+    // slanted move: a pull along a turned drawer drifted the plan along the bar).
+    FORGE_HD static void write_action_straight(const Params& p, int s, const ArmNow& n, Vec3 goal, float turn_goal,
+                                               float grip, float speed, float* a) {
+        write_action(p, s, n, goal, turn_goal, grip, speed, speed, a);
+        const Vec3 m = goal - n.h;
+        const float big = fmaxf(fmaxf(fabsf(m.x), fabsf(m.y)), fabsf(m.z)) / p.move;
+        const float k = big > speed ? speed / big : 1.0f;
+        a[0] = k * m.x / p.move;
+        a[1] = ms(s) * k * m.y / p.move;
+        a[2] = k * m.z / p.move;
+    }
     // Home (arm frame): let go first (fingers open past 'open_lo'), out of the drawer or
     // off the handle straight up (to 'up_z' when the hand is low within 'near' of 'by',
     // arm frame), then up to return_z, over home, down to home.
@@ -1593,6 +1606,7 @@ struct OpenArmDrawerTask {
         const bool turning = dturn > p.turn_first;
         Vec3 goal{g.x, g.y, g.z + p.handle_hover + (turning ? 0.05f : 0.0f)};
         float grip = part_open, turn_goal = pt, speed = p.expert_speed * (turning ? 0.5f : 1.0f), sz = speed;
+        bool pulling = false;
         if (on_bar(p, v, e, n.hm, n.open) && n.open < p.bar_open - p.bar_held) {  // holding the bar
             const bool opening = want > 0.0f;
             const bool past = opening ? cur >= want : cur <= p.drawer_tol;
@@ -1603,6 +1617,7 @@ struct OpenArmDrawerTask {
             goal = past ? n.h : n.h + turn_z(Vec3{-d, off.y, off.z}, cab_yaw(p, v, e));
             turn_goal = n.plan_turn;
             speed = p.expert_pull_speed;
+            pulling = !past;  // straight along the drawer (p15t)
         } else if (dxy < p.exp_xy && dturn < p.exp_turn && fabsf(dz) < p.bar_z) {
             goal = n.h, grip = 1.0f;  // around the bar: close
         } else if ((dxy < p.exp_xy && dturn < p.exp_turn) || (dz < p.handle_hover - 0.01f && dxy < 2.0f * p.exp_xy)) {
@@ -1610,7 +1625,8 @@ struct OpenArmDrawerTask {
         } else if (dz < p.handle_hover - 0.02f) {
             goal = Vec3{n.h.x, n.h.y, g.z + p.handle_hover};  // low but not over it: up first (a finger may be in the handle)
         }
-        write_action(p, 0, n, goal, turn_goal, grip, speed, sz, a);
+        if (pulling) write_action_straight(p, 0, n, goal, turn_goal, grip, speed, a);
+        else write_action(p, 0, n, goal, turn_goal, grip, speed, sz, a);
     }
     // The right hand picks the red marker at its middle (openarm_handover's pick).
     FORGE_HD static void pick_job(const Params& p, const EnvView& v, int e, float* a) {

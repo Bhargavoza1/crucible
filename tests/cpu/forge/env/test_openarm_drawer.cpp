@@ -333,12 +333,11 @@ const char* kJointName[16] = {"right j1", "right j2", "right j3", "right j4", "r
 
 // Drawer 1, pulled open by the expert and let go, stays where it is (dry joint friction,
 // 4 N) while the right hand carries the marker over (steps 3-4.6 s, until the marker is in:
-// then the left hand closes it). p15r: with the real motors (soft wrists, no gravity
-// feed-forward) the nominal robot moves it up to 3.3 mm (< 5 mm here; < 3 mm before p15r);
-// with the robot noise (the dead time; p15s: the gains are no longer random) the expert's let-go disturbs it more:
-// its opening fingers push the bar, the drawer runs into its end stop, the hand pushes it
-// back: up to 3 cm (< 4 cm here). The expert still finishes (ExpertDoesTask). A known
-// weakness of the expert's release, to fix.
+// then the left hand closes it). p15t: the expert pulls straight along the drawer
+// (write_action_straight; each axis capped on its own bent the pull, the plan drifted along
+// the bar and below it, and the opened fingers caught the handle when letting go): 0 mm
+// (nominal robot), 1 mm (robot noise), with the cabinet moved and turned (before p15t,
+// cabinet fixed: 3.3 mm and up to 3 cm).
 float drawer_moved_after_let_go(int N) {
     auto env = make_env_cpu(drawer_opts(N));
     const T::Params p = T::make_params(env->model());
@@ -376,7 +375,7 @@ TEST(OpenArmDrawer, DrawerStaysOpenWhenLetGo) {
     std::printf("openarm_drawer: the let-go moves drawer 1 up to %.1f mm (nominal robot), %.1f mm (robot noise)\n",
                 1000 * nominal, 1000 * noisy);
     EXPECT_LT(nominal, 0.005f);
-    EXPECT_LT(noisy, 0.04f);
+    EXPECT_LT(noisy, 0.005f);
 }
 
 // The expert's grippers do not flicker (open, close, open ... in a few steps): over a
