@@ -3,10 +3,9 @@
 position (the follower's target) and observation.state the follower's measured position.
 Measured here, so the sim's robot noise is set from data and not guessed:
 
-  1. lag:    the follower moves toward its target: s[t+1] - s[t] = alpha (a[t - d] - s[t]) + c,
-             d the dead time (frames, fractional: a between two frames), alpha the share of
-             the gap closed per frame (the PD's speed). Best d and alpha per joint (least
-             squares on the frames where the target moves), and how well that fits (R^2).
+  1. lag:    how many frames (fractional) the measured position's velocity follows the
+             target's (the peak of their correlation), and the tracking error while the
+             target moves.
   2. offset: target - measured while the arm is still (target and position not moving): a
              steady offset is the PD holding against gravity (or friction) without a
              feed-forward; its spread over poses says whether it follows the pose (gravity).
@@ -58,28 +57,33 @@ def shifted(a, d):
     return out
 
 
-def fit_lag(A, S, eps, j, delays):
-    best = None
-    for d in delays:
+def fit_lag(A, S, eps, j):
+    """the lag L (frames, fractional; > 0: the measured position follows the target L frames
+    later): the peak of the correlation between the target's and the measured position's
+    velocities over shifts -6 .. 8, refined by a parabola through the peak and its
+    neighbours; and the correlation there"""
+    shifts = np.arange(-6, 9)
+    corr = []
+    for L in shifts:
         X, Y = [], []
         for idx in eps:
-            a, s = A[idx, j], S[idx, j]
-            ad = shifted(a, d)
-            moving = np.abs(np.gradient(a)) > 1e-3  # the target moves (rad / frame)
-            ok = moving[:-1] & ~np.isnan(ad[:-1])
-            X.append((ad[:-1] - s[:-1])[ok])
-            Y.append((s[1:] - s[:-1])[ok])
+            va, vs = np.diff(A[idx, j]), np.diff(S[idx, j])
+            if L >= 0:
+                x, y = va[:len(va) - L], vs[L:]
+            else:
+                x, y = va[-L:], vs[:len(vs) + L]
+            X.append(x), Y.append(y)
         x, y = np.concatenate(X), np.concatenate(Y)
-        if len(x) < 100:
-            return None
-        # with a constant (the steady offset: s settles a little short of the target)
-        M = np.stack([x, np.ones_like(x)], 1)
-        (alpha, c), *_ = np.linalg.lstsq(M, y, rcond=None)
-        alpha = float(alpha)
-        r2 = 1 - float(np.sum((y - alpha * x - c) ** 2) / np.sum((y - y.mean()) ** 2))
-        if best is None or r2 > best[2]:
-            best = (d, alpha, r2, len(x))
-    return best
+        corr.append(float(np.corrcoef(x, y)[0, 1]) if x.std() > 0 and y.std() > 0 else 0.0)
+    corr = np.array(corr)
+    k = int(np.argmax(corr))
+    lag = float(shifts[k])
+    if 0 < k < len(corr) - 1:
+        c0, c1, c2 = corr[k - 1], corr[k], corr[k + 1]
+        den = c0 - 2 * c1 + c2
+        if den < 0:
+            lag += 0.5 * (c0 - c2) / den
+    return lag, float(corr[k])
 
 
 def main():
@@ -99,14 +103,15 @@ def main():
     vel_s = np.concatenate([np.abs(np.gradient(S[e], axis=0)) for e in eps])
     Acat = np.concatenate([A[e] for e in eps])
     Scat = np.concatenate([S[e] for e in eps])
-    delays = np.round(np.arange(0.0, 6.01, 0.1), 2)
     out = {}
-    print(f"{'joint':11s} {'dead time':>14s} {'alpha':>6s} {'R2':>5s} | {'still: target - measured (mrad)':>34s} | "
+    print(f"{'joint':11s} {'lag':>14s} {'corr':>5s} {'moving':>7s} | {'still: target - measured (mrad)':>34s} | "
           f"{'jitter':>7s}")
-    print(f"{'':11s} {'frames (ms)':>14s} {'':6s} {'':5s} | {'median':>8s} {'p10':>8s} {'p90':>8s} {'frames':>7s} | "
+    print(f"{'':11s} {'frames (ms)':>14s} {'':5s} {'err mrad':>7s} | {'median':>8s} {'p10':>8s} {'p90':>8s} {'frames':>7s} | "
           f"{'mrad':>7s}")
     for j, name in enumerate(NAMES):
-        lag = fit_lag(A, S, eps, j, delays)
+        lag = fit_lag(A, S, eps, j)
+        moving = vel_a[:, j] > 2e-3  # the target moving (rad / frame: 3.4 deg/s and more)
+        err_moving = float(np.median(np.abs(Acat[moving, j] - Scat[moving, j]))) * 1000 if moving.any() else float("nan")
         still = (vel_a[:, j] < 2e-4) & (vel_s[:, j] < 2e-4)
         off = (Acat[still, j] - Scat[still, j]) * 1000
         jit = []
@@ -119,15 +124,14 @@ def main():
         jit = np.concatenate(jit)
         jitter = float(np.std(jit) / np.sqrt(6)) * 1000 if len(jit) > 10 else float("nan")  # white noise: var(dd) = 6 var
         row = {"name": name}
-        if lag:
-            row.update(dead_frames=lag[0], dead_ms=lag[0] * 1000 / 30, alpha=lag[1], r2=lag[2], fit_frames=lag[3])
+        row.update(lag_frames=lag[0], lag_ms=lag[0] * 1000 / 30, lag_corr=lag[1], err_moving_mrad=err_moving)
         if len(off):
             row.update(off_median=float(np.median(off)), off_p10=float(np.percentile(off, 10)),
                        off_p90=float(np.percentile(off, 90)), still_frames=int(len(off)))
         row["jitter_mrad"] = jitter
         out[name] = row
-        lag_txt = f"{lag[0]:4.1f} ({lag[0] * 1000 / 30:5.0f})" if lag else "      -       "
-        al = f"{lag[1]:6.3f} {lag[2]:5.2f}" if lag else "     -     -"
+        lag_txt = f"{lag[0]:4.2f} ({lag[0] * 1000 / 30:5.0f})"
+        al = f"{lag[1]:5.2f} {err_moving:7.1f}"
         of = (f"{row['off_median']:8.1f} {row['off_p10']:8.1f} {row['off_p90']:8.1f} {row['still_frames']:7d}"
               if len(off) else f"{'-':>8s} {'-':>8s} {'-':>8s} {0:7d}")
         print(f"{name:11s} {lag_txt:>14s} {al} | {of} | {jitter:7.2f}")
@@ -141,7 +145,12 @@ def main():
               f"rad, p10 {np.percentile(np.abs(Scat[held, j]), 10) if held.any() else float('nan'):.3f}, "
               f"p90 {np.percentile(np.abs(Scat[held, j]), 90) if held.any() else float('nan'):.3f}")
         out[name]["held_median"] = float(np.median(np.abs(Scat[held, j]))) if held.any() else None
+    for j, name in ((7, "right_grip"), (15, "left_grip")):
+        q = [0, 1, 5, 50, 95, 99, 100]
+        print(f"{name}: target percentiles {q}: {np.round(np.percentile(Acat[:, j], q), 3).tolist()}")
+        print(f"{' ' * len(name)}  measured percentiles      : {np.round(np.percentile(Scat[:, j], q), 3).tolist()}")
     if a.json:
+        os.makedirs(os.path.dirname(os.path.abspath(a.json)), exist_ok=True)
         with open(a.json, "w") as f:
             json.dump(out, f, indent=1)
         print(f"wrote {a.json}")
