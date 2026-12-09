@@ -320,6 +320,56 @@ StudentConfig two_sizes() {
 }
 }  // namespace
 
+// p15q: the encoders in chunks of 64 frames (backward runs each chunk again) give the same
+// actions and the same gradients as all 160 frames at once
+TEST(StudentPolicy, ChunkedEqualsWhole) {
+    const int T = 10, B = 16, TB = T * B, A = 5;
+    StudentConfig cfg = two_sizes();
+    cfg.aux_dim = 3;
+    StudentPolicy whole(cfg, TB, 11, TB), chunked(cfg, TB, 11, 64);
+    std::mt19937 g(12);
+    std::uniform_int_distribution<int> u(0, 255), sh(0, 2 * StudentPolicy::kShiftPad);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint8_t> img(size_t(TB) * cfg.frame_bytes());
+    for (auto& v : img) v = uint8_t(u(g));
+    std::vector<float> st(size_t(TB) * 4), dy(size_t(TB) * A), daux(size_t(TB) * 3);
+    for (auto& v : st) v = nd(g);
+    for (auto& v : dy) v = nd(g);
+    for (auto& v : daux) v = nd(g);
+    std::vector<int> shifts(size_t(TB) * cfg.cams * 2);
+    for (auto& v : shifts) v = sh(g);
+    forge::DeviceBuffer<uint8_t> dimg;
+    forge::DeviceBuffer<float> dst, ddy, ddaux;
+    forge::DeviceBuffer<int> dsh;
+    dimg.upload(img), dst.upload(st), ddy.upload(dy), ddaux.upload(daux), dsh.upload(shifts);
+    auto run = [&](StudentPolicy& p, std::vector<float>& y, std::vector<std::vector<float>>& grads) {
+        const float* a = p.forward(dst.data(), dimg.data(), dsh.data(), nullptr, nullptr, T, B, nullptr);
+        y.resize(size_t(TB) * A);
+        CUDA_CHECK(cudaMemcpy(y.data(), a, y.size() * 4, cudaMemcpyDeviceToHost));
+        p.backward(ddy.data(), nullptr, ddaux.data(), 0.5f);
+        std::vector<Tensor*> P, G;
+        p.params(P, G);
+        for (auto* t : G) grads.push_back(t->download());
+    };
+    std::vector<float> y1, y2;
+    std::vector<std::vector<float>> g1, g2;
+    run(whole, y1, g1);
+    run(chunked, y2, g2);
+    double worst_y = 0;
+    for (size_t i = 0; i < y1.size(); ++i) worst_y = std::max(worst_y, double(std::fabs(y1[i] - y2[i])));
+    EXPECT_LT(worst_y, 1e-5) << "the same actions";
+    ASSERT_EQ(g1.size(), g2.size());
+    double worst = 0;
+    for (size_t k = 0; k < g1.size(); ++k) {
+        double scale = 1e-6;
+        for (float v : g1[k]) scale = std::max(scale, double(std::fabs(v)));
+        for (size_t i = 0; i < g1[k].size(); ++i) worst = std::max(worst, double(std::fabs(g1[k][i] - g2[k][i])) / scale);
+    }
+    std::printf("student in 64-frame chunks vs 160 at once: actions differ by %.2e, gradients by %.2e (of each "
+                "tensor's largest)\n", worst_y, worst);
+    EXPECT_LT(worst, 1e-3) << "the same gradients (only the sums' order differs)";
+}
+
 TEST(StudentPolicy, PerCameraSizes) {
     const StudentConfig cfg = two_sizes();
     const size_t b0 = size_t(64) * 36 * 3, b1 = size_t(48) * 40 * 3;

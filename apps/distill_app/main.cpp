@@ -118,6 +118,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -272,13 +273,16 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
     std::unique_ptr<pipeline::CameraRig> trig;
     if (c.tstudent && !(c.trender == RS)) trig = task->make_rig(env->model(), N, c.trender);
     pipeline::CameraRig& tr_rig = trig ? *trig : *rig;
-    std::vector<uint8_t> tfull(TSC ? c.trender.max_bytes() : 0), tsimg(size_t(N) * tframe);
+    std::vector<uint8_t> tsimg(size_t(N) * tframe);
+    const int threads = std::max(1, std::min({int(std::thread::hardware_concurrency()), 32, N}));
+    std::vector<std::vector<uint8_t>> tfull_t(size_t(threads), std::vector<uint8_t>(TSC ? c.trender.max_bytes() : 0));
     std::vector<float> tnst(TSC ? size_t(N) * task->state : 0);
     const int TH = c.tstudent ? c.tstudent->config().hidden : 0;
     forge::DeviceBuffer<float> tdstate(TSC ? size_t(N) * task->state : 0), thid(size_t(N) * TH);
     forge::DeviceBuffer<uint8_t> tdimg(size_t(N) * tframe);
     const size_t tone = TC ? RS.bytes(0) : 0;  // an ONNX teacher: square images, all the same
-    std::vector<uint8_t> full(RS.max_bytes()), timg(size_t(N) * TC * tone), simg(size_t(N) * sframe);
+    std::vector<uint8_t> timg(size_t(N) * TC * tone), simg(size_t(N) * sframe);
+    std::vector<std::vector<uint8_t>> full_t(size_t(threads), std::vector<uint8_t>(RS.max_bytes()));
     std::vector<float> st(size_t(N) * task->state), tx(size_t(N) * E), noise(size_t(N) * CA), tchunk(size_t(N) * CA),
         plan(size_t(N) * CA), act(size_t(N) * task->act), nst(size_t(N) * task->state);
     for (int e = 0; e < N; ++e) std::copy(c.info.text.begin(), c.info.text.end(), tx.begin() + size_t(e) * E);
@@ -315,25 +319,37 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
                 }
                 std::fwrite(grid.data(), 1, grid.size(), cam_video);
             }
-            for (int e = 0; e < N; ++e) {
-                size_t o = size_t(e) * tframe;  // each camera's image in turn (p15p)
-                for (int j = 0; j < TSC; ++j) {
-                    const int k = c.tcams[size_t(j)];
-                    tr_rig.camera().copy_rgb(e, k, tfull.data());
-                    halve(tfull.data(), c.trender.w[size_t(k)], c.trender.h[size_t(k)], tsimg.data() + o);
-                    tr_rig.finish(e, k, tsimg.data() + o, TSS.w[size_t(j)], TSS.h[size_t(j)]);
-                    o += TSS.bytes(j);
+            // each env's images (copy out of the atlas, halve, the camera's effects) on all CPU
+            // threads (p15q: the effects made this the slow part; each env is its own work)
+            auto images = [&](int t) {
+                std::vector<uint8_t>& tf = tfull_t[size_t(t)];
+                std::vector<uint8_t>& fu = full_t[size_t(t)];
+                for (int e = int(int64_t(N) * t / threads); e < int(int64_t(N) * (t + 1) / threads); ++e) {
+                    size_t o = size_t(e) * tframe;  // each camera's image in turn (p15p)
+                    for (int j = 0; j < TSC; ++j) {
+                        const int k = c.tcams[size_t(j)];
+                        tr_rig.camera().copy_rgb(e, k, tf.data());
+                        halve(tf.data(), c.trender.w[size_t(k)], c.trender.h[size_t(k)], tsimg.data() + o);
+                        tr_rig.finish(e, k, tsimg.data() + o, TSS.w[size_t(j)], TSS.h[size_t(j)]);
+                        o += TSS.bytes(j);
+                    }
+                    for (int j = 0; j < TC; ++j)
+                        rig->camera().copy_rgb(e, c.info.cameras[j], timg.data() + (size_t(e) * TC + j) * tone);
+                    o = size_t(e) * sframe;
+                    for (int j = 0; j < SC; ++j) {
+                        const int k = c.scams[size_t(j)];
+                        rig->camera().copy_rgb(e, k, fu.data());
+                        halve(fu.data(), RS.w[size_t(k)], RS.h[size_t(k)], simg.data() + o);
+                        rig->finish(e, k, simg.data() + o, SS.w[size_t(j)], SS.h[size_t(j)]);  // p15q: the camera's effects
+                        o += SS.bytes(j);
+                    }
                 }
-                for (int j = 0; j < TC; ++j)
-                    rig->camera().copy_rgb(e, c.info.cameras[j], timg.data() + (size_t(e) * TC + j) * tone);
-                o = size_t(e) * sframe;
-                for (int j = 0; j < SC; ++j) {
-                    const int k = c.scams[size_t(j)];
-                    rig->camera().copy_rgb(e, k, full.data());
-                    halve(full.data(), RS.w[size_t(k)], RS.h[size_t(k)], simg.data() + o);
-                    rig->finish(e, k, simg.data() + o, SS.w[size_t(j)], SS.h[size_t(j)]);  // p15q: the camera's effects
-                    o += SS.bytes(j);
-                }
+            };
+            {
+                std::vector<std::thread> pool;
+                for (int t = 1; t < threads; ++t) pool.emplace_back(images, t);
+                images(0);
+                for (auto& th : pool) th.join();
             }
             for (int e = 0; e < N; ++e)
                 std::copy(h.obs.begin() + size_t(e) * D, h.obs.begin() + size_t(e) * D + task->state,

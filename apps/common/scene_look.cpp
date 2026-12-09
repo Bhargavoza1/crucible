@@ -16,16 +16,46 @@ float linear_to_srgb(float c) { return c <= 0.0031308f ? c * 12.92f : 1.055f * s
 
 struct Luts {
     float to_lin[256];
-    static constexpr int kN = 4096;  // linear 0..1 -> display 0..1
+    static constexpr int kN = 16384;  // linear 0..1 -> display 0..1 (nearest: under 1/1000 off)
     float to_srgb[kN + 1];
+    static constexpr int kNoise = 4096;  // standard normal numbers (the noise picks them by hash)
+    float normal[kNoise];
     Luts() {
         for (int i = 0; i < 256; ++i) to_lin[i] = srgb_to_linear(float(i) / 255.0f);
-        for (int i = 0; i <= kN; ++i) to_srgb[i] = linear_to_srgb(float(i) / float(kN));
+        for (int i = 0; i <= kN; ++i) to_srgb[i] = linear_to_srgb((float(i) + 0.5f) / float(kN));
+        // the normal distribution's quantiles at evenly spaced probabilities (Acklam's
+        // inverse, refined by one Newton step): an exact normal histogram
+        for (int i = 0; i < kNoise; ++i) normal[i] = inverse_normal((double(i) + 0.5) / double(kNoise));
     }
     float srgb(float lin) const {
-        const float x = std::min(std::max(lin, 0.0f), 1.0f) * float(kN);
-        const int i = std::min(int(x), kN - 1);
-        return to_srgb[i] + (x - float(i)) * (to_srgb[i + 1] - to_srgb[i]);
+        const int i = int(std::min(std::max(lin, 0.0f), 1.0f) * float(kN));
+        return to_srgb[std::min(i, kN)];
+    }
+    static float inverse_normal(double p) {
+        static const double a[] = {-3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02,
+                                   1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00};
+        static const double b[] = {-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02,
+                                   6.680131188771972e+01, -1.328068155288572e+01};
+        static const double c[] = {-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00,
+                                   -2.549732539343734e+00, 4.374664141464968e+00, 2.938163982698783e+00};
+        static const double d[] = {7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00,
+                                   3.754408661907416e+00};
+        double x;
+        if (p < 0.02425) {
+            const double q = std::sqrt(-2 * std::log(p));
+            x = (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) /
+                ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1);
+        } else if (p > 1 - 0.02425) {
+            const double q = std::sqrt(-2 * std::log(1 - p));
+            x = -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) /
+                ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1);
+        } else {
+            const double q = p - 0.5, r = q * q;
+            x = (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q /
+                (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1);
+        }
+        const double e = 0.5 * std::erfc(-x / std::sqrt(2.0)) - p;  // one Newton step
+        return float(x - e * std::sqrt(2.0 * 3.14159265358979) * std::exp(x * x / 2));
     }
 };
 const Luts& luts() {
@@ -40,12 +70,6 @@ inline uint64_t mix64(uint64_t z) {
     z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
     return z ^ (z >> 31);
 }
-inline float gauss(uint64_t key) {
-    const uint64_t r = mix64(key);
-    // Irwin-Hall of 4 uniforms (16 bits each): mean 2, variance 1/3
-    const float s = float(r & 0xffff) + float((r >> 16) & 0xffff) + float((r >> 32) & 0xffff) + float(r >> 48);
-    return (s * (1.0f / 65536.0f) - 2.0f) * 1.7320508f;
-}
 
 }  // namespace
 
@@ -55,69 +79,85 @@ void ImageLook::apply(uint8_t* rgb, int w, int h, uint64_t frame) const {
     const size_t n = size_t(w) * size_t(h);
     thread_local std::vector<float> img, tmp;
     img.resize(3 * n), tmp.resize(3 * n);
-    for (size_t i = 0; i < 3 * n; ++i) img[i] = L.to_lin[rgb[i]];
+    {
+        float* __restrict__ im = img.data();
+        const float* __restrict__ lut = L.to_lin;
+        for (size_t i = 0; i < 3 * n; ++i) im[i] = lut[rgb[i]];
+    }
     const float sigma = blur * float(w) / 256.0f;
-    if (sigma > 0.05f) {  // separable gaussian, edges repeated
+    if (sigma > 0.05f) {  // separable gaussian, edges repeated; whole rows at a time (vectorizes)
         const int r = std::min(8, int(std::ceil(2.5f * sigma)));
         float k[17];
         float ks = 0;
         for (int i = -r; i <= r; ++i) ks += (k[i + r] = std::exp(-0.5f * float(i * i) / (sigma * sigma)));
         for (int i = 0; i <= 2 * r; ++i) k[i] /= ks;
-        for (int y = 0; y < h; ++y)
-            for (int x = 0; x < w; ++x)
-                for (int c = 0; c < 3; ++c) {
-                    float s = 0;
-                    for (int i = -r; i <= r; ++i) {
-                        const int xx = std::min(std::max(x + i, 0), w - 1);
-                        s += k[i + r] * img[(size_t(y) * w + size_t(xx)) * 3 + size_t(c)];
-                    }
-                    tmp[(size_t(y) * w + size_t(x)) * 3 + size_t(c)] = s;
-                }
-        for (int y = 0; y < h; ++y)
-            for (int x = 0; x < w; ++x)
-                for (int c = 0; c < 3; ++c) {
-                    float s = 0;
-                    for (int i = -r; i <= r; ++i) {
-                        const int yy = std::min(std::max(y + i, 0), h - 1);
-                        s += k[i + r] * tmp[(size_t(yy) * w + size_t(x)) * 3 + size_t(c)];
-                    }
-                    img[(size_t(y) * w + size_t(x)) * 3 + size_t(c)] = s;
-                }
+        const size_t row = size_t(w) * 3;
+        thread_local std::vector<float> pad;
+        pad.resize(size_t(w + 2 * r) * 3);
+        for (int y = 0; y < h; ++y) {  // across: the row with its edge pixels repeated r times
+            const float* src = img.data() + size_t(y) * row;
+            for (int x = -r; x < w + r; ++x) {
+                const float* p = src + size_t(std::min(std::max(x, 0), w - 1)) * 3;
+                float* d = pad.data() + size_t(x + r) * 3;
+                d[0] = p[0], d[1] = p[1], d[2] = p[2];
+            }
+            float* out = tmp.data() + size_t(y) * row;
+            for (size_t q = 0; q < row; ++q) out[q] = 0.0f;
+            for (int i = 0; i <= 2 * r; ++i) {
+                const float* p = pad.data() + size_t(i) * 3;
+                const float ki = k[i];
+                for (size_t q = 0; q < row; ++q) out[q] += ki * p[q];
+            }
+        }
+        for (int y = 0; y < h; ++y) {  // down: whole rows
+            float* out = img.data() + size_t(y) * row;
+            for (size_t q = 0; q < row; ++q) out[q] = 0.0f;
+            for (int i = -r; i <= r; ++i) {
+                const float* p = tmp.data() + size_t(std::min(std::max(y + i, 0), h - 1)) * row;
+                const float ki = k[i + r];
+                for (size_t q = 0; q < row; ++q) out[q] += ki * p[q];
+            }
+        }
     }
     // display-value curve (gamma, black level) as a table
-    constexpr int kG = 1024;
-    float curve[kG + 1];
+    constexpr int kG = 2048;  // display value -> the output byte (nearest: under 1/8 of a step off)
+    uint8_t curve[kG + 1];
     for (int i = 0; i <= kG; ++i) {
         const float v = float(i) / float(kG);
-        curve[i] = lift + (1.0f - lift) * (gamma == 1.0f ? v : std::pow(v, gamma));
+        const float o = lift + (1.0f - lift) * (gamma == 1.0f ? v : std::pow(v, gamma));
+        curve[i] = uint8_t(std::min(std::max(o, 0.0f), 1.0f) * 255.0f + 0.5f);
     }
     const bool noisy = noise_read > 0.0f || noise_shot > 0.0f;
     const uint64_t key0 = mix64(seed ^ (frame * 0x2545f4914f6cdd1dull));
     // flicker: this frame's brightness, 1 +- flicker (uniform; mains-powered lights and the
     // camera's auto exposure)
     const float fl = 1.0f + flicker * (float(mix64(key0 ^ 0xf11cull) >> 40) * (2.0f / 16777216.0f) - 1.0f);
-    const float iw = 2.0f / float(w), ih = 2.0f / float(h);
+    // locals: rgb is uint8_t*, which may alias anything, so the compiler would reload every
+    // member and pointer after each store
+    const float iw = 2.0f / float(w), ih = 2.0f / float(h), vig = 0.5f * vignette, sat = saturation;
+    const float g0 = gain[0] * fl, g1 = gain[1] * fl, g2 = gain[2] * fl, shot = noise_shot, read2 = noise_read * noise_read;
+    const float* __restrict__ src = img.data();
+    uint8_t* __restrict__ dst = rgb;
+    const uint8_t* __restrict__ cv = curve;
     for (int y = 0; y < h; ++y) {
         const float dy = (float(y) + 0.5f) * ih - 1.0f;
         for (int x = 0; x < w; ++x) {
             const float dx = (float(x) + 0.5f) * iw - 1.0f;
-            const float v = 1.0f - vignette * 0.5f * (dx * dx + dy * dy);  // the corners: r^2 = 2 -> 1 - vignette
-            const size_t p = size_t(y) * w + size_t(x);
-            float d[3];
-            for (int c = 0; c < 3; ++c) {
-                float lin = img[3 * p + size_t(c)] * gain[c] * v * fl;
-                if (noisy) {
-                    const float s = std::sqrt(noise_shot * std::max(lin, 0.0f) + noise_read * noise_read);
-                    lin += s * gauss(key0 + 3 * p + size_t(c));
-                }
-                d[c] = L.srgb(lin);
+            const float v = 1.0f - vig * (dx * dx + dy * dy);  // the corners: r^2 = 2 -> 1 - vignette
+            const size_t p = 3 * (size_t(y) * size_t(w) + size_t(x));
+            float lin[3] = {src[p] * g0 * v, src[p + 1] * g1 * v, src[p + 2] * g2 * v};
+            if (noisy) {  // one hash per pixel: three 12-bit picks of the normal table
+                const uint64_t r = mix64(key0 + p);
+                for (int c = 0; c < 3; ++c)
+                    lin[c] += std::sqrt(shot * std::max(lin[c], 0.0f) + read2) *
+                              L.normal[(r >> (12 * c)) & uint64_t(Luts::kNoise - 1)];
             }
-            const float Y = 0.299f * d[0] + 0.587f * d[1] + 0.114f * d[2];
-            for (int c = 0; c < 3; ++c) {
-                const float s = std::min(std::max(Y + saturation * (d[c] - Y), 0.0f), 1.0f) * float(kG);
-                const int i = std::min(int(s), kG - 1);
-                const float o = curve[i] + (s - float(i)) * (curve[i + 1] - curve[i]);
-                rgb[3 * p + size_t(c)] = uint8_t(std::lround(std::min(std::max(o, 0.0f), 1.0f) * 255.0f));
+            const float d0 = L.srgb(lin[0]), d1 = L.srgb(lin[1]), d2 = L.srgb(lin[2]);
+            const float Y = 0.299f * d0 + 0.587f * d1 + 0.114f * d2;
+            const float d[3] = {d0, d1, d2};
+            for (int c = 0; c < 3; ++c) {  // saturation, then the gamma / black level curve (nearest)
+                const int i = int(std::min(std::max(Y + sat * (d[c] - Y), 0.0f), 1.0f) * float(kG) + 0.5f);
+                dst[p + size_t(c)] = cv[i];
             }
         }
     }

@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "forge/util/cuda_check.h"
 #include "temper/algos/bc/bc_ops.h"
 #include "temper/algos/student/student_ops.h"
 #include "temper/nn/activations.h"
@@ -14,7 +15,7 @@
 
 namespace temper {
 
-StudentPolicy::StudentPolicy(const StudentConfig& cfg, int max_tb, uint64_t seed)
+StudentPolicy::StudentPolicy(const StudentConfig& cfg, int max_tb, uint64_t seed, int enc_chunk)
     : cfg_(cfg), max_tb_(max_tb), gru_(cfg.hidden, cfg.hidden, seed * 1000 + 999) {
     if (cfg.state_dim <= 0 || cfg.act_dim <= 0 || cfg.cams < 0 || cfg.hidden <= 0 || cfg.aux_dim < 0 || max_tb <= 0)
         throw std::runtime_error("StudentPolicy: bad sizes");
@@ -25,11 +26,13 @@ StudentPolicy::StudentPolicy(const StudentConfig& cfg, int max_tb, uint64_t seed
         if (cfg.w_of(c) < 36 || cfg.h_of(c) < 36) throw std::runtime_error("StudentPolicy: images must be at least 36 x 36");
     if (cfg.height == cfg.size) cfg_.height = 0;  // square: one way to write it (checkpoints as before)
     uint64_t s = seed * 1000;
+    if (enc_chunk <= 0) throw std::runtime_error("StudentPolicy: enc_chunk must be > 0");
+    chunk_ = std::min(max_tb, enc_chunk);
     size_t img_total = 0;
     for (int c = 0; c < cfg.cams; ++c) {
         const int W = cfg.w_of(c), H = cfg.h_of(c);
         img_off_.push_back(img_total);
-        img_total += size_t(max_tb) * 3 * H * W;
+        img_total += size_t(chunk_) * 3 * H * W;
         auto e = std::make_unique<Sequential>();
         const int p5 = cfg.full_view ? 2 : 0, p3 = cfg.full_view ? 1 : 0;  // p15q: every pixel seen
         auto c1 = std::make_unique<Conv2d>(3, H, W, 32, 5, 2, p5, ++s);
@@ -61,7 +64,12 @@ StudentPolicy::StudentPolicy(const StudentConfig& cfg, int max_tb, uint64_t seed
         e->add(std::make_unique<Relu>(n4));
         e->add(std::make_unique<Linear>(n4, kFeature, ++s));
         e->add(std::make_unique<LayerNorm>(kFeature));
-        e->allocate(max_tb);
+        e->allocate(chunk_);
+        std::vector<Tensor*> ep, eg;
+        e->params(ep, eg);
+        std::vector<Tensor> sums(eg.size());
+        for (size_t k = 0; k < eg.size(); ++k) sums[k].resize(eg[k]->rows, eg[k]->cols);
+        enc_gsum_.push_back(std::move(sums));
         enc_.push_back(std::move(e));
     }
     state_.add(std::make_unique<Linear>(cfg.state_dim, kStateHidden, ++s));
@@ -85,7 +93,7 @@ StudentPolicy::StudentPolicy(const StudentConfig& cfg, int max_tb, uint64_t seed
         daux_cat_.resize(max_tb, cat_dim_);
     }
     if (img_total > size_t(std::numeric_limits<int>::max()))
-        throw std::runtime_error("StudentPolicy: the images of max_tb samples are too many floats for one tensor");
+        throw std::runtime_error("StudentPolicy: a chunk's images are too many floats for one tensor");
     if (cfg.cams > 0) img_.resize(1, int(img_total));
     cat_.resize(max_tb, cat_dim_);
     dcat_.resize(max_tb, cat_dim_);
@@ -103,14 +111,9 @@ const float* StudentPolicy::forward(const float* state, const uint8_t* images, c
     T_ = T, B_ = B;
     if (cfg_.cams > 0) {
         if (!images) throw std::runtime_error("StudentPolicy: this policy needs images");
-        const size_t frame = cfg_.frame_bytes();
-        for (int c = 0; c < cfg_.cams; ++c) {
-            float* in = img_.data() + img_off_[size_t(c)];
-            student::camera_to_input(images, TB, frame, cfg_.cam_offset(c), cfg_.h_of(c), cfg_.w_of(c), shifts, c, cfg_.cams,
-                                     kShiftPad, in, stream);
-            const float* f = enc_[c]->forward(in, TB, stream);
-            bc::copy_columns(f, kFeature, 0, cat_.data(), cat_dim_, c * kFeature, TB, kFeature, stream);
-        }
+        images_ = images, shifts_ = shifts;  // backward runs the chunks again (they must stay valid)
+        for (int c = 0; c < cfg_.cams; ++c)
+            for (int r0 = 0; r0 < TB; r0 += chunk_) encode(c, r0, std::min(chunk_, TB - r0), stream);
     }
     const float* h = state_.forward(state, TB, stream);
     bc::copy_columns(h, kStateHidden, 0, cat_.data(), cat_dim_, cfg_.cams * kFeature, TB, kStateHidden, stream);
@@ -118,6 +121,15 @@ const float* StudentPolicy::forward(const float* state, const uint8_t* images, c
     const float* p = pre_.forward(cat_.data(), TB, stream);
     gru_.forward(p, h0, reset, T, B, gy_.data(), stream);
     return head_.forward(gy_.data(), TB, stream);
+}
+
+void StudentPolicy::encode(int c, int r0, int n, cudaStream_t stream) {
+    const size_t frame = cfg_.frame_bytes();
+    float* in = img_.data() + img_off_[size_t(c)];
+    student::camera_to_input(images_ + size_t(r0) * frame, n, frame, cfg_.cam_offset(c), cfg_.h_of(c), cfg_.w_of(c),
+                             shifts_ ? shifts_ + size_t(r0) * cfg_.cams * 2 : nullptr, c, cfg_.cams, kShiftPad, in, stream);
+    const float* f = enc_[size_t(c)]->forward(in, n, stream);
+    bc::copy_columns(f, kFeature, 0, cat_.data() + size_t(r0) * cat_dim_, cat_dim_, c * kFeature, n, kFeature, stream);
 }
 
 const float* StudentPolicy::last_hidden() const {
@@ -135,7 +147,27 @@ void StudentPolicy::backward(const float* dy, cudaStream_t stream, const float* 
     }
     for (int c = 0; c < cfg_.cams; ++c) {
         bc::copy_columns(dcat_.data(), cat_dim_, c * kFeature, denc_.data(), kFeature, 0, TB, kFeature, stream);
-        enc_[c]->backward(denc_.data(), TB, stream, nullptr);
+        // chunk by chunk from the last (its activations are still there from forward); the
+        // others run forward again first. Each chunk's gradients add up in enc_gsum_.
+        std::vector<Tensor*> ep, eg;
+        enc_[size_t(c)]->params(ep, eg);
+        auto& sum = enc_gsum_[size_t(c)];
+        const int last = (TB - 1) / chunk_ * chunk_;
+        for (int r0 = last; r0 >= 0; r0 -= chunk_) {
+            const int n = std::min(chunk_, TB - r0);
+            if (r0 != last) {
+                // the features it writes are the same as before (cat_ is not used again)
+                encode(c, r0, n, stream);
+            }
+            enc_[size_t(c)]->backward(denc_.data() + size_t(r0) * kFeature, n, stream, nullptr);
+            for (size_t k = 0; k < eg.size(); ++k) {
+                if (r0 == last)
+                    CUDA_CHECK(cudaMemcpyAsync(sum[k].data(), eg[k]->data(), eg[k]->size() * sizeof(float),
+                                               cudaMemcpyDeviceToDevice, stream));
+                else
+                    student::add_scaled(sum[k].data(), eg[k]->data(), int(eg[k]->size()), 1.0f, stream);
+            }
+        }
     }
     bc::copy_columns(dcat_.data(), cat_dim_, cfg_.cams * kFeature, dstate_.data(), kStateHidden, 0, TB, kStateHidden,
                      stream);
@@ -143,7 +175,11 @@ void StudentPolicy::backward(const float* dy, cudaStream_t stream, const float* 
 }
 
 void StudentPolicy::params(std::vector<Tensor*>& p, std::vector<Tensor*>& g) {
-    for (auto& e : enc_) e->params(p, g);
+    for (size_t c = 0; c < enc_.size(); ++c) {  // the encoders' gradients: their sums over the chunks
+        std::vector<Tensor*> eg;
+        enc_[c]->params(p, eg);
+        for (auto& t : enc_gsum_[c]) g.push_back(&t);
+    }
     state_.params(p, g);
     pre_.params(p, g);
     gru_.params(p, g);

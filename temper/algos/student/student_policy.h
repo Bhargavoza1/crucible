@@ -76,10 +76,17 @@ public:
     static constexpr int kFeature = 256, kStateHidden = 128;
     static constexpr int kShiftPad = 4;
     static constexpr int kAuxHidden = 256;
+    // p15q: the camera encoders run on at most this many frames at a time. Training keeps
+    // only each frame's features, then backward runs each chunk again (forward, then
+    // backward: activation checkpointing), so the encoders' GPU memory does not grow with
+    // T * B (the drawer's 256 x 144 + 2 x 192 x 120 images: about 18 MB per frame, so 512
+    // frames at once were about 10 GB). The same numbers as one big batch.
+    static constexpr int kEncChunk = 64;
 
     // Buffers for up to max_tb frames per forward (T * B). Weights as PyTorch's
     // defaults, from 'seed'.
-    StudentPolicy(const StudentConfig& cfg, int max_tb, uint64_t seed);
+    // enc_chunk: the encoders' chunk (kEncChunk; tests compare chunked with whole)
+    StudentPolicy(const StudentConfig& cfg, int max_tb, uint64_t seed, int enc_chunk = kEncChunk);
 
     // state: device [T * B][state_dim] (normalized); images: device uint8; shifts:
     // device int [T * B][cams][2] or null; reset: device [T * B] or null; h0: device
@@ -116,8 +123,13 @@ private:
     std::vector<std::unique_ptr<Sequential>> enc_;
     Sequential state_, pre_, head_, aux_;
     Gru gru_;
-    Tensor img_;                  // the encoders' inputs: camera c's [max_tb][3][h][w] at img_off_[c]
+    Tensor img_;                  // an encoder chunk's input: camera c's [chunk][3][h][w] at img_off_[c]
     std::vector<size_t> img_off_;
+    int chunk_ = 1;               // the encoders' batch (kEncChunk or less)
+    std::vector<std::vector<Tensor>> enc_gsum_;  // per encoder: its gradients summed over the chunks
+    const uint8_t* images_ = nullptr;  // the last forward's (backward runs the chunks again)
+    const int* shifts_ = nullptr;
+    void encode(int c, int r0, int n, cudaStream_t stream);  // chunk [r0, r0 + n) of camera c into cat_
     Tensor cat_, dcat_;           // [max_tb][cat_dim]
     Tensor gy_, dgy_, dpre_;      // GRU output and gradients [max_tb][hidden]
     Tensor denc_, dstate_;
