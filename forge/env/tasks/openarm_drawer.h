@@ -90,7 +90,10 @@
 //   episode: ends (terminated) when done; at most 900 steps (30 s).
 //   reward: success +20 at the done step; penalties per second, both arms: joint_limits,
 //      arms, table, push (a marker sliding on the table, not held), approach (a hand fast
-//      near a marker it does not hold), jerk, action_rate (openarm_handover's weights);
+//      near a marker it does not hold), jerk, action_rate (openarm_handover's weights; the
+//      joints only); grip_switch (p15w: w_grip_switch x each gripper action's change per
+//      step, 0.05: a full open <-> close switch costs 0.1, a flicker of dozens costs several;
+//      the +20 for success dwarfs the few switches the task needs);
 //      wrong (-5 per second the blue marker is in drawer 1). progress (dense,
 //      potential-based, w_progress 1): before the red marker is in: up to 1 (the left
 //      hand at drawer 1's handle while it is closed) + up to 4 (drawer 1's opening) +
@@ -318,6 +321,7 @@ struct OpenArmDrawerTask {
         float w_limits = 2.0f, limit_soft = 0.95f, w_arms = 2.0f, w_table = 10.0f, table_touch = 0.002f;
         float w_push = 80.0f, w_approach = 4.0f, approach_speed = 0.15f, approach_dist = 0.06f;
         float w_jerk = 1e-5f, w_rate = 1.0f;
+        float w_grip_switch = 0.05f;  // p15w: per unit of a gripper action's change in one step
         float w_progress = 1.0f, phi_in = 20.0f, phi_reach = 1.0f, phi_grasp = 2.0f, phi_carry = 2.0f,
               phi_drawer = 4.0f, phi_home = 2.0f;
         float phi_reach_dist = 0.10f, phi_carry_far = 0.20f, phi_carry_near = 0.02f, phi_home_dist = 0.05f;
@@ -1182,10 +1186,11 @@ struct OpenArmDrawerTask {
     FORGE_HD static bool success(const Params& p, const EnvView& v, int e) { return failed(p, v, e); }
 
     // ---- reward ----
-    static constexpr int kRewardTerms = 10;
+    static constexpr int kRewardTerms = 11;
     static const char* reward_term_name(int k) {
-        static const char* const n[kRewardTerms] = {"success", "wrong",    "joint_limits", "arms",        "table",
-                                                    "push",    "approach", "jerk",         "action_rate", "progress"};
+        static const char* const n[kRewardTerms] = {"success",     "wrong",    "joint_limits", "arms",
+                                                    "table",       "push",     "approach",     "jerk",
+                                                    "action_rate", "progress", "grip_switch"};
         return n[k];
     }
     FORGE_HD static float potential(const Params& p, const EnvView& v, int e, const Fk& f) {
@@ -1313,6 +1318,9 @@ struct OpenArmDrawerTask {
                 r2 += (act[i] - prev[i]) * (act[i] - prev[i]);
             }
         t[8] = -p.w_rate * r2 * dt;
+        float g1 = 0.0f;  // p15w: the grippers' action changes (not per second: per switch)
+        for (int s = 0; s < kSides; ++s) g1 += fabsf(act[act_off(s) + kArm] - prev[act_off(s) + kArm]);
+        t[10] = -p.w_grip_switch * g1;
         if (v.task_state) {
             float* ts = v.task_state + size_t(e) * kTaskState;
             if (p.w_progress != 0.0f) {

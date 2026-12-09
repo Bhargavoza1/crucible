@@ -258,8 +258,9 @@ TEST(OpenArmDrawer, ExpertDoesTask) {
     }
     const auto m = env->read_reward_terms();
     const auto& names = env->reward_term_names();
-    ASSERT_EQ(names.size(), 10u);
+    ASSERT_EQ(names.size(), 11u);
     ASSERT_EQ(names[9], "progress");
+    ASSERT_EQ(names[10], "grip_switch");
     const char* stage_name[T::kStages] = {"start", "opened", "held", "in drawer", "closed", "done"};
     std::printf("openarm_drawer expert: %d / %d done (mean %d steps); stages reached:", done, N,
                 steps_done / std::max(1, done));
@@ -273,6 +274,9 @@ TEST(OpenArmDrawer, ExpertDoesTask) {
         std::printf(" %s %.2f", names[k].c_str(), m[k] * T::kMaxEpisodeSteps * N / std::max(1, done_all));
     std::printf("; return %.2f\n", ret / std::max(1, done));
     EXPECT_GE(done, N * 85 / 100);
+    // p15w: the expert's few gripper switches (left about 6, right about 3; 2 per full switch
+    // x 0.05) cost under 1.5 per episode
+    EXPECT_GT(m[10] * T::kMaxEpisodeSteps * N / std::max(1, done_all), -1.5);
 }
 
 // p15s: each episode places the cabinet anew (+-3 cm in x and y, +-5 degrees), the envs

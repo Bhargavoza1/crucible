@@ -101,7 +101,7 @@
 // Options: task (openarm_pick_place | openarm_stack | openarm_handover | openarm_drawer), teacher (an .onnx, a student .bin or expert), image_size, info, device (ONNX Runtime: cpu | cuda), student_cameras, exec,
 // envs, teacher_envs, rounds, data_seed, teacher_frames, dagger_frames, teacher_frac,
 // train_steps, batch, seq, burn_in, lr, seed, out, load, eval_envs, eval_seed,
-// eval_teacher, record, aux_weight, teacher_round, dagger_train_steps, keep_rounds, reset_every, teacher_noise, backend (gpu |
+// eval_teacher, record, aux_weight, progress_every (p15w: a line every N Adam steps, 1000), teacher_round, dagger_train_steps, keep_rounds, reset_every, teacher_noise, backend (gpu |
 // cpu env), camera_video (p15f: during the eval, a video of env 0's cameras, all of
 // them, 2 per row at the render size, one frame per decision; needs ffmpeg; e.g.
 // --rounds 0 --load <student> --eval_envs 1 --camera_video cams.mp4), dagger_max_steps (p15e: the student's DAgger episodes end after this many
@@ -605,9 +605,28 @@ struct TrainLoss {
     double chunk = 0, aux = 0;  // means over the steps
 };
 
+// p15w: a progress line every 'every' Adam steps of a round (a long round printed nothing
+// until its end): steps done, the loss over the last ones, time so far, time left
+struct Progress {
+    int done = 0, total = 0, every = 1000, round = 0;
+    double sum = 0, aux = 0;
+    int n = 0;
+    Clock::time_point t0 = Clock::now();
+    void step(double l, double la) {
+        ++done, ++n, sum += l, aux += la;
+        if (every <= 0 || (done % every != 0 && done != total)) return;
+        const double s = since(t0), left = done > 0 ? s / done * (total - done) : 0.0;
+        std::printf("round %d: step %d / %d, loss %.4f, aux loss %.4f (the last %d steps); %.1f min, about %.1f min left\n",
+                    round, done, total, sum / n, aux / n, n, s / 60.0, left / 60.0);
+        std::fflush(stdout);
+        sum = aux = 0.0, n = 0;
+    }
+};
+
 // 'steps' Adam steps on windows of the two buffers. Returns the mean losses.
 TrainLoss train(Ctx& c, const Buffer& teach, const Buffer& dag, float teacher_frac, temper::Adam& adam,
-                temper::GradClip& clip, TrainBatch& tb, int steps, int L, int B, int burn_in) {
+                temper::GradClip& clip, TrainBatch& tb, int steps, int L, int B, int burn_in,
+                Progress* prog = nullptr) {
     const Picker pt(teach, L), pd(dag, L);
     if (pt.eps.empty() && pd.eps.empty()) throw std::runtime_error("no episode has --seq decisions");
     std::uniform_real_distribution<float> u01(0.0f, 1.0f);
@@ -667,6 +686,7 @@ TrainLoss train(Ctx& c, const Buffer& teach, const Buffer& dag, float teacher_fr
         CUDA_CHECK(cudaStreamSynchronize(c.stream));  // also: the host buffers are free again
         sum += l;
         aux_sum += la;
+        if (prog) prog->step(l, la);
     }
     return TrainLoss{sum / std::max(1, steps), aux_sum / std::max(1, steps)};
 }
@@ -675,7 +695,7 @@ TrainLoss train(Ctx& c, const Buffer& teach, const Buffer& dag, float teacher_fr
 // episodes at a time (per_group steps each; the next group loads meanwhile).
 TrainLoss train_demos(Ctx& c, DemoSource& src, const Buffer& dag, float teacher_frac, temper::Adam& adam,
                       temper::GradClip& clip, TrainBatch& tb, int steps, int L, int B, int burn_in, int per_group,
-                      int threads) {
+                      int threads, Progress* prog) {
     TrainLoss sum;
     int done = 0;
     std::future<Buffer> next = std::async(std::launch::async, [&]() { return src.load(threads); });
@@ -683,7 +703,7 @@ TrainLoss train_demos(Ctx& c, DemoSource& src, const Buffer& dag, float teacher_
         const Buffer group = next.get();
         const int n = std::min(per_group, steps - done);
         if (done + n < steps) next = std::async(std::launch::async, [&]() { return src.load(threads); });
-        const TrainLoss l = train(c, group, dag, teacher_frac, adam, clip, tb, n, L, B, burn_in);
+        const TrainLoss l = train(c, group, dag, teacher_frac, adam, clip, tb, n, L, B, burn_in, prog);
         sum.chunk += l.chunk * n, sum.aux += l.aux * n;
         done += n;
     }
@@ -759,6 +779,8 @@ int main(int argc, char** argv) {
         // p15v: BC from IK data on disk (record_app --student_images)
         const std::string demos = cfg.get_string("demos", "");
         const int demo_group = cfg.get_int("demo_group", 256), demo_steps_opt = cfg.get_int("demo_steps", 0);
+        // p15w: a progress line every this many Adam steps (0: none)
+        const int progress_every = cfg.get_int("progress_every", 1000);
         const bool aux_given = cfg.has("aux_weight");
         float aux_weight = cfg.get_float("aux_weight", task->aux_dim > 0 ? 1.0f : 0.0f);
         for (const auto& k : cfg.unused_keys())
@@ -1074,10 +1096,12 @@ int main(int argc, char** argv) {
                 }
             }
             const auto t0 = Clock::now();
+            Progress prog;
+            prog.total = steps, prog.round = round, prog.every = progress_every;
             const TrainLoss loss =
-                demos.empty() ? train(c, teach, dag, teacher_frac, adam, clip, tb, steps, L, B, burn_in)
+                demos.empty() ? train(c, teach, dag, teacher_frac, adam, clip, tb, steps, L, B, burn_in, &prog)
                               : train_demos(c, src, dag, teacher_frac, adam, clip, tb, steps, L, B, burn_in, demo_steps,
-                                            load_threads);
+                                            load_threads, &prog);
             char aux_txt[48] = "";
             if (c.aux_weight > 0.0f) std::snprintf(aux_txt, sizeof(aux_txt), ", aux loss %.4f", loss.aux);
             if (demos.empty())
