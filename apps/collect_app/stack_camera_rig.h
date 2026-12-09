@@ -6,6 +6,7 @@
 // left wrist, ceiling, right wrist; OpenArmStackTask::cameras, the same in both tasks),
 // by flux::BatchCamera. Forward kinematics on the host from
 // qpos, so it works with both env backends.
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -16,10 +17,15 @@
 
 class StackCameraRig {
 public:
-    // lod (p15g): the .cmesh's level of detail the cameras draw: 0 all of the meshes'
-    // triangles (as the viewer), 1 the small one (faster)
-    StackCameraRig(const forge::RobotModel& m, int num_envs, int size, const std::string& shader_dir,
-                   const std::string& cmesh, int lod = 1);
+    // The cameras of one env from its qpos (runs forward kinematics into w): kCameras views.
+    using CamerasFn = std::function<void(const forge::ModelView& mv, const float* qpos, forge::DynamicsWork& w,
+                                         flux::CameraView* out)>;
+    // width x height: each image's pixels. lod (p15g): the .cmesh's level of detail the
+    // cameras draw: 0 all of the meshes' triangles (as the viewer), 1 the small one
+    // (faster). cams (p15j): where the cameras are (null: OpenArmStackTask::cameras, the
+    // cell's; openarm_drawer passes its real robot's)
+    StackCameraRig(const forge::RobotModel& m, int num_envs, int width, int height, const std::string& shader_dir,
+                   const std::string& cmesh, int lod = 1, CamerasFn cams = nullptr);
     // qpos: num_envs * nq (host); then the images are in camera()
     // obs (num_envs x obs_dim): needed when the task has boxes that follow the obs (the
     // handover's target border)
@@ -33,6 +39,7 @@ public:
 private:
     const forge::RobotModel& m_;
     forge::OpenArmStackTask::Params p_;
+    CamerasFn cams_;
     int n_ = 0;
     std::vector<int> mesh_bodies_, boxes_;  // the drawn boxes (m.boxes indices)
     std::vector<forge::RobotModel::VisualBox> moving_;  // drawn boxes that follow the obs (obs_xy >= 0)

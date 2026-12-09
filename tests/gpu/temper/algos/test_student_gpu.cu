@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -15,6 +16,7 @@
 #include "forge/util/device_buffer.h"
 #include "temper/algos/student/student_ops.h"
 #include "temper/algos/student/student_policy.h"
+#include "temper/common/checkpoint.h"
 #include "temper/optim/adam.h"
 
 using namespace temper;
@@ -103,6 +105,98 @@ TEST(StudentPolicy, LearnsAColorItSawAtTheStart) {
     }
     std::printf("student memory task: loss after 400 steps %.4f (guessing: %.4f)\n", last, 0.64f / 5.0f);
     EXPECT_LT(last, 0.01f) << "remembers the first frame's color through the GRU";
+}
+
+// p15j: images wider than high (openarm_drawer's real cameras, 16:10). The encoder sees the
+// whole width: a white dot in the right-most 15 columns or the left-most 15 (both outside
+// a centered square of the image's height) is told apart. The height is saved in the
+// checkpoint (a square student's sizes are written as before).
+TEST(StudentPolicy, WideImages) {
+    const int B = 64, W = 80, H = 50;
+    StudentConfig cfg{4, 1, W, 5, 32, 0, H};
+    EXPECT_EQ(cfg.h(), H);
+    EXPECT_EQ(cfg.image_bytes(), size_t(W) * H * 3);
+    StudentPolicy pol(cfg, B, 5);
+    std::mt19937 g(3);
+    std::uniform_int_distribution<int> u(100, 156), col(0, 14), row(0, H - 1);
+    std::vector<uint8_t> img(size_t(B) * W * H * 3);
+    std::vector<float> label(size_t(B) * 5, 0.0f), st(size_t(B) * 4, 0.0f), mask(size_t(B), 1.0f);
+    auto fill = [&]() {
+        for (int b = 0; b < B; ++b) {
+            uint8_t* p = img.data() + size_t(b) * W * H * 3;
+            for (int k = 0; k < W * H; ++k) p[3 * k] = p[3 * k + 1] = p[3 * k + 2] = uint8_t(u(g));
+            const bool right = g() % 2 == 0;
+            const int x0 = right ? W - 15 + col(g) % 13 : col(g) % 13, y0 = row(g) % (H - 2);
+            for (int y = y0; y < y0 + 3; ++y)
+                for (int x = x0; x < x0 + 3; ++x)
+                    for (int c = 0; c < 3; ++c) p[(size_t(y) * W + x) * 3 + c] = 255;
+            label[size_t(b) * 5] = right ? 0.8f : -0.8f;
+        }
+    };
+    std::vector<Tensor*> P, G;
+    pol.params(P, G);
+    Adam adam(P, G, AdamOptions{1e-3f});
+    forge::DeviceBuffer<uint8_t> dimg;
+    forge::DeviceBuffer<float> dst, dlab, dmask, dy(size_t(B) * 5), loss(1), count(1);
+    dst.upload(st);
+    dmask.upload(mask);
+    count.upload(std::vector<float>{float(B)});
+    float last = 1e9f;
+    for (int it = 0; it < 400; ++it) {
+        fill();
+        dimg.upload(img);
+        dlab.upload(label);
+        CUDA_CHECK(cudaMemset(loss.data(), 0, 4));
+        const float* y = pol.forward(dst.data(), dimg.data(), nullptr, nullptr, nullptr, 1, B, nullptr);
+        student::masked_mse(y, dlab.data(), dmask.data(), count.data(), B, 5, dy.data(), loss.data(), nullptr);
+        pol.backward(dy.data(), nullptr);
+        adam.step(nullptr);
+        last = loss.download()[0];
+    }
+    std::printf("student wide images (80 x 50): left / right dot, loss after 400 steps %.4f (guessing: %.4f)\n", last,
+                0.64f / 5.0f);
+    EXPECT_LT(last, 0.02f) << "sees both edges of a wide image";
+
+    // the checkpoint keeps the height; loading gives the same actions
+    Checkpoint k;
+    pol.save(k);
+    EXPECT_EQ(k.layer_sizes["student"], (std::vector<int>{4, 1, W, 5, 32, 0, H}));
+    const StudentConfig kc = StudentPolicy::config_from(k);
+    EXPECT_EQ(kc.size, W);
+    EXPECT_EQ(kc.h(), H);
+    StudentPolicy back(kc, B, 9);
+    back.load(k);
+    const float* y1 = pol.forward(dst.data(), dimg.data(), nullptr, nullptr, nullptr, 1, B, nullptr);
+    std::vector<float> a1(size_t(B) * 5), a2(a1.size());
+    CUDA_CHECK(cudaMemcpy(a1.data(), y1, a1.size() * 4, cudaMemcpyDeviceToHost));
+    const float* y2 = back.forward(dst.data(), dimg.data(), nullptr, nullptr, nullptr, 1, B, nullptr);
+    CUDA_CHECK(cudaMemcpy(a2.data(), y2, a2.size() * 4, cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < a1.size(); ++i) EXPECT_FLOAT_EQ(a1[i], a2[i]);
+    // a square student (height 0 or = width) is written as before p15j: 5 sizes without an aux head
+    for (int h : {0, 40}) {
+        StudentPolicy sq(StudentConfig{4, 1, 40, 5, 32, 0, h}, 1, 1);
+        Checkpoint q;
+        sq.save(q);
+        EXPECT_EQ(q.layer_sizes["student"], (std::vector<int>{4, 1, 40, 5, 32})) << "height " << h;
+    }
+    // a different height does not load
+    StudentPolicy other(StudentConfig{4, 1, W, 5, 32, 0, 40}, 1, 1);
+    EXPECT_THROW(other.load(k), std::runtime_error);
+}
+
+// p15j: the drawer's 256 x 160 student: one extra stride-2 conv (its shorter side is 160),
+// so its last map is 6 x 12; the encoder's Linear then has 6 * 12 * 64 inputs.
+TEST(StudentPolicy, DrawerSizeParameters) {
+    auto count = [](const StudentConfig& c) {
+        StudentPolicy p(c, 1, 1);
+        return p.num_params();
+    };
+    const StudentConfig wide{16, 1, 256, 16, 256, 0, 160}, sq{16, 1, 256, 16, 256};
+    const size_t convs = (3 * 25 * 32 + 32) + (32 * 9 * 64 + 64) + (64 * 9 * 64 + 64) * 2;  // c1 c2 c3, c4
+    const size_t lin_wide = size_t(6 * 12 * 64) * 256 + 256, lin_sq = size_t(4 * 4 * 64) * 256 + 256;
+    const size_t extra = 64 * 9 * 64 + 64;
+    // wide: 1 extra conv, square 256: 2; the rest (LayerNorm, state, core, GRU, head) the same
+    EXPECT_EQ(count(wide) - count(sq), (convs + extra + lin_wide) - (convs + 2 * extra + lin_sq));
 }
 
 }  // namespace

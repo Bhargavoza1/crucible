@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <stdexcept>
+#include <utility>
 
 #include "flux/robot_mesh.h"
 #include "forge/dynamics/articulated.h"
@@ -19,9 +20,15 @@ forge::OpenArmStackTask::Params camera_params(const forge::RobotModel& m) {
 }
 }  // namespace
 
-StackCameraRig::StackCameraRig(const forge::RobotModel& m, int num_envs, int size, const std::string& shader_dir,
-                               const std::string& cmesh, int lod)
-    : m_(m), p_(camera_params(m)), n_(num_envs), work_(m), w_(work_.view()) {
+StackCameraRig::StackCameraRig(const forge::RobotModel& m, int num_envs, int width, int height,
+                               const std::string& shader_dir, const std::string& cmesh, int lod, CamerasFn cams)
+    : m_(m), p_(camera_params(m)), cams_(std::move(cams)), n_(num_envs), work_(m), w_(work_.view()) {
+    if (!cams_)
+        cams_ = [p = p_](const forge::ModelView& mv, const float* q, forge::DynamicsWork& w, flux::CameraView* out) {
+            forge::OpenArmStackTask::Camera c[kCameras];
+            forge::OpenArmStackTask::cameras(p, mv, q, w, c);  // runs forward kinematics
+            for (int k = 0; k < kCameras; ++k) out[k] = flux::CameraView{c[k].eye, c[k].target, c[k].up, c[k].fovy};
+        };
     const flux::RobotMesh mesh = flux::load_robot_mesh(cmesh);
     for (const std::string& name : mesh.links) {
         const auto it = std::find(m.body_name.begin(), m.body_name.end(), name);
@@ -33,7 +40,7 @@ StackCameraRig::StackCameraRig(const forge::RobotModel& m, int num_envs, int siz
     flux::BatchCameraOptions o;
     o.num_envs = num_envs;
     o.num_cams = kCameras;
-    o.width = o.height = size;
+    o.width = width, o.height = height;
     o.points_per_env = 0;
     for (const auto& vb : m.visuals)
         if (vb.obs_xy >= 0) moving_.push_back(vb);  // the handover's target border
@@ -66,10 +73,7 @@ void StackCameraRig::render(const float* qpos, const float* obs, int obs_dim) {
     const size_t nl = mesh_bodies_.size();
     for (int e = 0; e < n_; ++e) {
         const float* q = qpos + size_t(e) * m_.nq;
-        forge::OpenArmStackTask::Camera cams[kCameras];
-        forge::OpenArmStackTask::cameras(p_, mv, q, w_, cams);  // runs forward kinematics
-        for (int c = 0; c < kCameras; ++c)
-            views_[size_t(e) * kCameras + c] = flux::CameraView{cams[c].eye, cams[c].target, cams[c].up, cams[c].fovy};
+        cams_(mv, q, w_, &views_[size_t(e) * kCameras]);  // runs forward kinematics
         for (size_t k = 0; k < nl; ++k) {
             const int b = mesh_bodies_[k];
             const forge::Mat3 R = forge::quat_to_mat3(forge::load_quat(w_.xquat + 4 * b));

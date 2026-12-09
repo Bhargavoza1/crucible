@@ -17,7 +17,8 @@
 // --episodes successful ones are written.
 // Camera images (Phase 9c, builds with flux): --images true records the task's
 // cameras (panda_pick: front and wrist) every --image_every steps (2) at
-// --image_size x --image_size pixels (64) into the file (version 2, zlib).
+// --image_size x --image_size pixels (64) into the file (version 2, zlib; a task whose cameras
+// are not square, p15j's openarm_drawer 16:10: --image_size wide, the task's shape high).
 // A vision task: its cameras (VisionTask::make_rig; the OpenArm tasks: head, left wrist,
 // ceiling, right wrist). With VisionTask::stream_frames (openarm_stack) each env's frames
 // go into its own zlib stream as they are rendered (several cores), not kept raw: its
@@ -180,8 +181,9 @@ int main(int argc, char** argv) {
         std::unique_ptr<pipeline::CameraRig> vt_rig;  // a vision task's cameras
         const flux::BatchCamera* cams = nullptr;
         if (images && vt) {
-            vt_rig = vt->make_rig(env->model(), N, image_size);
-            im = forge::DemoImages{vt->cameras, image_size, image_size, image_every};
+            const int image_h = vt->image_height(image_size);  // the task's camera shape (p15j: the drawer's 16:10)
+            vt_rig = vt->make_rig(env->model(), N, image_size, image_h);
+            im = forge::DemoImages{vt->cameras, image_size, image_h, image_every};
             cams = &vt_rig->camera();
         } else if (images) {
             rig = std::make_unique<PickCameraRig>(env->model(), N, image_size, FLUX_SHADER_DIR);
@@ -190,7 +192,7 @@ int main(int argc, char** argv) {
         }
         if (images)
             std::printf("collect_app: images: %d cameras x %d x %d every %d steps, rendered on %s\n", im.cameras,
-                        image_size, image_size, image_every, cams->device_name());
+                        im.width, im.height, image_every, cams->device_name());
         double render_s = 0.0, copy_s = 0.0;
         long long frames_rendered = 0;
 #endif
@@ -281,7 +283,7 @@ int main(int argc, char** argv) {
                         for (int t = 0; t < nthreads; ++t)
                             pool.emplace_back([&, t]() {
                                 std::vector<uint8_t> frame(im.frame_bytes());
-                                const size_t one = size_t(image_size) * image_size * 3;
+                                const size_t one = size_t(im.width) * im.height * 3;
                                 for (int e = t; e < N; e += nthreads) {
                                     if (cur[e].reward.size() % size_t(image_every) != 0) continue;
                                     for (int c = 0; c < im.cameras; ++c) cams->copy_rgb(e, c, frame.data() + c * one);
@@ -294,7 +296,7 @@ int main(int argc, char** argv) {
                         for (int e = 0; e < N; ++e) {
                             if (cur[e].reward.size() % size_t(image_every) != 0) continue;
                             auto& img = cur[e].images;
-                            const size_t at = img.size(), one = size_t(image_size) * image_size * 3;
+                            const size_t at = img.size(), one = size_t(im.width) * im.height * 3;
                             img.resize(at + im.frame_bytes());
                             for (int c = 0; c < im.cameras; ++c) cams->copy_rgb(e, c, img.data() + at + c * one);
                         }

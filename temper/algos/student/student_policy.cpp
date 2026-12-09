@@ -1,5 +1,6 @@
 #include "temper/algos/student/student_policy.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -16,11 +17,15 @@ StudentPolicy::StudentPolicy(const StudentConfig& cfg, int max_tb, uint64_t seed
     : cfg_(cfg), max_tb_(max_tb), gru_(cfg.hidden, cfg.hidden, seed * 1000 + 999) {
     if (cfg.state_dim <= 0 || cfg.act_dim <= 0 || cfg.cams < 0 || cfg.hidden <= 0 || cfg.aux_dim < 0 || max_tb <= 0)
         throw std::runtime_error("StudentPolicy: bad sizes");
-    if (cfg.cams > 0 && cfg.size < 36) throw std::runtime_error("StudentPolicy: images must be at least 36 x 36");
+    if (cfg.height < 0) throw std::runtime_error("StudentPolicy: bad image height");
+    if (cfg.cams > 0 && (cfg.size < 36 || cfg.h() < 36))
+        throw std::runtime_error("StudentPolicy: images must be at least 36 x 36");
+    if (cfg.height == cfg.size) cfg_.height = 0;  // square: one way to write it (checkpoints as before)
+    const int W = cfg.size, H = cfg.h();
     uint64_t s = seed * 1000;
     for (int c = 0; c < cfg.cams; ++c) {
         auto e = std::make_unique<Sequential>();
-        auto c1 = std::make_unique<Conv2d>(3, cfg.size, cfg.size, 32, 5, 2, 0, ++s);
+        auto c1 = std::make_unique<Conv2d>(3, H, W, 32, 5, 2, 0, ++s);
         auto c2 = std::make_unique<Conv2d>(32, c1->out_height(), c1->out_width(), 64, 3, 2, 0, ++s);
         auto c3 = std::make_unique<Conv2d>(64, c2->out_height(), c2->out_width(), 64, 3, 2, 0, ++s);
         const int n1 = c1->out_dim(), n2 = c2->out_dim(), n3 = c3->out_dim();
@@ -31,9 +36,10 @@ StudentPolicy::StudentPolicy(const StudentConfig& cfg, int max_tb, uint64_t seed
         e->add(std::make_unique<Relu>(n2));
         e->add(std::move(c3));
         e->add(std::make_unique<Relu>(n3));
-        // bigger images (p15d): one more Conv 64->64 3x3/2 + ReLU per doubling from 128 (128: 1,
-        // 256: 2), so the last map stays about as small as 64 x 64's (4 x 4) and the Linear too
-        for (int sz = cfg.size; sz >= 128; sz /= 2) {
+        // bigger images (p15d): one more Conv 64->64 3x3/2 + ReLU per doubling of the shorter
+        // side from 128 (128: 1, 256: 2; p15j: 256 x 160: 1), so the last map stays small (64 x
+        // 64 and 256 x 256: 4 x 4; 256 x 160: 6 x 12) and the Linear too
+        for (int sz = std::min(W, H); sz >= 128; sz /= 2) {
             auto cx = std::make_unique<Conv2d>(64, h, w, 64, 3, 2, 0, ++s);
             h = cx->out_height(), w = cx->out_width();
             const int nx = cx->out_dim();
@@ -69,7 +75,7 @@ StudentPolicy::StudentPolicy(const StudentConfig& cfg, int max_tb, uint64_t seed
         aux_.allocate(max_tb);
         daux_cat_.resize(max_tb, cat_dim_);
     }
-    if (cfg.cams > 0) img_.resize(cfg.cams * max_tb, 3 * cfg.size * cfg.size);
+    if (cfg.cams > 0) img_.resize(cfg.cams * max_tb, 3 * H * W);
     cat_.resize(max_tb, cat_dim_);
     dcat_.resize(max_tb, cat_dim_);
     gy_.resize(max_tb, cfg.hidden);
@@ -86,8 +92,8 @@ const float* StudentPolicy::forward(const float* state, const uint8_t* images, c
     T_ = T, B_ = B;
     if (cfg_.cams > 0) {
         if (!images) throw std::runtime_error("StudentPolicy: this policy needs images");
-        bc::images_to_input(images, TB, cfg_.cams, cfg_.size, cfg_.size, shifts, kShiftPad, img_.data(), stream);
-        const size_t per_cam = size_t(TB) * 3 * cfg_.size * cfg_.size;
+        bc::images_to_input(images, TB, cfg_.cams, cfg_.h(), cfg_.size, shifts, kShiftPad, img_.data(), stream);
+        const size_t per_cam = size_t(TB) * 3 * cfg_.size * cfg_.h();
         for (int c = 0; c < cfg_.cams; ++c) {
             const float* f = enc_[c]->forward(img_.data() + c * per_cam, TB, stream);
             bc::copy_columns(f, kFeature, 0, cat_.data(), cat_dim_, c * kFeature, TB, kFeature, stream);
@@ -142,7 +148,8 @@ size_t StudentPolicy::num_params() {
 
 void StudentPolicy::save(Checkpoint& c) {
     c.layer_sizes["student"] = {cfg_.state_dim, cfg_.cams, cfg_.size, cfg_.act_dim, cfg_.hidden};
-    if (cfg_.aux_dim > 0) c.layer_sizes["student"].push_back(cfg_.aux_dim);
+    if (cfg_.aux_dim > 0 || cfg_.height > 0) c.layer_sizes["student"].push_back(cfg_.aux_dim);
+    if (cfg_.height > 0) c.layer_sizes["student"].push_back(cfg_.height);
     std::vector<Tensor*> p, g;
     params(p, g);
     for (size_t k = 0; k < p.size(); ++k) c.arrays["student." + std::to_string(k)] = p[k]->download();
@@ -150,16 +157,16 @@ void StudentPolicy::save(Checkpoint& c) {
 
 StudentConfig StudentPolicy::config_from(const Checkpoint& c) {
     auto it = c.layer_sizes.find("student");
-    if (it == c.layer_sizes.end() || (it->second.size() != 5 && it->second.size() != 6))
+    if (it == c.layer_sizes.end() || it->second.size() < 5 || it->second.size() > 7)
         throw std::runtime_error("checkpoint has no student policy");
     const auto& v = it->second;
-    return StudentConfig{v[0], v[1], v[2], v[3], v[4], v.size() == 6 ? v[5] : 0};
+    return StudentConfig{v[0], v[1], v[2], v[3], v[4], v.size() >= 6 ? v[5] : 0, v.size() == 7 ? v[6] : 0};
 }
 
 void StudentPolicy::load(const Checkpoint& c) {
     const StudentConfig k = config_from(c);
-    if (k.state_dim != cfg_.state_dim || k.cams != cfg_.cams || k.size != cfg_.size || k.act_dim != cfg_.act_dim ||
-        k.hidden != cfg_.hidden || k.aux_dim != cfg_.aux_dim)
+    if (k.state_dim != cfg_.state_dim || k.cams != cfg_.cams || k.size != cfg_.size || k.h() != cfg_.h() ||
+        k.act_dim != cfg_.act_dim || k.hidden != cfg_.hidden || k.aux_dim != cfg_.aux_dim)
         throw std::runtime_error("StudentPolicy::load: checkpoint sizes do not match this policy");
     std::vector<Tensor*> p, g;
     params(p, g);

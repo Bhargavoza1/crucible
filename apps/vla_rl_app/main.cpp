@@ -69,13 +69,19 @@ const pipeline::VisionTask* task = nullptr;
 
 // The VLA's camera images of all envs: [N][cams][S][S][3], the copy out of the atlas
 // on all CPU threads.
+std::unique_ptr<pipeline::CameraRig> square_rig(const forge::RobotModel& m, int N, int size) {
+    if (!task->square())
+        throw std::runtime_error("vla_rl_app: the VLA takes square images; " + task->name +
+                                 "'s cameras are not square (p15j's real cameras)");
+    return task->make_rig(m, N, size, size);
+}
 struct Eyes {
     std::unique_ptr<pipeline::CameraRig> rig;
     std::vector<int> cams;
     size_t one;
     int threads;
     Eyes(const forge::RobotModel& m, int N, int size, const std::vector<int>& c)
-        : rig(task->make_rig(m, N, size)), cams(c), one(size_t(size) * size * 3),
+        : rig(square_rig(m, N, size)), cams(c), one(size_t(size) * size * 3),
           threads(std::max(1, std::min({int(std::thread::hardware_concurrency()), 32, N}))) {}
     void look(const forge::Env::HostCopy& h, int N, int D, uint8_t* img) {
         rig->render(h, D);

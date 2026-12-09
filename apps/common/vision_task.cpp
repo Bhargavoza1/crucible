@@ -90,9 +90,14 @@ std::string pick_place_detail(const forge::RobotModel& m, const float* p, const 
 }
 
 #ifndef CRUCIBLE_NO_CAMERAS
+int square_size(int width, int height) {
+    if (width != height) throw std::runtime_error("this task's cameras make square images");
+    return width;
+}
 class PickPlaceRig : public CameraRig {
 public:
-    PickPlaceRig(const forge::RobotModel& m, int n, int size) : rig_(m, n, size, FLUX_SHADER_DIR, cell_mesh()) {}
+    PickPlaceRig(const forge::RobotModel& m, int n, int width, int height)
+        : rig_(m, n, square_size(width, height), FLUX_SHADER_DIR, cell_mesh()) {}
     void render(const forge::Env::HostCopy& h, int obs_dim) override {
         rig_.render(h.qpos.data(), h.obs.data(), obs_dim);
     }
@@ -159,9 +164,18 @@ std::string stack_detail(const forge::RobotModel&, const float* p, const float* 
 }
 
 #ifndef CRUCIBLE_NO_CAMERAS
+StackCameraRig::CamerasFn drawer_cameras(const forge::RobotModel& m) {
+    const Drawer::Params p = Drawer::make_params(m);
+    return [p](const forge::ModelView& mv, const float* q, forge::DynamicsWork& w, flux::CameraView* out) {
+        Drawer::Camera c[Drawer::kCameras];
+        Drawer::cameras(p, mv, q, w, c);  // runs forward kinematics
+        for (int k = 0; k < Drawer::kCameras; ++k) out[k] = flux::CameraView{c[k].eye, c[k].target, c[k].up, c[k].fovy};
+    };
+}
 class StackRig : public CameraRig {
 public:
-    StackRig(const forge::RobotModel& m, int n, int size) : rig_(m, n, size, FLUX_SHADER_DIR, cell_mesh()) {}
+    StackRig(const forge::RobotModel& m, int n, int width, int height)
+        : rig_(m, n, square_size(width, height), square_size(width, height), FLUX_SHADER_DIR, cell_mesh()) {}
     void render(const forge::Env::HostCopy& h, int obs_dim) override { rig_.render(h.qpos.data(), h.obs.data(), obs_dim); }
     const flux::BatchCamera& camera() const override { return rig_.camera(); }
     double fk_seconds() const override { return rig_.fk_seconds; }
@@ -170,14 +184,14 @@ public:
 private:
     StackCameraRig rig_;
 };
-// openarm_drawer: the same cameras, its own cmesh (the cabinet, drawers and markers drawn
-// from it at LOD 1: boxes for the CAD parts, cylinders for the markers)
+// openarm_drawer: its own cmesh (the cabinet, drawers and markers) and its own cameras (p15j:
+// the real robot's mounts and lenses, 16:10 images: OpenArmDrawerTask::cameras)
 class DrawerRig : public CameraRig {
 public:
     // full detail by default (p15g): the cameras see the CAD's cabinet, drawers and handles
     // and the robot's meshes as the viewer does (the real cameras will)
-    DrawerRig(const forge::RobotModel& m, int n, int size)
-        : rig_(m, n, size, FLUX_SHADER_DIR, drawer_mesh(), camera_lod(0)) {}
+    DrawerRig(const forge::RobotModel& m, int n, int width, int height)
+        : rig_(m, n, width, height, FLUX_SHADER_DIR, drawer_mesh(), camera_lod(0), drawer_cameras(m)) {}
     void render(const forge::Env::HostCopy& h, int obs_dim) override { rig_.render(h.qpos.data(), h.obs.data(), obs_dim); }
     const flux::BatchCamera& camera() const override { return rig_.camera(); }
     double fk_seconds() const override { return rig_.fk_seconds; }
@@ -324,8 +338,8 @@ void openarm_hold_still(float* x, int act) {
 
 #ifndef CRUCIBLE_NO_CAMERAS
 template <typename Rig>
-std::unique_ptr<CameraRig> make(const forge::RobotModel& m, int n, int size) {
-    return std::make_unique<Rig>(m, n, size);
+std::unique_ptr<CameraRig> make(const forge::RobotModel& m, int n, int width, int height) {
+    return std::make_unique<Rig>(m, n, width, height);
 }
 #define VISION_RIG(R) make<R>
 #else
@@ -398,6 +412,7 @@ std::vector<VisionTask> make_vision_tasks() {
         d.physics_dt = Drawer::kPhysicsDt, d.decimation = Drawer::kDecimation;  // 30 Hz (p15a)
         d.vel_begin = 0, d.vel_end = 0;  // no velocities in the state (the real robot gives positions)
         d.cameras = Drawer::kCameras, d.student_cameras = "0,1,3";
+        d.aspect_w = Drawer::kImageW, d.aspect_h = Drawer::kImageH;  // 16:10, the real cameras' (p15j)
         d.done_text = "red marker in drawer 1, drawer shut, hands home";
         d.done_ok = dr_done;
         d.hold_still = dr_hold_still;
@@ -432,6 +447,19 @@ forge::EnvOptions VisionTask::env_options(int envs, uint64_t seed, forge::EnvBac
     return eo;
 }
 
+int VisionTask::image_height(int width, bool even) const {
+    if (width <= 0 || (width * aspect_h) % aspect_w != 0)
+        throw std::runtime_error(fmt("%s: image width %d does not give a whole height (images are %d:%d; the width must be "
+                                     "a multiple of %d)",
+                                     name.c_str(), width, aspect_w, aspect_h, aspect_w));
+    const int h = width * aspect_h / aspect_w;
+    if (even && (width % 2 != 0 || h % 2 != 0))
+        throw std::runtime_error(fmt("%s: image %d x %d must be even both ways (it is halved for the student; width: a "
+                                     "multiple of %d)",
+                                     name.c_str(), width, h, 2 * aspect_w));
+    return h;
+}
+
 const VisionTask* find_vision_task(const std::string& name) {
     for (const VisionTask& t : all())
         if (t.name == name) return &t;
@@ -455,14 +483,14 @@ std::string vision_task_list() {
     return known;
 }
 
-void halve(const uint8_t* in, int S, uint8_t* out) {
-    const int h = S / 2;
+void halve(const uint8_t* in, int W, int H, uint8_t* out) {
+    const int w = W / 2, h = H / 2;
     for (int y = 0; y < h; ++y)
-        for (int x = 0; x < h; ++x)
+        for (int x = 0; x < w; ++x)
             for (int c = 0; c < 3; ++c) {
-                const int s = in[((2 * y) * S + 2 * x) * 3 + c] + in[((2 * y) * S + 2 * x + 1) * 3 + c] +
-                              in[((2 * y + 1) * S + 2 * x) * 3 + c] + in[((2 * y + 1) * S + 2 * x + 1) * 3 + c];
-                out[(y * h + x) * 3 + c] = uint8_t((s + 2) / 4);
+                const int s = in[((2 * y) * W + 2 * x) * 3 + c] + in[((2 * y) * W + 2 * x + 1) * 3 + c] +
+                              in[((2 * y + 1) * W + 2 * x) * 3 + c] + in[((2 * y + 1) * W + 2 * x + 1) * 3 + c];
+                out[(y * w + x) * 3 + c] = uint8_t((s + 2) / 4);
             }
 }
 

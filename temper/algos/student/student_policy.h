@@ -1,10 +1,12 @@
 #pragma once
 // CNN + GRU student policy (Phase 10: distilled from the OpenArm VLA, then RL
-// fine-tuned). Small and fast: camera images at 64 x 64 (the VLA's 128 x 128 halved).
+// fine-tuned). Small and fast: camera images at 64 x 64 (the VLA's 128 x 128 halved), or
+// any width x height (p15j: openarm_drawer's 16:10 real-camera shape, e.g. 256 x 160).
 //
 //   per camera:  Conv 3->32 5x5/2, ReLU, Conv 32->64 3x3/2, ReLU, Conv 64->64 3x3/2,
-//                ReLU, [128 and up (p15d): Conv 64->64 3x3/2, ReLU, once per doubling:
-//                128 x 128 once, 256 x 256 twice], Conv 64->64 3x3/1, ReLU, Linear -> 256,
+//                ReLU, [128 and up (p15d): Conv 64->64 3x3/2, ReLU, once per doubling of
+//                the shorter side: 128 once, 256 twice (256 x 160: once)], Conv 64->64
+//                3x3/1, ReLU, Linear -> 256,
 //                LayerNorm (BcPolicy's)
 //   state:       Linear state_dim -> 128, ReLU
 //   core:        [cam 0 | cam 1 | state] -> Linear hidden, ReLU -> GRU hidden
@@ -19,7 +21,7 @@
 // see all T * B frames at once; the GRU runs through the T steps (temper::Gru, BPTT
 // in backward). reset [T * B] (1 = an episode starts at that frame) zeroes the
 // memory there. Acting: T = 1, h0 = each env's memory, then last_hidden(). Images
-// go in as uint8 [T * B][cams][size][size][3]; shifts as BcPolicy (DrQ, training).
+// go in as uint8 [T * B][cams][height][width][3]; shifts as BcPolicy (DrQ, training).
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -34,10 +36,13 @@ namespace temper {
 struct StudentConfig {
     int state_dim = 24;
     int cams = 2;
-    int size = 64;     // at least 36
+    int size = 64;     // image width, at least 36
     int act_dim = 5;
     int hidden = 256;  // GRU size
     int aux_dim = 0;   // the aux head's outputs (0: no aux head)
+    int height = 0;    // image height, at least 36 (0: = size, square; p15j)
+    int h() const { return height > 0 ? height : size; }
+    size_t image_bytes() const { return size_t(size) * h() * 3; }  // one camera's image (RGB8)
 };
 
 class StudentPolicy {
@@ -71,7 +76,8 @@ public:
 
     // Weights to / from checkpoint arrays "student.0", ... (params() order; the aux head
     // last) and layer_sizes["student"] = {state_dim, cams, size, act_dim, hidden} (then
-    // aux_dim, when there is an aux head: older checkpoints load as aux_dim 0).
+    // aux_dim, when there is an aux head: older checkpoints load as aux_dim 0; then the
+    // height when the images are not square (p15j): aux_dim is written then, 0 or not).
     void save(Checkpoint& c);
     void load(const Checkpoint& c);
     static StudentConfig config_from(const Checkpoint& c);
@@ -82,7 +88,7 @@ private:
     std::vector<std::unique_ptr<Sequential>> enc_;
     Sequential state_, pre_, head_, aux_;
     Gru gru_;
-    Tensor img_;                  // [cams * max_tb][3 * size * size]
+    Tensor img_;                  // [cams * max_tb][3 * height * width]
     Tensor cat_, dcat_;           // [max_tb][cat_dim]
     Tensor gy_, dgy_, dpre_;      // GRU output and gradients [max_tb][hidden]
     Tensor denc_, dstate_;

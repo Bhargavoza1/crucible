@@ -64,8 +64,13 @@ struct VisionTask {
     // what they are, in order.
     int start_mix_dim = 0;
     std::string start_mix_names;
-    // null in a build without cameras (CRUCIBLE_NO_CAMERAS)
-    std::unique_ptr<CameraRig> (*make_rig)(const forge::RobotModel& m, int num_envs, int size) = nullptr;
+    // Every camera image's shape, width : height (p15j: openarm_drawer's real cameras are
+    // 16:10; the other tasks' square). Image sizes are given by their width (the apps'
+    // --image_size); image_height() gives the height.
+    int aspect_w = 1, aspect_h = 1;
+    // The images (each width x height pixels) of num_envs envs. null in a build without
+    // cameras (CRUCIBLE_NO_CAMERAS). height must be image_height(width).
+    std::unique_ptr<CameraRig> (*make_rig)(const forge::RobotModel& m, int num_envs, int width, int height) = nullptr;
 
     // collect_app: the gripper actions (--push_prob keeps them, --slip_prob opens one);
     // stream_frames: each env's frames go into its own zlib stream as they are rendered
@@ -89,6 +94,11 @@ struct VisionTask {
     bool info_needs_task = true;
 
     forge::EnvOptions env_options(int envs, uint64_t seed, forge::EnvBackend backend) const;
+    // The image height for a width: width * aspect_h / aspect_w. Throws when that is not a
+    // whole number, or (even = true: images rendered at twice the student's size and
+    // halved) when width or height is odd.
+    int image_height(int width, bool even = false) const;
+    bool square() const { return aspect_w == aspect_h; }
     int critic() const { return obs + 1; }  // rl_app's critic input: obs + episode time
 };
 
@@ -99,7 +109,9 @@ const VisionTask* find_vision_task(const std::string& name);
 std::vector<std::string> vision_task_names();
 std::string vision_task_list();  // "openarm_pick_place, openarm_stack, openarm_handover, openarm_drawer"
 
-// 2 x 2 box filter: [S][S][3] -> [S/2][S/2][3] (the students' 2x supersampled images)
-void halve(const uint8_t* in, int S, uint8_t* out);
+// 2 x 2 box filter: [H][W][3] -> [H/2][W/2][3] (the students' 2x supersampled images;
+// W and H even)
+void halve(const uint8_t* in, int W, int H, uint8_t* out);
+inline void halve(const uint8_t* in, int S, uint8_t* out) { halve(in, S, S, out); }
 
 }  // namespace pipeline

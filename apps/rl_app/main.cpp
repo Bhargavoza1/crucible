@@ -107,16 +107,17 @@ struct Ctx {
 // own work: the same pixels as one thread, faster).
 struct Eyes {
     std::unique_ptr<pipeline::CameraRig> rig;
-    int TS, SS, SC;
+    int TS, TSH, SC;  // the render size (width, height: twice the student's), cameras
     size_t sone;
     int threads;
     std::vector<std::vector<uint8_t>> full;  // one 2x image per thread
-    Eyes(const forge::RobotModel& m, int N, int size, int cams)
-        : rig(task->make_rig(m, N, 2 * size)), TS(2 * size), SS(size), SC(cams), sone(size_t(size) * size * 3),
+    Eyes(const forge::RobotModel& m, int N, int width, int height, int cams)
+        : rig(task->make_rig(m, N, 2 * width, 2 * height)), TS(2 * width), TSH(2 * height), SC(cams),
+          sone(size_t(width) * height * 3),
           threads(std::max(1, std::min({int(std::thread::hardware_concurrency()), 32, N}))),
-          full(size_t(threads), std::vector<uint8_t>(size_t(4) * size * size * 3)) {}
+          full(size_t(threads), std::vector<uint8_t>(size_t(4) * width * height * 3)) {}
     double render_seconds = 0, halve_seconds = 0;  // for --timing
-    // images [N][SC][SS][SS][3] into img
+    // images [N][SC][height][width][3] into img
     void look(const Ctx& c, const forge::Env::HostCopy& h, int N, int D, uint8_t* img) {
         const auto t0 = Clock::now();
         rig->render(h, D);
@@ -126,7 +127,7 @@ struct Eyes {
             for (int e = int(int64_t(N) * k / threads); e < int(int64_t(N) * (k + 1) / threads); ++e)
                 for (int j = 0; j < SC; ++j) {
                     rig->camera().copy_rgb(e, c.scams[j], buf);
-                    halve(buf, TS, img + (size_t(e) * SC + j) * sone);
+                    halve(buf, TS, TSH, img + (size_t(e) * SC + j) * sone);
                 }
         };
         std::vector<std::thread> pool;
@@ -155,7 +156,7 @@ EvalResult evaluate(Ctx& c, uint64_t seed, int envs) {
     const int N = env->num_envs(), D = env->obs_dim(), H = c.student->config().hidden;
     const int CA = c.student->config().act_dim;
     const bool gpu = c.backend == forge::EnvBackend::kGpu;
-    Eyes eyes(env->model(), N, c.student->config().size, int(c.scams.size()));
+    Eyes eyes(env->model(), N, c.student->config().size, c.student->config().h(), int(c.scams.size()));
     std::vector<uint8_t> img(size_t(N) * eyes.SC * eyes.sone);
     std::vector<float> st(size_t(N) * task->state), plan(size_t(N) * CA), act(size_t(N) * task->act);
     forge::DeviceBuffer<float> dact(gpu ? size_t(N) * task->act : 0), dstate(st.size()), hid(size_t(N) * H);
@@ -329,6 +330,11 @@ int main(int argc, char** argv) {
             int(c.mean.size()) != task->state)
             throw std::runtime_error(load + ": not an " + task->name + " student (state " + std::to_string(task->state) +
                                      ", a chunk of " + std::to_string(task->act) + "-number actions)");
+        if (sc.cams > 0 && sc.h() != task->image_height(sc.size))
+            throw std::runtime_error(load + ": it was trained on " + std::to_string(sc.size) + " x " + std::to_string(sc.h()) +
+                                     " images; " + task->name + "'s cameras make another shape (" +
+                                     std::to_string(task->aspect_w) + ":" + std::to_string(task->aspect_h) +
+                                     ", p15j's real cameras): it must be retrained");
         const int A = c.exec * task->act;  // the executed numbers of a chunk: the RL action
         // buffers for what this run does (p15i): with --iters 0 only the eval's envs
         const int max_tb = iters > 0 ? std::max({N, Bm * T, eval_envs}) : std::max(1, eval_envs);
@@ -343,7 +349,7 @@ int main(int argc, char** argv) {
         std::printf("rl_app: %s student %s (%.2f M parameters, cameras %s at %dx%d, GRU %d, chunk %d, a decision every %d "
                     "steps); PPO on %d envs x %d decisions, %d epochs of %d-env minibatches, lr %.1e, critic lr %.1e, "
                     "std %.3f, critic warm-up %d iterations\n",
-                    task->name.c_str(), load.c_str(), double(student.num_params()) / 1e6, cams_txt.c_str(), sc.size, sc.size, H,
+                    task->name.c_str(), load.c_str(), double(student.num_params()) / 1e6, cams_txt.c_str(), sc.size, sc.h(), H,
                     CA / task->act, c.exec, N, T, epochs, Bm, double(lr), double(critic_lr), double(std::exp(log_std[0])),
                     critic_warmup);
         std::fflush(stdout);
@@ -383,7 +389,7 @@ int main(int argc, char** argv) {
         }
         const int D = env->obs_dim();
         const bool gpu = c.backend == forge::EnvBackend::kGpu;
-        Eyes eyes(env->model(), N, sc.size, int(c.scams.size()));
+        Eyes eyes(env->model(), N, sc.size, sc.h(), int(c.scams.size()));
         const size_t frame = size_t(eyes.SC) * eyes.sone;
         const int cmb = std::max(1, N / Bm);  // critic minibatches per pass
         const size_t cbatch = (size_t(T) * N + cmb - 1) / cmb;

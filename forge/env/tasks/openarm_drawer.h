@@ -7,7 +7,8 @@
 // blue marker is a distractor (it must stay out of the drawer). No language: always the
 // red marker, always drawer 1.
 //
-// The arms, actions, control, cameras and IK are openarm_handover's (the right arm is
+// The arms, actions, control and IK are openarm_handover's (the cameras: the real
+// robot's mounts and lenses, p15j: see cameras()) (the right arm is
 // the left's mirror image across y = 0), changed for this scene's reach: the TCP box goes
 // up to 0.34 m and down to y = -0.20 in the arm frame; the hand points down below 0.22 m
 // (approach_z_lo / hi 0.22 / 0.30); the IK's rest posture (the posture its null space pulls
@@ -620,24 +621,56 @@ struct OpenArmDrawerTask {
         c.add_ground(kFrictionTable);
     }
 
-    // ---- cameras (host): openarm_handover's four: 0 head, 1 left wrist, 2 ceiling, 3 right wrist
+    // ---- cameras (host, p15j: the real OpenArm v2's): 0 head, 1 left wrist, 2 ceiling, 3 right wrist
+    //
+    // Mounts: enactic/openarm_description, assets/robot/openarm_v2.0/urdf/example/v2.urdf
+    // (preset v2 cell_bimanual), its fixed joints multiplied out (tools: none needed, all
+    // fixed). Its arms' base links are ours moved by (-0.185, 0, +0.362) (same rotation,
+    // same joints), so a frame there is ours moved back:
+    //   head: the ZED Mini on the body's camera_mount_point (0.03, 0, 0.743 over
+    //      body_link0), the zed_mount cradle (seat 0.0263, 0.0087, 0.0658, pitched 1.0821 rad
+    //      = 62 deg down), the ZED's screw hole (0.00119, -0.00772, 0.00009), its center
+    //      (z +0.01325), a lens (y -+0.0315; 63 mm baseline). The right lens's optical frame
+    //      in our world: (0.25365, -0.03053, 0.45204), looking (0.46947, 0, -0.88295) (62 deg
+    //      down), image up (0.88295, 0, 0.46947). The left lens: y +0.03247.
+    //   wrist: the Arducam B0495 on the pinch gripper, its optical frame in the hand's
+    //      ee_base_link: (0.018236, side 0.018549, -0.101449), looking (-0.224951,
+    //      -side 0.349183, -0.909653), image up (0.97437, -side 0.080615, -0.21001)
+    //      (side +1 left, -1 right).
+    // Lenses (pinhole, no distortion):
+    //   wrist: B0495 (openarm_description assets/sensor/b0495/config/cam_param): 960 x 600,
+    //      fx = fy = 603.024, center (480, 300): 77.0 x 52.9 deg.
+    //   head: ZED Mini at HD720 (1280 x 720), rectified, fx = fy = 736 (Stereolabs' typical
+    //      value for HD720; each camera's own is in its calibration file SN<serial>.conf,
+    //      [RIGHT_CAM_HD]): 82 x 52 deg. Cut to 1152 x 720 (64 px off each side), so all
+    //      the cameras have the 16:10 shape (kImageW : kImageH): 76.1 x 52.1 deg. The real
+    //      robot's head image must be cut the same way before it is scaled down.
+    // The ceiling camera is not on the real robot (it is for videos only): straight down,
+    // 92 deg wide.
     struct Camera {
         Vec3 eye, target, up;
-        float fovy;
+        float fovy;  // rad, vertical
     };
     static constexpr int kCameras = 4;
+    static constexpr int kImageW = 16, kImageH = 10;  // every camera image's shape (width : height)
+    static constexpr float kHeadFx = 736.0f, kHeadCutH = 720.0f;     // the head image: fx, height (px)
+    static constexpr float kWristFy = 603.024182f, kWristH = 600.0f;  // the wrist images
+    static constexpr int kHeadLens = -1;  // the ZED lens: -1 right, +1 left
+    static float head_fovy() { return 2.0f * std::atan(0.5f * kHeadCutH / kHeadFx); }
+    static float wrist_fovy() { return 2.0f * std::atan(0.5f * kWristH / kWristFy); }
     static void cameras(const Params& p, const ModelView& m, const float* qpos, DynamicsWork& w, Camera* out) {
-        const float deg = 0.01745329f;
-        out[0] = Camera{{0.223f, 0.0315f, 0.445f}, Vec3{0.223f, 0.0315f, 0.445f} + Vec3{0.46947f, 0.0f, -0.88295f},
-                        {0.88295f, 0.0f, 0.46947f}, 82.0f * deg};
-        out[2] = Camera{{0.245f, 0.0f, 0.795f}, {0.245f, 0.0f, -0.205f}, {1.0f, 0.0f, 0.0f}, 92.0f * deg};
+        const Vec3 head{0.253645f, kHeadLens < 0 ? -0.030533f : 0.032467f, 0.452038f};
+        out[0] = Camera{head, head + Vec3{0.469472f, 0.0f, -0.882948f}, {0.882948f, 0.0f, 0.469472f}, head_fovy()};
+        const float ceiling_hfov = 92.0f * 0.01745329f;
+        out[2] = Camera{{0.245f, 0.0f, 0.795f}, {0.245f, 0.0f, -0.205f}, {1.0f, 0.0f, 0.0f},
+                        2.0f * std::atan(std::tan(0.5f * ceiling_hfov) * float(kImageH) / float(kImageW))};
         forward_kinematics(m, qpos, w);
         auto wrist = [&](int body, float side) {
             const Vec3 h = load3(w.xpos + 3 * body);
             const Mat3 R = quat_to_mat3(load_quat(w.xquat + 4 * body));
-            const Vec3 eye = h + R * Vec3{0.023f, side * 0.0182f, -0.10236f};
-            return Camera{eye, eye + R * Vec3{-0.22495f, -side * 0.34918f, -0.90965f},
-                          R * Vec3{0.97437f, -side * 0.08062f, -0.21001f}, 92.0f * deg};
+            const Vec3 eye = h + R * Vec3{0.018236f, side * 0.018549f, -0.101449f};
+            return Camera{eye, eye + R * Vec3{-0.224951f, -side * 0.349183f, -0.909653f},
+                          R * Vec3{0.97437f, -side * 0.080615f, -0.21001f}, wrist_fovy()};
         };
         out[1] = wrist(p.hand, 1.0f);
         out[3] = wrist(p.hand_r, -1.0f);

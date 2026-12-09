@@ -325,3 +325,85 @@ TEST(OpenArmDrawer, JointActionsStepTargets) {
     }
     EXPECT_LT(o[T::kObsRobot + T::act_off(0) + T::kArm], 0.5f * o0[T::kObsRobot + T::act_off(0) + T::kArm]);
 }
+
+namespace {
+// A frame: rotation and position (URDF joint origins: rpy = Rz(yaw) Ry(pitch) Rx(roll)).
+struct Frame {
+    Mat3 R = mat3_identity();
+    Vec3 p{0, 0, 0};
+};
+Frame urdf(float x, float y, float z, float roll = 0, float pitch = 0, float yaw = 0) {
+    const float cr = std::cos(roll), sr = std::sin(roll), cp = std::cos(pitch), sp = std::sin(pitch),
+                cy = std::cos(yaw), sy = std::sin(yaw);
+    Frame f;
+    f.R = mat3_from_rows({cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr},
+                         {sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr}, {-sp, cp * sr, cp * cr});
+    f.p = {x, y, z};
+    return f;
+}
+Frame operator*(const Frame& a, const Frame& b) { return Frame{a.R * b.R, a.p + a.R * b.p}; }
+// An optical frame (x image right, y image down, z forward) as a camera: eye, forward, image up
+void expect_camera(const T::Camera& c, const Frame& f, const char* what) {
+    const Vec3 fwd = normalize(c.target - c.eye), up = normalize(c.up);
+    EXPECT_LT(length(c.eye - f.p), 1e-4f) << what << ": eye";
+    EXPECT_LT(length(fwd - col(f.R, 2)), 1e-4f) << what << ": forward";
+    EXPECT_LT(length(up - col(f.R, 1) * -1.0f), 1e-4f) << what << ": image up";
+}
+}  // namespace
+
+// The cameras are the real OpenArm v2's (p15j): the mounts multiplied out here from the raw
+// fixed joints of enactic/openarm_description's v2.urdf (assets/robot/openarm_v2.0/urdf/example),
+// moved into our world by the arms' base (checked on both arms' link1); the lenses' fields of
+// view from the B0495's fx and the ZED Mini's (HD720, cut to 16:10).
+TEST(OpenArmDrawer, RealCameraMounts) {
+    auto env = make_env_cpu(drawer_opts(1));
+    const RobotModel& m = env->model();
+    const T::Params p = T::make_params(m);
+    Env::HostCopy h;
+    env->download(h);
+    T::Fk f;
+    T::Camera cams[T::kCameras];
+    T::cameras(p, m.view(), h.qpos.data(), f.w, cams);
+    // v2.urdf: body_link0 -> {left, right}_base_link (0, +-0.03, 0.697) -> link1 (0, +-0.0625, 0)
+    const Frame body;  // body_link0 in v2's world
+    Frame ours = body;  // body_link0 in our world: from both arms' link1
+    for (int s = 0; s < 2; ++s) {
+        const float side = s == 0 ? 1.0f : -1.0f;
+        const int b = m.body_index(s == 0 ? "openarm_left_link1" : "openarm_right_link1");
+        ASSERT_GE(b, 0);
+        const Vec3 v2_link1 = (body * urdf(0, side * 0.03f, 0.697f) * urdf(0, side * 0.0625f, 0)).p;
+        const Vec3 off = load3(f.w.xpos + 3 * b) - v2_link1;
+        if (s == 0) ours.p = off;
+        EXPECT_LT(length(off - ours.p), 1e-5f) << "both arms' bases move the same way";
+    }
+    std::printf("openarm_drawer: our world = v2's body_link0 + (%.4f, %.4f, %.4f)\n", ours.p.x, ours.p.y, ours.p.z);
+    // head: camera_mount_point, the zed_mount cradle's seat, the ZED's screw hole, its center,
+    // the right lens, its optical frame
+    const Frame center = ours * urdf(0.03f, 0, 0.743f) *
+                         urdf(0.0263085336684006f, 0.00869000000000031f, 0.065829226007701f, 0, 1.08210413623648f, 0) *
+                         urdf(0.00119247f, -0.007723415f, 8.746e-05f) * urdf(0, 0, 0.01325f);
+    const Frame optical = urdf(0, 0, 0, -1.5707963267948966f, 0, -1.5707963267948966f);
+    expect_camera(cams[0], center * urdf(0, T::kHeadLens < 0 ? -0.0315f : 0.0315f, 0) * optical, "head");
+    // wrists: ee_base_link -> camera_base_link (the mount joint) -> the B0495's optical frame
+    for (int s = 0; s < 2; ++s) {
+        const float side = s == 0 ? 1.0f : -1.0f;
+        const int b = s == 0 ? p.hand : p.hand_r;
+        Frame hand;
+        hand.R = quat_to_mat3(load_quat(f.w.xquat + 4 * b));
+        hand.p = load3(f.w.xpos + 3 * b);
+        const Frame cam = hand *
+                          urdf(0.025805634973858804f, side * 0.0302992910802171f, -0.0708394678624522f,
+                               side * 2.76630289465212f, 0.21158515473039968f, -side * 0.08254745346156953f) *
+                          urdf(0, 0, 0.033650006075352935f, 0, 0, 1.5707963267948966f);
+        expect_camera(cams[s == 0 ? 1 : 3], cam, s == 0 ? "left wrist" : "right wrist");
+    }
+    // lenses: vertical fields of view (the images are 16:10)
+    const float deg = 57.29578f;
+    EXPECT_NEAR(cams[0].fovy * deg, 52.13f, 0.02f) << "ZED Mini HD720 (fx 736), 720 px high";
+    EXPECT_NEAR(cams[1].fovy * deg, 52.89f, 0.02f) << "B0495 (fy 603.024), 600 px high";
+    EXPECT_NEAR(cams[3].fovy * deg, 52.89f, 0.02f);
+    EXPECT_EQ(T::kImageW * 600, T::kImageH * 960) << "the B0495's 960 x 600 is 16:10";
+    EXPECT_EQ(T::kImageW * 720, T::kImageH * 1152) << "the head image cut to 1152 x 720";
+    const float hfov_wrist = 2.0f * std::atan(std::tan(0.5f * cams[1].fovy) * T::kImageW / T::kImageH) * deg;
+    EXPECT_NEAR(hfov_wrist, 77.04f, 0.02f) << "the B0495: 2 atan(480 / 603.024)";
+}
