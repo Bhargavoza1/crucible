@@ -173,7 +173,9 @@ float band_task(int W, int H) {
 }  // namespace
 
 // Every image edge, one line wide, reaches the actions (p15q: full_view; before it the
-// encoder never saw the last 7-15 rows and columns)
+// encoder never saw the last 7-15 rows and columns). A blind edge changes nothing in any
+// network; a seen one can still change very little in one random network (its ReLUs cut
+// that line off), so each edge takes the largest change over 3 random students.
 TEST(StudentPolicy, WideImagesSeeEveryEdge) {
     const int B = 1;
     for (const auto& wh : {std::array<int, 2>{80, 50}, {64, 36}, {48, 40}, {64, 64}, {192, 120}}) {
@@ -181,22 +183,29 @@ TEST(StudentPolicy, WideImagesSeeEveryEdge) {
         StudentConfig cfg{4, 1, W, 5, 32, 0, H};
         EXPECT_EQ(cfg.h(), H);
         EXPECT_EQ(cfg.frame_bytes(), size_t(W) * H * 3);
-        StudentPolicy pol(cfg, B, 5);
-        std::mt19937 g(4);
-        std::uniform_int_distribution<int> u(0, 255);
-        std::vector<uint8_t> base(size_t(W) * H * 3);
-        for (auto& v : base) v = uint8_t(u(g));
-        const float a0 = first_actions(pol, base, B, 5)[0];
         struct Edge { const char* name; int x0, x1, y0, y1; };
         const Edge edges[4] = {{"left", 0, 1, 0, H}, {"right", W - 1, W, 0, H}, {"top", 0, W, 0, 1}, {"bottom", 0, W, H - 1, H}};
-        for (const Edge& ed : edges) {
-            std::vector<uint8_t> img = base;
-            for (int y = ed.y0; y < ed.y1; ++y)
-                for (int x = ed.x0; x < ed.x1; ++x)
-                    for (int c = 0; c < 3; ++c) img[(size_t(y) * W + x) * 3 + c] = uint8_t(255 - img[(size_t(y) * W + x) * 3 + c]);
-            const float a = first_actions(pol, img, B, 5)[0];
-            std::printf("student %d x %d: the %s line changed: action %.6f -> %.6f\n", W, H, ed.name, a0, a);
-            EXPECT_GT(std::fabs(a - a0), 1e-6f) << W << " x " << H << ": the " << ed.name << " line does not reach the actions";
+        float most[4] = {0, 0, 0, 0};
+        for (uint64_t seed : {5u, 6u, 7u}) {
+            StudentPolicy pol(cfg, B, seed);
+            std::mt19937 g{static_cast<unsigned>(seed)};
+            std::uniform_int_distribution<int> u(0, 255);
+            std::vector<uint8_t> base(size_t(W) * H * 3);
+            for (auto& v : base) v = uint8_t(u(g));
+            const float a0 = first_actions(pol, base, B, 5)[0];
+            for (int k = 0; k < 4; ++k) {
+                const Edge& ed = edges[k];
+                std::vector<uint8_t> img = base;
+                for (int y = ed.y0; y < ed.y1; ++y)
+                    for (int x = ed.x0; x < ed.x1; ++x)
+                        for (int c = 0; c < 3; ++c) img[(size_t(y) * W + x) * 3 + c] = uint8_t(255 - img[(size_t(y) * W + x) * 3 + c]);
+                most[k] = std::max(most[k], std::fabs(first_actions(pol, img, B, 5)[0] - a0));
+            }
+        }
+        for (int k = 0; k < 4; ++k) {
+            std::printf("student %d x %d: the %s line changed: the action moved up to %.6f (3 students)\n", W, H,
+                        edges[k].name, most[k]);
+            EXPECT_GT(most[k], 1e-5f) << W << " x " << H << ": the " << edges[k].name << " line does not reach the actions";
         }
     }
 }
