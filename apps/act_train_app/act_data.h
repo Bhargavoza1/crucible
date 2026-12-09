@@ -1,5 +1,5 @@
 #pragma once
-// act_train_app's data (Phase 13): collect_app's demo files (with images) read as
+// act_train_app's data (Phase 13): record_app's demo files (with images) read as
 // tools/vla_openarm.py reads them. The files are indexed without their images; training
 // unpacks a group of episodes at a time on several threads, in the background, while the
 // GPU trains on the group before.
@@ -20,7 +20,7 @@
 
 #include "forge/env/demo_file.h"
 
-namespace act_app {
+namespace act_train_app {
 
 struct EpisodeRef {
     int file = 0, ep = 0;
@@ -83,4 +83,4 @@ private:
     bool done_ = true, quit_ = false;
 };
 
-}  // namespace act_app
+}  // namespace act_train_app

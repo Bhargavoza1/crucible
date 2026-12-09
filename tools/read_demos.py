@@ -1,4 +1,4 @@
-"""Reads a demonstration file from collect_app (format: forge/env/demo_file.h).
+"""Reads a demonstration file from record_app (format: forge/env/demo_file.h).
 
     python tools/read_demos.py demos/pick.bin                 summary
     python tools/read_demos.py demos/pick.bin --npz pick.npz  also save flat arrays for training
@@ -124,7 +124,7 @@ def main():
 def save_png(ep, path, n):
     """One row per camera, n frames evenly spaced in time, 2x size."""
     if "images" not in ep:
-        raise SystemExit("this file has no camera images (record with collect_app --images true)")
+        raise SystemExit("this file has no camera images (record with record_app --images true)")
     im = ep["images"]
     picks = np.linspace(0, im.shape[0] - 1, min(n, im.shape[0])).round().astype(int)
     rows = [np.concatenate([im[f, c] for f in picks], axis=1) for c in range(im.shape[1])]

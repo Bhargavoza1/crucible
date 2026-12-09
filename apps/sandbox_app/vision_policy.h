@@ -1,20 +1,20 @@
 #pragma once
 // Camera-driven policies in the sandbox, so a trained policy can be watched:
-//   --student FILE   the CNN + GRU student (distill_app's checkpoint; temper, cuDNN)
+//   --student FILE   the CNN + GRU student (dagger_app's checkpoint; temper, cuDNN)
 //   --vla FILE.onnx  the VLA (tools/vla_openarm.py --onnx; ONNX Runtime), --exec N
-//   --vla FILE.vla   the VLA on temper (vla_export_temper.py, vla_rl_app), --exec N, --flow_steps N
+//   --vla FILE.vla   the VLA on temper (vla_export_temper.py, vla_rl_finetune_app), --exec N, --flow_steps N
 //   --vla FILE.act   ACT on temper (act_train_app, Phase 13); temporal ensembling by default
 //                    (--ensemble 0.01; --ensemble -1: --exec N actions of each chunk instead)
 // for the vision tasks of apps/common/vision_task (openarm_pick_place, openarm_stack):
 // their cameras, state and action sizes and hold-still action come from there.
-// All envs decide together every 'exec' steps (one clock, as rl_app and distill_app;
+// All envs decide together every 'exec' steps (one clock, as rl_finetune_app and dagger_app;
 // an env whose episode starts between decisions holds still, gripper open, until
 // the next one): at a decision the task's cameras render (the off-screen camera rig, 128 x 128; the student's
 // halved to 64 x 64), the policy plans an action chunk, and the env runs the next
 // 'exec' actions of it (the student: its own exec, from the checkpoint; the VLA:
 // --exec), then decides again. The student's GRU memory carries from one decision to
 // the next and starts from zero when its env starts a new episode. The VLA uses
-// fresh flow noise at every decision (as vla_app).
+// fresh flow noise at every decision (as vla_eval_app).
 #include <memory>
 #include <string>
 #include <vector>

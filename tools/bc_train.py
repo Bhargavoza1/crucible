@@ -1,5 +1,5 @@
 """Behavior cloning baseline in PyTorch (Phase 9d): learn the panda_pick expert's
-actions from a collect_app demo file. The reference for the CNN in our own engine
+actions from a record_app demo file. The reference for the CNN in our own engine
 (same data, same split, same metrics).
 
     python tools/bc_train.py demos/pick_img.bin                      images + robot state (default)
@@ -17,7 +17,7 @@ Model: per camera Conv 32 5x5/2, Conv 64 3x3/2, Conv 64 3x3/2, Conv 64 3x3/1 (Re
 Linear 256 + LayerNorm; state Linear 128; MLP 512-512; tanh. Random shifts of up
 to 4 pixels on training images (DrQ). Adam, MSE loss.
 Split: episode i is held out when i % --val_every == 0 (default 10: every 10th
-episode). The same rule as bc_app (our engine), so both use the same episodes.
+episode). The same rule as bc_train_app (our engine), so both use the same episodes.
 Metrics on the held-out episodes: MSE per action, gripper right (sign of a[4]
 matches the expert), and the move error in cm per step (a[0..2] x 2 cm).
 Writes the model and the metrics to --out (a .pt file).
@@ -45,7 +45,7 @@ def load(path, max_episodes, need_images):
     if task != "panda_pick":
         raise SystemExit(f"expected panda_pick demos, got {task}")
     if need_images and "images" not in eps[0]:
-        raise SystemExit("no camera images in this file: record with collect_app --images true")
+        raise SystemExit("no camera images in this file: record with record_app --images true")
     eps = eps[:max_episodes] if max_episodes else eps
     every = eps[0].get("image_every", 1) if need_images else 2
     obs, act, img, ep_id = [], [], [], []

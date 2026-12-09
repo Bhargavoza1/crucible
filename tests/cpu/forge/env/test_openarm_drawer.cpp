@@ -225,7 +225,7 @@ TEST(OpenArmDrawer, ExpertOpensDrawer) {
 
 // The scripted expert does the whole task (drawer open, red marker dropped in, drawer
 // closed, hands home in the start posture) in 85% or more of the envs (about 98%; demos keep only the
-// successful episodes: collect_app --only_success true); every stage is counted.
+// successful episodes: record_app --only_success true); every stage is counted.
 TEST(OpenArmDrawer, ExpertDoesTask) {
     const int N = 32;
     auto env = make_env_cpu(drawer_opts(N));

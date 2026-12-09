@@ -1,8 +1,8 @@
-// collect_app (Phase 9b): records a task's scripted expert into a demonstration
+// record_app (Phase 9b): records a task's scripted expert into a demonstration
 // file (forge/env/demo_file.h) for imitation learning.
 //
-//   ./collect_app --config ../configs/panda_pick.txt --episodes 10000 --out demos/pick.bin
-//   ./collect_app --task panda_pick --num_envs 256 --backend cpu --episodes 512 --out demos/small.bin
+//   ./record_app --config ../configs/panda_pick.txt --episodes 10000 --out demos/pick.bin
+//   ./record_app --task panda_pick --num_envs 256 --backend cpu --episodes 512 --out demos/small.bin
 //
 // DART noise (--noise, default 0.2): each episode draws a noise level s uniform in
 // [0, noise]; the env runs expert + Gaussian(0, s) (clipped to [-1, 1]), and the
@@ -177,7 +177,7 @@ int main(int argc, char** argv) {
         auto env = forge::make_env(eopt);
         if (!env->has_expert()) throw std::runtime_error("task '" + eopt.task + "' has no scripted expert");
         const int N = env->num_envs(), D = env->obs_dim(), A = env->act_dim();
-        std::printf("collect_app: task %s, %d envs (%s), obs %d, act %d, DART noise up to %.2f -> %s\n",
+        std::printf("record_app: task %s, %d envs (%s), obs %d, act %d, DART noise up to %.2f -> %s\n",
                     eopt.task.c_str(), N, eopt.backend == forge::EnvBackend::kGpu ? "gpu" : "cpu", D, A, noise, out.c_str());
 
         const bool gpu = eopt.backend == forge::EnvBackend::kGpu;
@@ -217,7 +217,7 @@ int main(int argc, char** argv) {
             im = forge::DemoImages{vt->cameras, *std::max_element(sz.w.begin(), sz.w.end()),
                                    *std::max_element(sz.h.begin(), sz.h.end()), image_every};
             if (!vt->square())
-                std::printf("collect_app: camera images %s (each top-left in a %d x %d tile of the file)\n",
+                std::printf("record_app: camera images %s (each top-left in a %d x %d tile of the file)\n",
                             sz.text().c_str(), im.width, im.height);
             cams = &vt_rig->camera();
         } else if (images) {
@@ -226,7 +226,7 @@ int main(int argc, char** argv) {
             cams = &rig->camera();
         }
         if (images)
-            std::printf("collect_app: images: %d cameras x %d x %d every %d steps, rendered on %s\n", im.cameras,
+            std::printf("record_app: images: %d cameras x %d x %d every %d steps, rendered on %s\n", im.cameras,
                         im.width, im.height, image_every, cams->device_name());
         double render_s = 0.0, copy_s = 0.0;
         long long frames_rendered = 0;
@@ -377,7 +377,7 @@ int main(int argc, char** argv) {
                     if (it != keep.end()) {
                         const int want_frames = (cur[size_t(e)].steps() + image_every - 1) / image_every;
                         if (frames[size_t(e)] != want_frames)
-                            throw std::runtime_error("collect_app: env " + std::to_string(e) + " recorded " +
+                            throw std::runtime_error("record_app: env " + std::to_string(e) + " recorded " +
                                                      std::to_string(frames[size_t(e)]) + " frames, its episode needs " +
                                                      std::to_string(want_frames));
                         packed[size_t(it - keep.begin())] = std::move(z);
@@ -406,7 +406,7 @@ int main(int argc, char** argv) {
             const auto now = std::chrono::steady_clock::now();
             if (std::chrono::duration<double>(now - t_print).count() >= 5.0) {
                 t_print = now;
-                std::printf("collect_app: %d / %d episodes written, success %.1f%% of %d finished", written, want,
+                std::printf("record_app: %d / %d episodes written, success %.1f%% of %d finished", written, want,
                             finished ? 100.0 * succeeded / finished : 0.0, finished);
 #ifdef CRUCIBLE_HAS_FLUX
                 if (frames_rendered > 0)
@@ -417,16 +417,16 @@ int main(int argc, char** argv) {
             }
         }
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::printf("collect_app: done: %d episodes in %s (%.1f s); success %d of %d finished (%.1f%%)\n", written,
+        std::printf("record_app: done: %d episodes in %s (%.1f s); success %d of %d finished (%.1f%%)\n", written,
                     out.c_str(), s, succeeded, finished, finished ? 100.0 * succeeded / finished : 0.0);
         if (push_prob > 0.0f || slip_prob > 0.0f)
-            std::printf("collect_app: mistakes: pushed %d finished episodes (%d succeeded, %.1f%%), slipped %d (%d "
+            std::printf("record_app: mistakes: pushed %d finished episodes (%d succeeded, %.1f%%), slipped %d (%d "
                         "succeeded, %.1f%%)\n",
                         pushed_n, pushed_ok, pushed_n ? 100.0 * pushed_ok / pushed_n : 0.0, slipped_n, slipped_ok,
                         slipped_n ? 100.0 * slipped_ok / slipped_n : 0.0);
 #ifdef CRUCIBLE_HAS_FLUX
         if (cams && frames_rendered > 0)
-            std::printf("collect_app: images: %lld renders of %d envs x %d cameras, %.1f ms render + %.1f ms copy each "
+            std::printf("record_app: images: %lld renders of %d envs x %d cameras, %.1f ms render + %.1f ms copy each "
                         "(%.0f images/s); stored %.1f MB of %.1f MB raw (zlib %.1fx)\n",
                         frames_rendered, N, im.cameras, 1000.0 * render_s / frames_rendered,
                         1000.0 * copy_s / frames_rendered,

@@ -1,5 +1,5 @@
 #pragma once
-// Live view of training (train_app --viz), like Isaac Gym's viewer: the first
+// Live view of training (rl_train_app --viz), like Isaac Gym's viewer: the first
 // --viz_envs envs of the training batch (16), drawn while training runs at full
 // speed. Training never waits for real time; the picture is redrawn at most 60
 // times a second (skipped steps are not drawn), with no vsync wait. Each redraw

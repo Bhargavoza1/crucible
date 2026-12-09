@@ -1,4 +1,4 @@
-// Phase 10: the openarm_pick_place camera images (apps/collect_app/openarm_camera_rig).
+// Phase 10: the openarm_pick_place camera images (apps/record_app/openarm_camera_rig).
 //   - the cube is drawn where the camera projects it (head and ceiling views)
 //   - the tray is drawn at its spot from obs (it moves every episode)
 //   - left and right as on the real cell's cameras (MuJoCo: image x to the camera's

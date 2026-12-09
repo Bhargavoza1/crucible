@@ -1,5 +1,5 @@
 #pragma once
-// vla_app's VLA on temper (Phase 12): tools/vla_export_temper.py's checkpoint run by
+// vla_eval_app's VLA on temper (Phase 12): tools/vla_export_temper.py's checkpoint run by
 // temper::VlaPolicy on the GPU (no ONNX Runtime): the same sampler, about 15 times
 // faster than ONNX Runtime on the CPU. The text vector, cameras and task come from the
 // checkpoint (the instruction is fixed per task; run()'s text is not read).

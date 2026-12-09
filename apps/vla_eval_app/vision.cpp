@@ -1,15 +1,15 @@
-// vla_app --task <vision task> (Phases 10, 11; one runner for every task of
+// vla_eval_app --task <vision task> (Phases 10, 11; one runner for every task of
 // apps/common/vision_task): the VLA from tools/vla_openarm.py, closed loop. Each env runs
 // one episode from its start: the task's cameras render, the model turns the images it
 // was trained on (<onnx without .onnx>_openarm.txt: "cameras 0 1 3") + the robot's state
 // (the first VisionTask::state numbers of obs) + the instruction into an action chunk,
 // the env runs the first --exec actions of it, then the policy plans again.
 //
-//   ./vla_app --task openarm_pick_place --onnx runs/oa_vla.onnx --eval_envs 500
-//   ./vla_app --task openarm_stack --onnx runs/st_vla.onnx --eval_envs 500
+//   ./vla_eval_app --task openarm_pick_place --onnx runs/oa_vla.onnx --eval_envs 500
+//   ./vla_eval_app --task openarm_stack --onnx runs/st_vla.onnx --eval_envs 500
 //
-// Success: the task's done rule (VisionTask::done_ok, as collect_app, distill_app and
-// rl_app). --eval_expert true (default): the scripted expert on the same starts, for
+// Success: the task's done rule (VisionTask::done_ok, as record_app, dagger_app and
+// rl_finetune_app). --eval_expert true (default): the scripted expert on the same starts, for
 // comparison. Failures (--save_failures K, default 20; 0 = off) are counted by where
 // they stopped (VisionTask::fail_kind; openarm_pick_place: never reached the cube ...
 // placed, did not go home; openarm_stack: never lifted a cube ... tower built, hands not
@@ -18,7 +18,7 @@
 // column per VisionTask::strip_every steps). Physics as the task's config file.
 // Flow noise (--noise): fresh (default): new random noise at every plan | episode: one
 // noise per env for the whole episode | zero: noise 0 (the flow's middle path).
-// DAgger (--record FILE): every env's episode as a demo file (collect_app's format, all
+// DAgger (--record FILE): every env's episode as a demo file (record_app's format, all
 // the task's cameras every 2 steps): the states the POLICY visited, labeled with the
 // EXPERT's action in each (executed = the policy's). Use another --eval_seed than the one
 // you test with. The images are compressed frame by frame as they come (one zlib stream
@@ -28,13 +28,13 @@
 // instead of --onnx: the same sampler on the GPU (temper::VlaPolicy), about 15 times
 // faster; the cameras, text vector and task come from the file (no _openarm.txt).
 // --flow_steps N: Euler steps (default: the model's; RL fine-tuning uses fewer).
-//   ./vla_app --task openarm_handover --vla runs/ho_vla_st_e20.vla --eval_envs 500
+//   ./vla_eval_app --task openarm_handover --vla runs/ho_vla_st_e20.vla --eval_envs 500
 // ACT (Phase 13): --act FILE (act_train_app's checkpoint) on temper, the envs in slices
 // of --act_batch (64) rows. ACT's temporal ensembling (--ensemble k, default 0.01 with
 // --act): the model plans at every step, and the action is the weighted mean of every
 // plan's action for this step, weight exp(-k i), i = 0 for the oldest plan (ACT's
 // temporal_agg). --ensemble -1: off (run --exec actions of each chunk, as the VLA).
-//   ./vla_app --task openarm_handover --act runs/ho_act.act --eval_envs 500
+//   ./vla_eval_app --task openarm_handover --act runs/ho_act.act --eval_envs 500
 // Options: task, onnx, vla, act, act_batch, ensemble, flow_steps, info, eval_envs,
 // eval_seed, eval_backend, exec, device, eval_expert, seed, save_failures, noise, record.
 #include <algorithm>
@@ -98,14 +98,14 @@ Result run(const VisionTask& task, Policy* model, const Info& info, const RunOpt
     const int kState = task.state, kAct = task.act;
     const bool gpu = o.backend == forge::EnvBackend::kGpu;
     const bool trace = model && o.save_failures > 0, record = model && o.record;
-    constexpr int kImageEvery = 2;  // recorded frames: every 2 steps (as collect_app)
+    constexpr int kImageEvery = 2;  // recorded frames: every 2 steps (as record_app)
     const int strip_envs = task.strip_envs > 0 ? std::min(N, task.strip_envs) : N;
     const int cams = int(info.cameras.size()), size = model ? model->size : 0, C = model ? model->chunk : 1;
     std::unique_ptr<pipeline::CameraRig> rig;
     if (model) {
         if (model->cams != cams) throw std::runtime_error("the model's camera count differs from the info file's");
         if (!task.square())
-            throw std::runtime_error("vla_app: the VLA takes square images; " + task.name +
+            throw std::runtime_error("vla_eval_app: the VLA takes square images; " + task.name +
                                      "'s cameras are not square (p15j's real cameras)");
         rig = task.make_rig(env->model(), N, task.image_sizes(size));
     }
@@ -275,7 +275,7 @@ Result run(const VisionTask& task, Policy* model, const Info& info, const RunOpt
 }
 
 void print(const VisionTask& task, const char* who, const Result& r) {
-    std::printf("vla_app: %s: done (%s) %d / %d (%.1f%%), mean %.0f steps  (%.1f s)\n", who, task.done_text.c_str(),
+    std::printf("vla_eval_app: %s: done (%s) %d / %d (%.1f%%), mean %.0f steps  (%.1f s)\n", who, task.done_text.c_str(),
                 r.done, r.episodes, 100.0 * r.done / std::max(1, r.episodes), r.steps_done / std::max(1, r.done),
                 r.seconds);
 }
@@ -303,7 +303,7 @@ int run_vision(forge::Config& cfg, const VisionTask& task) {
     if (device != "cpu" && device != "cuda") throw std::runtime_error("device must be cpu or cuda");
     if (noise_mode != "fresh" && noise_mode != "episode" && noise_mode != "zero")
         throw std::runtime_error("noise must be fresh, episode or zero");
-    if (!task.make_rig) throw std::runtime_error("vla_app: task " + task.name + " has no cameras in this build");
+    if (!task.make_rig) throw std::runtime_error("vla_eval_app: task " + task.name + " has no cameras in this build");
     if (int(!vla_path.empty()) + int(!onnx.empty()) + int(!act_path.empty()) > 1)
         throw std::runtime_error("give one of --vla, --onnx, --act");
     Info info;
@@ -329,7 +329,7 @@ int run_vision(forge::Config& cfg, const VisionTask& task) {
         runtime = buf;
         policy = std::move(am);
 #else
-        throw std::runtime_error("--act needs vla_app built with temper (CUDA and cuDNN)");
+        throw std::runtime_error("--act needs vla_eval_app built with temper (CUDA and cuDNN)");
 #endif
     } else if (!vla_path.empty()) {
 #ifdef TEMPER_HAS_CUDNN
@@ -345,7 +345,7 @@ int run_vision(forge::Config& cfg, const VisionTask& task) {
                   " flow steps";
         policy = std::move(tm);
 #else
-        throw std::runtime_error("--vla needs vla_app built with temper (CUDA and cuDNN)");
+        throw std::runtime_error("--vla needs vla_eval_app built with temper (CUDA and cuDNN)");
 #endif
     } else {
         if (flow_steps > 0) throw std::runtime_error("--flow_steps needs --vla (the ONNX graph has its steps built in)");
@@ -363,7 +363,7 @@ int run_vision(forge::Config& cfg, const VisionTask& task) {
     if (int(info.text.size()) != model.text_dim) throw std::runtime_error("text vector size does not match the model");
     const std::string how = ensemble >= 0.0f ? std::string("plans every step")
                                              : "runs " + std::to_string(exec) + " of each chunk";
-    std::printf("vla_app: %s (%d cameras %dx%d, text %d, chunk %d; %s), %s; %d episodes of %s (seed %d, %s env)\n",
+    std::printf("vla_eval_app: %s (%d cameras %dx%d, text %d, chunk %d; %s), %s; %d episodes of %s (seed %d, %s env)\n",
                 model_path.c_str(), model.cams, model.size, model.size, model.text_dim, model.chunk, how.c_str(),
                 runtime.c_str(), envs, task.name.c_str(), eval_seed, backend.c_str());
     std::fflush(stdout);
@@ -387,10 +387,10 @@ int run_vision(forge::Config& cfg, const VisionTask& task) {
     }
     const Result r = run(task, &model, info, ro);
     print(task, "policy", r);
-    std::printf("vla_app: model %.1f ms per call (%d envs at once, %d calls)\n",
+    std::printf("vla_eval_app: model %.1f ms per call (%d envs at once, %d calls)\n",
                 1e3 * model.seconds / std::max(1, model.calls), envs, model.calls);
     if (writer)
-        std::printf("vla_app: recorded %d episodes (the policy's states, the expert's actions, %d cameras) to %s\n",
+        std::printf("vla_eval_app: recorded %d episodes (the policy's states, the expert's actions, %d cameras) to %s\n",
                     r.recorded, task.cameras, record_path.c_str());
     if (eval_expert) {
         RunOptions xo = ro;

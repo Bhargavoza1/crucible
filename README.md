@@ -22,8 +22,8 @@ Phases 7-8: PPO on the GPU (cartpole, ant, G1 and Go2 walking). Phase 6 and earl
 | CUTLASS 3.5.1 | nothing: CMake clones it (header-only) | temper nn (GEMM) |
 | cuBLAS | part of the CUDA Toolkit | tests_gpu only (GEMM oracle) |
 | MuJoCo (Python) | `pip install mujoco` (only to regenerate test data) | tools/gen_mujoco_refs.py |
-| zlib | `zlib1g-dev` | collect_app, vla_app (camera frames) |
-| ONNX Runtime | release .tgz, `-DONNXRUNTIME_DIR=...` (optional) | vla_app, distill_app |
+| zlib | `zlib1g-dev` | record_app, vla_eval_app (camera frames) |
+| ONNX Runtime | release .tgz, `-DONNXRUNTIME_DIR=...` (optional) | vla_eval_app, dagger_app |
 
 ## Build
 
@@ -60,8 +60,8 @@ Run `ctest` before every commit.
 ## Run
 
 ```bash
-./apps/train_app --task ant --num_envs 4096 --headless --save runs
-./apps/train_app --config ../configs/example.txt --lr 1e-4
+./apps/rl_train_app --task ant --num_envs 4096 --headless --save runs
+./apps/rl_train_app --config ../configs/example.txt --lr 1e-4
 ./apps/sandbox_app                     # 10,000 particles fall into a bin (GPU if found)
 ./apps/sandbox_app --scene rain        # free fall, no collisions
 ./apps/sandbox_app --envs 16 --particles 2000   # 16 envs, one bin each
@@ -93,10 +93,10 @@ Run `ctest` before every commit.
 ./apps/sandbox_app --scene grasp
 # Pick task (Phase 9b): end-effector actions; the scripted expert, then recorded demos for imitation
 ./apps/sandbox_app --task panda_pick --expert true --envs 4
-./apps/collect_app --config ../configs/panda_pick.txt --episodes 10000 --out demos/pick.bin
+./apps/record_app --config ../configs/panda_pick.txt --episodes 10000 --out demos/pick.bin
 python ../tools/read_demos.py demos/pick.bin --npz demos/pick.npz
 # Camera images (Phase 9c): front + wrist cameras, 64 x 64, every 2nd step, zlib in the file
-./apps/collect_app --config ../configs/panda_pick.txt --episodes 10000 --images true --out demos/pick_img.bin
+./apps/record_app --config ../configs/panda_pick.txt --episodes 10000 --images true --out demos/pick_img.bin
 python ../tools/read_demos.py demos/pick_img.bin --png ep0.png      # what the cameras saw in episode 0
 ./tests/tests_flux                                                   # offscreen camera tests (any Vulkan device)
 # Behavior cloning baseline in PyTorch (Phase 9d, Python env crucible-tools): images vs full state
@@ -104,35 +104,35 @@ python ../tools/bc_train.py demos/pick_img.bin --out bc_image.pt
 python ../tools/bc_train.py demos/pick_img.bin --input state --out bc_state.pt
 # The same behavior cloning in our engine (needs cuDNN), then the closed loop: the policy drives
 # 500 envs with live camera images; prints its success rate and the expert's on the same starts
-./apps/bc_app --demos demos/pick_img.bin --out bc_image.bin --eval_envs 500
-./apps/bc_app --load bc_image.bin --eval_envs 500                    # closed loop only; failed runs -> bc_image_fail_<env>.png
+./apps/bc_train_app --demos demos/pick_img.bin --out bc_image.bin --eval_envs 500
+./apps/bc_train_app --load bc_image.bin --eval_envs 500                    # closed loop only; failed runs -> bc_image_fail_<env>.png
 # Phase 9e: three colored cubes, pick the named one ("pick the red cube"); demos with images
-./apps/collect_app --config ../configs/panda_pick.txt --task panda_pick_color --episodes 5000 --images true --out demos/color_img.bin
+./apps/record_app --config ../configs/panda_pick.txt --task panda_pick_color --episodes 5000 --images true --out demos/color_img.bin
 python ../tools/read_demos.py demos/color_img.bin --png color_ep0.png
 # small VLA (images + state + instruction -> action chunk by flow matching), PyTorch; then ONNX
 pip install transformers onnx onnxruntime        # once, in crucible-tools
 python ../tools/vla_train.py demos/color_img.bin --out vla.pt --onnx vla.onnx
 # the VLA drives the robot in the engine (ONNX Runtime; configure with -DONNXRUNTIME_DIR=...)
-./apps/vla_app --onnx vla.onnx --eval_envs 500                   # right cube / wrong cube / nothing
-./apps/vla_app --onnx vla.onnx --eval_envs 500 --instruct other  # language test: name another cube
+./apps/vla_eval_app --onnx vla.onnx --eval_envs 500                   # right cube / wrong cube / nothing
+./apps/vla_eval_app --onnx vla.onnx --eval_envs 500 --instruct other  # language test: name another cube
 # Phase 10: the OpenArm Cell (enactic/openarm_mujoco, as openarm_mjlab's pick_place): the left arm
 # starts at home, picks the cube (anywhere in its reach, any turn), puts it into the tray (anywhere
 # in its reach), goes home, and the episode ends. Physics 0.002 s x 10 (configs/openarm_pick_place.txt).
 ./apps/sandbox_app --config ../configs/openarm_pick_place.txt --expert true --envs 9
-./apps/collect_app --config ../configs/openarm_pick_place.txt --episodes 10000 --out demos/openarm.bin
+./apps/record_app --config ../configs/openarm_pick_place.txt --episodes 10000 --out demos/openarm.bin
 # with the cell's 4 cameras (head, left wrist, ceiling, right wrist), 128 x 128, meshes (about 1.5 MB an episode)
-./apps/collect_app --config ../configs/openarm_pick_place.txt --episodes 10000 --images true --image_size 128 --out demos/openarm_img.bin
+./apps/record_app --config ../configs/openarm_pick_place.txt --episodes 10000 --images true --image_size 128 --out demos/openarm_img.bin
 python3 ../tools/read_demos.py demos/openarm_img.bin --png openarm_ep0.png
 # OpenArm VLA (SFT): head + left wrist cameras, the arm's state, the instruction -> action chunks
 python ../tools/vla_openarm.py demos/openarm_img.bin --out runs/oa_vla.pt --onnx runs/oa_vla.onnx
-./apps/vla_app --task openarm_pick_place --onnx runs/oa_vla.onnx --eval_envs 500   # closed loop, vs the expert
+./apps/vla_eval_app --task openarm_pick_place --onnx runs/oa_vla.onnx --eval_envs 500   # closed loop, vs the expert
 # OpenArm VLA DAgger: the VLA drives (other starts: --eval_seed), the expert labels, train on demos + them
-./apps/vla_app --task openarm_pick_place --onnx runs/oa_vla.onnx --eval_envs 2000 --eval_seed 2000 --record demos/oa_dagger1.bin
+./apps/vla_eval_app --task openarm_pick_place --onnx runs/oa_vla.onnx --eval_envs 2000 --eval_seed 2000 --record demos/oa_dagger1.bin
 python ../tools/vla_openarm.py demos/openarm_img.bin demos/oa_dagger1.bin --init runs/oa_vla.pt --epochs 3 --out runs/oa_vla_d1.pt --onnx runs/oa_vla_d1.onnx
 # OpenArm student: the VLA (teacher) distilled into a small CNN + GRU (temper), DAgger rounds; a
 # decision every 3 steps: the student plans a 12-step chunk, runs 3 of it
-./apps/distill_app --teacher runs/oa_vla12_d1.onnx --out runs/student.bin   # 12-step chunks, 3 cameras
-./apps/distill_app --load runs/student.bin --rounds 0 --eval_envs 500            # closed loop only
+./apps/dagger_app --teacher runs/oa_vla12_d1.onnx --out runs/student.bin   # 12-step chunks, 3 cameras
+./apps/dagger_app --load runs/student.bin --rounds 0 --eval_envs 500            # closed loop only
 # watch a camera policy in the sandbox (the status line counts the episodes that ended done)
 ./apps/sandbox_app --config ../configs/openarm_pick_place.txt --envs 9 --student runs/student.bin
 ./apps/sandbox_app --config ../configs/openarm_pick_place.txt --envs 9 --vla runs/oa_vla12_d1.onnx --exec 3
@@ -141,42 +141,42 @@ python ../tools/vla_openarm.py demos/openarm_img.bin demos/oa_dagger1.bin --init
 ./apps/sandbox_app --config ../configs/openarm_stack.txt --expert true --envs 9
 # 10 000 successful demos with 4 cameras (failed episodes are thrown away; ~48 GB at 128 x 128);
 # the expert moves slowly near the cubes; with --push_prob / --slip_prob mistakes it shows recoveries
-./apps/collect_app --config ../configs/openarm_stack.txt --episodes 10000 --only_success true --images true --image_size 128 --out demos/openarm_stack.bin
+./apps/record_app --config ../configs/openarm_stack.txt --episodes 10000 --only_success true --images true --image_size 128 --out demos/openarm_stack.bin
 # stack VLA (head + both wrist cameras, both arms' joint positions -> 10 actions per step);
 # --no_velocity: no joint velocities in the state (with them it copied its last motion);
 # --keep_epochs: every epoch's checkpoint (_e<N>.pt); export one, pick the best by the closed loop
 python ../tools/vla_openarm.py demos/openarm_stack.bin --no_velocity --keep_epochs --epochs 50 --val_every 50 --out runs/st_vla.pt --onnx runs/st_vla.onnx
 python ../tools/vla_openarm.py --load runs/st_vla_e48.pt --onnx runs/st_vla_e48.onnx
-./apps/vla_app --task openarm_stack --onnx runs/st_vla_e48.onnx --eval_envs 500
+./apps/vla_eval_app --task openarm_stack --onnx runs/st_vla_e48.onnx --eval_envs 500
 python ../tools/check_vla_start.py runs/st_vla_e48.onnx demos/openarm_stack.bin   # its first actions vs the expert's
 # VLA DAgger rounds: the VLA drives new starts, the expert labels; train on demos + all rounds
-./apps/vla_app --task openarm_stack --onnx runs/st_vla_e48.onnx --eval_envs 2000 --eval_seed 2000 --save_failures 0 --eval_expert false --record demos/st_dagger1.bin
+./apps/vla_eval_app --task openarm_stack --onnx runs/st_vla_e48.onnx --eval_envs 2000 --eval_seed 2000 --save_failures 0 --eval_expert false --record demos/st_dagger1.bin
 python ../tools/vla_openarm.py demos/openarm_stack.bin demos/st_dagger1.bin --init runs/st_vla.pt --no_velocity --keep_epochs --epochs 2 --val_every 50 --out runs/st_vla_d1.pt --onnx runs/st_vla_d1.onnx
 # stack student: the VLA distilled into the CNN + GRU (temper). The aux head guesses the cubes'
 # positions from the images (so the CNN learns to see them); the teacher labels with zero flow
 # noise (clean targets: with fresh noise the student learned timid averages). Every round is kept:
 # pick the best by the eval, then go on from it with a fresh teacher round.
-./apps/distill_app --task openarm_stack --teacher runs/st5_d3_e7.onnx --teacher_noise zero --exec 4 --teacher_envs 2000 --teacher_frames 300000 --dagger_frames 200000 --rounds 15 --train_steps 20000 --dagger_train_steps 4000 --keep_rounds true --out runs/st_student.bin --eval_envs 0
-for f in runs/st_student_r*.bin; do echo "== $f"; ./apps/distill_app --task openarm_stack --teacher runs/st5_d3_e7.onnx --load $f --rounds 0 --eval_envs 500 2>&1 | grep "eval: student"; done
-./apps/distill_app --task openarm_stack --teacher runs/st5_d3_e7.onnx --teacher_noise zero --load runs/st_student_r14.bin --teacher_round true --teacher_envs 2000 --teacher_frames 300000 --dagger_frames 200000 --rounds 30 --train_steps 4000 --dagger_train_steps 4000 --lr 1e-4 --keep_rounds true --out runs/st_student_z2.bin --eval_envs 0
+./apps/dagger_app --task openarm_stack --teacher runs/st5_d3_e7.onnx --teacher_noise zero --exec 4 --teacher_envs 2000 --teacher_frames 300000 --dagger_frames 200000 --rounds 15 --train_steps 20000 --dagger_train_steps 4000 --keep_rounds true --out runs/st_student.bin --eval_envs 0
+for f in runs/st_student_r*.bin; do echo "== $f"; ./apps/dagger_app --task openarm_stack --teacher runs/st5_d3_e7.onnx --load $f --rounds 0 --eval_envs 500 2>&1 | grep "eval: student"; done
+./apps/dagger_app --task openarm_stack --teacher runs/st5_d3_e7.onnx --teacher_noise zero --load runs/st_student_r14.bin --teacher_round true --teacher_envs 2000 --teacher_frames 300000 --dagger_frames 200000 --rounds 30 --train_steps 4000 --dagger_train_steps 4000 --lr 1e-4 --keep_rounds true --out runs/st_student_z2.bin --eval_envs 0
 # where it fails: record the eval (obs, the teacher's and the student's actions), then the npz
-./apps/distill_app --task openarm_stack --teacher runs/st5_d3_e7.onnx --load runs/st_student_z2_r29.bin --rounds 0 --eval_envs 500 --record runs/st_track.bin
+./apps/dagger_app --task openarm_stack --teacher runs/st5_d3_e7.onnx --load runs/st_student_z2_r29.bin --rounds 0 --eval_envs 500 --record runs/st_track.bin
 python ../tools/read_demos.py runs/st_track.bin --npz st_track.npz
 # RL fine-tune of the student (PPO, the task's reward with the dense progress term; small steps:
 # bigger ones broke the student). --start_mix: the training starts' curriculum (red placed, red +
 # green placed, a cube at the edge; the eval keeps normal starts). Slow: ~2000 iterations to 92%
 # (the 92% run went st_rl2 -> st_rl3 -> st_rl_cur, 512 envs). One run, 2048 envs (~16 s an iteration
 # on an RTX 4070 Ti); --timing true adds a line per iteration with where the time went:
-./apps/rl_app --load runs/st_student_z2_r29.bin --gamma 0.997 --iters 3000 --envs 2048 --lr 5e-6 --epochs 2 --target_kl 0.01 --init_std 0.05 --critic_warmup 20 --eval_every 10 --start_mix 0.2,0.25,0.05 --out runs/st_rl_2048.bin
-./apps/rl_app --load runs/st_rl_best.bin --iters 0 --eval_envs 1000 --eval_seed 7000   # the honest number: new starts
+./apps/rl_finetune_app --load runs/st_student_z2_r29.bin --gamma 0.997 --iters 3000 --envs 2048 --lr 5e-6 --epochs 2 --target_kl 0.01 --init_std 0.05 --critic_warmup 20 --eval_every 10 --start_mix 0.2,0.25,0.05 --out runs/st_rl_2048.bin
+./apps/rl_finetune_app --load runs/st_rl_best.bin --iters 0 --eval_envs 1000 --eval_seed 7000   # the honest number: new starts
 ./apps/sandbox_app --config ../configs/openarm_stack.txt --student runs/st_rl_best.bin --envs 1
 # a video of it (needs ffmpeg): each frame moves the sim 1/50 s, so the video is real time
 ./apps/sandbox_app --config ../configs/openarm_stack.txt --student runs/st_rl_best.bin --envs 1 --video stack.mp4 --video_seconds 30 --width 1920 --height 1080 --corner_axes false --orbit_speed 0.1
 # DAgger for the VLA: record the policy's states with the expert's actions, train on demos + them
-./apps/vla_app --onnx vla.onnx --eval_envs 500 --record dagger1.bin
+./apps/vla_eval_app --onnx vla.onnx --eval_envs 500 --record dagger1.bin
 python ../tools/vla_train.py demos/color_img.bin dagger1.bin --init vla.pt --epochs 5 --out vla_d1.pt --onnx vla_d1.onnx
 # DAgger (Phase 9d): the policy drives, the expert labels where it goes, retrain (4 rounds)
-./apps/bc_app --demos demos/pick_img.bin --load bc_image.bin --epochs 0 --dagger_rounds 4 --out bc_dagger.bin --eval_envs 2000
+./apps/bc_train_app --demos demos/pick_img.bin --load bc_image.bin --epochs 0 --dagger_rounds 4 --out bc_dagger.bin --eval_envs 2000
 ./apps/sandbox_app --backend cpu       # CPU reference integrator
 ./apps/sandbox_app --interop off       # GPU physics, copy via host (Stage A)
 ./apps/sandbox_app --vsync false       # no 60 FPS cap, to compare speed
@@ -185,9 +185,9 @@ python ../tools/vla_train.py demos/color_img.bin dagger1.bin --init vla.pt --epo
 # marker in, the left hand closes it, both hands go home (the blue marker stays out). The cabinet
 # mesh: tools/drawer_to_cmesh.py --stl_dir <the CAD STLs> --out ../assets/robots/openarm/openarm_drawer.cmesh
 ./apps/sandbox_app --config ../configs/openarm_drawer.txt --expert true --envs 4
-./apps/collect_app --config ../configs/openarm_drawer.txt --episodes 2000 --only_success true --images true --image_size 128 --out demos/openarm_drawer.bin
+./apps/record_app --config ../configs/openarm_drawer.txt --episodes 2000 --only_success true --images true --image_size 128 --out demos/openarm_drawer.bin
 ./apps/act_train_app --demos demos/openarm_drawer.bin --backbone runs/resnet18_imagenet.ckpt --out runs/dr_act.act
-./apps/vla_app --task openarm_drawer --act runs/dr_act.act --eval_envs 500
+./apps/vla_eval_app --task openarm_drawer --act runs/dr_act.act --eval_envs 500
 ```
 
 Drawing paths: **Stage B** (default with a GPU) shares memory between CUDA and
@@ -208,24 +208,24 @@ Benchmark (headless, no real-time clock; settles a pile, then times substeps):
 ./benchmarks/bench_particles --particles 10000 --bin_half 1.0
 ./benchmarks/bench_robots --envs_list 256,1024,4096,16384   # env-steps per second
 ./benchmarks/bench_robots --constraints --envs_list 1024,4096,16384   # with contacts + PD
-./apps/train_app --task cartpole --num_envs 4096 --bench_env 1000      # env steps/s, random actions
+./apps/rl_train_app --task cartpole --num_envs 4096 --bench_env 1000      # env steps/s, random actions
 ```
 
 Train (doc 7.1). The run folder gets config.txt, log.csv, ckpt_*.bin, best.bin, final.bin:
 
 ```bash
-./apps/train_app --config ../configs/cartpole.txt --save runs/
+./apps/rl_train_app --config ../configs/cartpole.txt --save runs/
 ./apps/sandbox_app --task cartpole --load runs/cartpole_<date>_seed1/best.bin   # play mode: watch it
-./apps/train_app --config ../configs/sac_cartpole.txt --save runs/              # SAC (algo = sac)
-./apps/train_app --config ../configs/sac_ant.txt --save runs/                   # SAC on the ant
-./apps/train_app --config ../configs/tqc_ant.txt --save runs/                   # TQC (algo = tqc)
-./apps/train_app --config ../configs/g1_stand.txt --save runs/                  # G1 stands under pushes (Phase 8b)
+./apps/rl_train_app --config ../configs/sac_cartpole.txt --save runs/              # SAC (algo = sac)
+./apps/rl_train_app --config ../configs/sac_ant.txt --save runs/                   # SAC on the ant
+./apps/rl_train_app --config ../configs/tqc_ant.txt --save runs/                   # TQC (algo = tqc)
+./apps/rl_train_app --config ../configs/g1_stand.txt --save runs/                  # G1 stands under pushes (Phase 8b)
 ./apps/sandbox_app --task g1_stand --load runs/g1_stand_<date>_seed1/best.bin --envs 9
-./apps/train_app --config ../configs/g1_walk.txt --save runs/                   # G1 walks on velocity commands (Phase 8c)
-./apps/train_app --config ../configs/g1_walk.txt --save runs/ --viz true         # same, watched live (V = drawing on / off)
+./apps/rl_train_app --config ../configs/g1_walk.txt --save runs/                   # G1 walks on velocity commands (Phase 8c)
+./apps/rl_train_app --config ../configs/g1_walk.txt --save runs/ --viz true         # same, watched live (V = drawing on / off)
 ./apps/sandbox_app --task g1_walk --load runs/g1_walk_<date>_seed1/best.bin --envs 1   # drive: W/S A/D Q/E, space, R
-./apps/train_app --config ../configs/g1_walk_rough.txt --save runs/ --resume runs/g1_walk_<date>_seed1/best.bin  # terrain (8d)
-./apps/train_app --config ../configs/go2_walk.txt --save runs/                  # Go2 walks on velocity commands (Phase 8e)
+./apps/rl_train_app --config ../configs/g1_walk_rough.txt --save runs/ --resume runs/g1_walk_<date>_seed1/best.bin  # terrain (8d)
+./apps/rl_train_app --config ../configs/go2_walk.txt --save runs/                  # Go2 walks on velocity commands (Phase 8e)
 ./apps/sandbox_app --task go2_walk --load runs/go2_walk_<date>_seed1/best.bin --envs 1  # drive as the G1
 ```
 
@@ -252,17 +252,17 @@ Profile (Nsight Systems):
 nsys profile -t cuda,nvtx,vulkan -o phase3 ./apps/sandbox_app --frames 600 --reset_every 1000
 nsys stats --report cuda_gpu_mem_time_sum phase3.nsys-rep
 # which kernels take the GPU time in RL (2 short iterations)
-nsys profile -o rl_prof --force-overwrite true ./apps/rl_app --load runs/st_student_z2_r29.bin --iters 2 --envs 2048 --critic_warmup 1 --eval_envs 0 --out runs/timing_test.bin
+nsys profile -o rl_prof --force-overwrite true ./apps/rl_finetune_app --load runs/st_student_z2_r29.bin --iters 2 --envs 2048 --critic_warmup 1 --eval_envs 0 --out runs/timing_test.bin
 nsys stats --report cuda_gpu_kern_sum rl_prof.nsys-rep | head -15
 ```
 
-Inside the physics kernel (a debug build: `FORGE_PROFILE_SOLVER`, off by default): `rl_app
+Inside the physics kernel (a debug build: `FORGE_PROFILE_SOLVER`, off by default): `rl_finetune_app
 --timing true` then also prints the share of each phase of the warp solver (kinematics, mass
 matrix, bias, Cholesky of M, contacts, Newton's H, Cholesky of H, line search, ...):
 
 ```bash
 cmake build -DFORGE_PROFILE_SOLVER=ON && cmake --build build -j
-./apps/rl_app --load runs/st_student_z2_r29.bin --iters 3 --envs 2048 --critic_warmup 1 --eval_envs 0 --timing true --out runs/timing_test.bin
+./apps/rl_finetune_app --load runs/st_student_z2_r29.bin --iters 3 --envs 2048 --critic_warmup 1 --eval_envs 0 --timing true --out runs/timing_test.bin
 cmake build -DFORGE_PROFILE_SOLVER=OFF && cmake --build build -j   # back, before training
 ```
 
@@ -327,24 +327,24 @@ openarm_stack and g1_walk; the same RL run, the same evals: 65.4% after 40 itera
 - profile (skyline) Cholesky of M: the sums start at each row's first nonzero
 - the warp solver: the contact tests on all 32 lanes (slots in row order + a warp prefix sum),
   the mass matrix one column per lane, the Cholesky of M one block (arm, cube) per lane
-- rl_app: the image halving on all CPU threads
+- rl_finetune_app: the image halving on all CPU threads
 
 Left (`FORGE_PROFILE_SOLVER` shares): contacts ~24%, Newton's H ~24%, Cholesky of H ~17%; the PPO
 update (~6.5 s) is now as big as the physics.
 
 ## Adding a vision task to the pipeline
 
-Every pipeline app (collect_app, vla_app, distill_app, rl_app, sandbox_app --vla / --student)
+Every pipeline app (record_app, vla_eval_app, dagger_app, rl_finetune_app, sandbox_app --vla / --student)
 takes everything task-specific from `apps/common/vision_task.h`: sizes, the done rule, the
-camera rig, the grippers (collect_app's push / slip mistakes), the aux targets, the start
-curriculum, the hold-still action and how a failed episode is described (vla_app). A new task:
+camera rig, the grippers (record_app's push / slip mistakes), the aux targets, the start
+curriculum, the hold-still action and how a failed episode is described (vla_eval_app). A new task:
 
 1. its task file in `forge/env/tasks/` (physics, obs, reward, expert), registered with forge
-2. a camera rig in `apps/collect_app/` if it needs a new scene
+2. a camera rig in `apps/record_app/` if it needs a new scene
 3. one entry in `make_vision_tasks()` (`apps/common/vision_task.cpp`)
 
-(panda_pick and panda_pick_color, Phase 9, are older tasks with their own code in collect_app
-and vla_app; they are not pipeline tasks.)
+(panda_pick and panda_pick_color, Phase 9, are older tasks with their own code in record_app
+and vla_eval_app; they are not pipeline tasks.)
 
 ## Layout
 
@@ -375,9 +375,9 @@ temper/     RL and VLA (Phase 7+)
   buffers/    replay/ (off-policy ring buffer); PPO keeps its rollout buffer in ppo.cu for now
   algos/      algorithm.h (interface, doc 5.1), ppo/, sac/ (SAC and TQC); td3/ (later)
   vla/
-apps/       train_app (no flux), sandbox_app (scenes: bin, rain, robot; --task: play mode, --video),
-            collect_app (expert demos + camera images), bc_app, vla_app (ONNX VLA closed loop, DAgger
-            records), distill_app (VLA -> CNN + GRU student), rl_app (PPO fine-tune of the student);
+apps/       rl_train_app (no flux), sandbox_app (scenes: bin, rain, robot; --task: play mode, --video),
+            record_app (expert demos + camera images), bc_train_app, vla_eval_app (ONNX VLA closed loop, DAgger
+            records), dagger_app (VLA -> CNN + GRU student), rl_finetune_app (PPO fine-tune of the student);
             common/vision_task: the pipeline's tasks (one entry per task, used by all of them)
 configs/    example configs
 tests/

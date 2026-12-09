@@ -9,7 +9,7 @@
 #   ./sandbox_app --config ../../configs/openarm_drawer.txt --envs 4 --expert true
 # Demos with the 4 cameras (from build; needs assets/robots/openarm/openarm_drawer.cmesh,
 # made by tools/drawer_to_cmesh.py):
-#   ./apps/collect_app --config ../configs/openarm_drawer.txt --episodes 2000 --only_success true --images true --image_size 128 --out demos/openarm_drawer.bin
+#   ./apps/record_app --config ../configs/openarm_drawer.txt --episodes 2000 --only_success true --images true --image_size 128 --out demos/openarm_drawer.bin
 task = openarm_drawer
 num_envs = 1024
 seed = 1

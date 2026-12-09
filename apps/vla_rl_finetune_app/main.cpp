@@ -1,11 +1,11 @@
-// vla_rl_app (Phase 12): RL fine-tuning of the OpenArm VLA in the engine, by ReinFlow
+// vla_rl_finetune_app (Phase 12): RL fine-tuning of the OpenArm VLA in the engine, by ReinFlow
 // (temper/vla/reinflow.h) and PPO. No Python: the VLA runs on temper (VlaPolicy), its
 // weights from tools/vla_export_temper.py:
 //
 //   python ../tools/vla_export_temper.py runs/ho_vla_st_e20.pt runs/ho_vla_st_e20.vla
-//   ./apps/vla_rl_app --load runs/ho_vla_st_e20.vla --out runs/ho_vla_rl.vla
-//   ./apps/vla_rl_app --load runs/ho_vla_rl.vla --iters 0 --eval_envs 500     # eval only
-//   ./apps/vla_app --task openarm_handover --vla runs/ho_vla_rl_best.vla --flow_steps 4
+//   ./apps/vla_rl_finetune_app --load runs/ho_vla_st_e20.vla --out runs/ho_vla_rl.vla
+//   ./apps/vla_rl_finetune_app --load runs/ho_vla_rl.vla --iters 0 --eval_envs 500     # eval only
+//   ./apps/vla_eval_app --task openarm_handover --vla runs/ho_vla_rl_best.vla --flow_steps 4
 //
 // The task is the checkpoint's (openarm_pick_place, openarm_stack, openarm_handover).
 // The policy: a decision every --exec (4) steps with fresh camera images; the VLA's
@@ -14,12 +14,12 @@
 // [--sigma_min 0.01, --sigma_max 0.10], start --sigma_init 0.04): an exact
 // log-likelihood of the chain, so PPO can train the velocity net and the noise net.
 // The robot runs the first exec actions of the chunk. The evaluation runs the plain
-// flow (no noise net, --steps steps), fresh start noise each decision: as vla_app --vla.
-// The critic: an MLP 256-256 on the whole obs and the episode time (rl_app's).
+// flow (no noise net, --steps steps), fresh start noise each decision: as vla_eval_app --vla.
+// The critic: an MLP 256-256 on the whole obs and the episode time (rl_finetune_app's).
 // Each iteration: a rollout of --horizon (16) decisions in --envs (256) envs (the envs
 // keep running between iterations; a decision's reward is the sum of its steps'; an
 // episode that ends inside a decision ends the decision there, and the rest of its steps
-// hold the new episode's arms still: rl_app's rule), GAE (gamma --gamma 0.99 per step,
+// hold the new episode's arms still: rl_finetune_app's rule), GAE (gamma --gamma 0.99 per step,
 // gamma^exec per decision; lambda --lambda 0.95), then --epochs (4) passes over shuffled
 // minibatches of --minibatch (1024) decisions: PPO's clipped loss (clip --clip 0.2) on
 // the chains' log-likelihood; the velocity net's Adam lr --lr (3e-6: log pi is very
@@ -28,8 +28,8 @@
 // when the mean KL passes 1.5 --target_kl (0.02). The critic: its own Adam (--critic_lr
 // 3e-4), every pass. The first --critic_warmup (10) iterations train only the critic.
 // Every --eval_every (10) iterations, at the start and at the end: --eval_envs (500)
-// episodes from the test starts (--eval_seed 1000, as vla_app); --out is written then
-// (a VLA checkpoint: vla_app --vla reads it; the noise net is in it too, for --load to
+// episodes from the test starts (--eval_seed 1000, as vla_eval_app); --out is written then
+// (a VLA checkpoint: vla_eval_app --vla reads it; the noise net is in it too, for --load to
 // go on), and <out without .vla>_best.vla when the eval is the best so far.
 // Options: load, out, envs, horizon, iters, epochs, minibatch, lr, noise_lr, critic_lr,
 // gamma, lambda, clip, target_kl, max_grad, critic_warmup, steps, exec, sigma_min,
@@ -71,7 +71,7 @@ const pipeline::VisionTask* task = nullptr;
 // on all CPU threads.
 std::unique_ptr<pipeline::CameraRig> square_rig(const forge::RobotModel& m, int N, int size) {
     if (!task->square())
-        throw std::runtime_error("vla_rl_app: the VLA takes square images; " + task->name +
+        throw std::runtime_error("vla_rl_finetune_app: the VLA takes square images; " + task->name +
                                  "'s cameras are not square (p15j's real cameras)");
     return task->make_rig(m, N, task->image_sizes(size));
 }
@@ -166,7 +166,7 @@ void print_eval(const char* who, const EvalResult& r) {
 }
 
 // The loaded checkpoint with the trained velocity net and the noise net: a VLA file
-// (vla_app --vla, vla_rl_app --load); the export's test data is dropped (it was for the
+// (vla_eval_app --vla, vla_rl_finetune_app --load); the export's test data is dropped (it was for the
 // weights before fine-tuning).
 void save(const temper::Checkpoint& base, temper::VlaPolicy& vla, temper::ReinFlow& rf, int iter,
           const std::string& path) {
@@ -225,12 +225,12 @@ int main(int argc, char** argv) {
         temper::ReinFlow rf(vla, std::max(N, Bm), ro, uint64_t(seed));
         if (ck.layer_sizes.count("reinflow")) {
             rf.load(ck);
-            std::printf("vla_rl_app: the noise net from %s (going on)\n", load.c_str());
+            std::printf("vla_rl_finetune_app: the noise net from %s (going on)\n", load.c_str());
         }
         const int X = vc.xdim(), CD = vla.cond_dim(), CI = task->critic(), A = task->act;
         const int XS = (K + 1) * X;
         const float gamma = std::pow(gamma_step, float(exec));
-        std::printf("vla_rl_app: %s VLA %s (cameras", task->name.c_str(), load.c_str());
+        std::printf("vla_rl_finetune_app: %s VLA %s (cameras", task->name.c_str(), load.c_str());
         for (int c : vla.cameras()) std::printf(" %d", c);
         std::printf(" at %dx%d, chunk %d x %d, runs %d of each), ReinFlow %d steps, sigma %.3f .. %.3f; %d envs x %d "
                     "decisions per iteration, minibatch %d, lr %.1e / noise %.1e, %.2f M parameters\n",
@@ -488,7 +488,7 @@ int main(int argc, char** argv) {
         if (eval_envs <= 0) save(ck, vla, rf, iters, out);
         return 0;
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "vla_rl_app: %s\n", e.what());
+        std::fprintf(stderr, "vla_rl_finetune_app: %s\n", e.what());
         return 1;
     }
 }

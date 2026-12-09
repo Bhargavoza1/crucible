@@ -3,16 +3,16 @@
     python tools/check_vla_start.py runs/st_nv_e3.onnx demos/openarm_stack.bin
     python tools/check_vla_start.py runs/st_nv_e3.onnx demos/openarm_stack.bin --frame 10 --episodes 100
 
-Runs the ONNX file (the same graph vla_app runs, with ONNX Runtime on the CPU) on image
+Runs the ONNX file (the same graph vla_eval_app runs, with ONNX Runtime on the CPU) on image
 frame --frame (0: the episode's start) of the first --episodes episodes of a demo file:
 the demo's own camera images (the model's cameras, from <onnx without .onnx>_openarm.txt),
 the demo's own state (obs 0 .. state-1), the instruction's text vector from that file and
-flow noise 0 (vla_app --noise zero). It compares the model's TCP move over the first
---steps (4: vla_app's --exec) actions of its chunk with the expert's labels for the same
+flow noise 0 (vla_eval_app --noise zero). It compares the model's TCP move over the first
+--steps (4: vla_eval_app's --exec) actions of its chunk with the expert's labels for the same
 steps, per arm: the direction (cosine), the x move (is the hand pulled back while the
 expert goes forward?) and the size.
 It also compares the model's first --steps actions with the file's EXECUTED actions
-(a vla_app --record file made with --noise zero by the same model: they must be the
+(a vla_eval_app --record file made with --noise zero by the same model: they must be the
 same, up to float rounding; a big difference = the C++ closed loop feeds the model
 other inputs than Python does, or applies its actions differently). Use an even
 --frame with --steps 4 (a plan starts every 4 steps; frame f is step 2 f).
@@ -54,7 +54,7 @@ def main():
     ap.add_argument("demos")
     ap.add_argument("--episodes", type=int, default=50)
     ap.add_argument("--frame", type=int, default=0, help="image frame of each episode (0: the start)")
-    ap.add_argument("--steps", type=int, default=4, help="chunk actions to add up (vla_app --exec)")
+    ap.add_argument("--steps", type=int, default=4, help="chunk actions to add up (vla_eval_app --exec)")
     ap.add_argument("--show", type=int, default=10, help="episodes printed one by one")
     a = ap.parse_args()
 
@@ -116,7 +116,7 @@ def main():
 
     d = np.array(diff)
     print(f"  model vs the file's executed actions: max |difference| median {np.median(d):.4f}, worst {d.max():.4f} "
-          f"(a vla_app --record --noise zero file of this model: should be ~0; demo files: the DART noise)")
+          f"(a vla_eval_app --record --noise zero file of this model: should be ~0; demo files: the DART noise)")
 
 
 if __name__ == "__main__":

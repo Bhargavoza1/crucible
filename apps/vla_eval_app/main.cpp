@@ -1,4 +1,4 @@
-// vla_app (Phase 9e): the small VLA from tools/vla_train.py drives panda_pick_color in
+// vla_eval_app (Phase 9e): the small VLA from tools/vla_train.py drives panda_pick_color in
 // our engine (--task <a vision task of apps/common/vision_task: openarm_pick_place,
 // openarm_stack>: tools/vla_openarm.py's VLA, one runner for all of them: see
 // vision.cpp). Each env gets an instruction ("get the red cube"), the cameras render,
@@ -6,15 +6,15 @@
 // action chunk, the env runs the first --exec actions of it, then the policy plans
 // again. We count which cube ends up lifted: the named one, another one, or none.
 //
-//   ./vla_app --onnx vla.onnx --eval_envs 500
-//   ./vla_app --onnx vla.onnx --eval_envs 500 --instruct other    # language test
+//   ./vla_eval_app --onnx vla.onnx --eval_envs 500
+//   ./vla_eval_app --onnx vla.onnx --eval_envs 500 --instruct other    # language test
 //
 // --instruct target (default): the instruction names the task's target color (what
 // the expert picks). --instruct other: it names one of the OTHER two cubes, picked
 // at random: a policy that reads the instruction must now lift that cube instead; a
 // policy that ignores it keeps lifting the task's target ("picked the task target").
 // The text vectors come from <onnx without .onnx>_text.txt (vla_train.py --onnx).
-// Lifted: the cube's center more than 8 cm up at the end (collect_app's rule).
+// Lifted: the cube's center more than 8 cm up at the end (record_app's rule).
 // --eval_expert true (default, with --instruct target): the scripted expert on the
 // same starts, for comparison.
 // Failures (--save_failures K, default 20; 0 = off): each failed episode is printed
@@ -23,7 +23,7 @@
 // closest the pads got, the first close step, and at its last step the cube offset and
 // the policy's action next to the expert's (when the named cube is the expert's
 // target); the first K are saved as camera strips <onnx without .onnx>_fail_<env>.png.
-// DAgger (--record FILE): writes every episode as a demo file (collect_app's format):
+// DAgger (--record FILE): writes every episode as a demo file (record_app's format):
 // the states the POLICY visited, with camera images every 2 steps, and as labels the
 // EXPERT's action for each of those states (executed = the policy's). Train on it
 // with vla_train.py together with the demos (--init from the current model). Needs
@@ -49,7 +49,7 @@
 #include <vector>
 
 #include "vla_model.h"
-#include "../collect_app/camera_rig.h"
+#include "../record_app/camera_rig.h"
 #include "common/vision_task.h"
 #include "forge/env/demo_file.h"
 #include "forge/env/env.h"
@@ -57,7 +57,7 @@
 #include "forge/util/device_buffer.h"
 #include "forge/util/png.h"
 
-// vision.cpp: vla_app --task <vision task> (openarm_pick_place, openarm_stack, ...)
+// vision.cpp: vla_eval_app --task <vision task> (openarm_pick_place, openarm_stack, ...)
 int run_vision(forge::Config& cfg, const pipeline::VisionTask& task);
 
 namespace {
@@ -194,7 +194,7 @@ Result run(Model* model, const std::map<std::string, std::vector<float>>& text, 
         if (PickCameraRig::kCameras != model->cams) throw std::runtime_error("model and task cameras differ");
     }
     const int C = model ? model->chunk : 1, E = model ? model->text_dim : 0, cams = PickCameraRig::kCameras;
-    const int size = model ? model->size : 0, image_every = 2;  // recorded images: every 2 steps (as collect_app)
+    const int size = model ? model->size : 0, image_every = 2;  // recorded images: every 2 steps (as record_app)
     const size_t one = size_t(size) * size * 3, fb = one * cams;
     std::vector<uint8_t> img(size_t(N) * fb);
     std::vector<float> st(size_t(N) * kState), tx(size_t(N) * E), noise(size_t(N) * C * kAct),
@@ -367,7 +367,7 @@ Result run(Model* model, const std::map<std::string, std::vector<float>>& text, 
 
 void print(const char* who, const Result& r, bool instruct_other) {
     auto pct = [&](int n) { return 100.0 * n / std::max(1, r.episodes); };
-    std::printf("vla_app: %s: lifted the named cube %d / %d (%.1f%%)", who, r.named, r.episodes, pct(r.named));
+    std::printf("vla_eval_app: %s: lifted the named cube %d / %d (%.1f%%)", who, r.named, r.episodes, pct(r.named));
     if (instruct_other) std::printf(", the task's target instead %.1f%%", pct(r.task_target));
     std::printf(", another cube %.1f%%, nothing %.1f%%  (%.1f s)\n", pct(r.other), pct(r.none), r.seconds);
 }
@@ -410,7 +410,7 @@ int main(int argc, char** argv) {
             throw std::runtime_error("the model is not a panda_pick_color model (state 24, act 5)");
         if (exec < 1 || exec > model.chunk) throw std::runtime_error("exec must be 1 .. chunk");
         if (int(text.at("red").size()) != model.text_dim) throw std::runtime_error("text vector size does not match");
-        std::printf("vla_app: %s (%d cameras %dx%d, text %d, chunk %d; runs %d of each chunk), ONNX Runtime on %s; "
+        std::printf("vla_eval_app: %s (%d cameras %dx%d, text %d, chunk %d; runs %d of each chunk), ONNX Runtime on %s; "
                     "%d episodes of panda_pick_color (seed %d, %s env), instruction names %s\n",
                     onnx.c_str(), model.cams, model.size, model.size, model.text_dim, model.chunk, exec, device.c_str(), envs,
                     eval_seed, backend.c_str(), instruct == "target" ? "the task's target" : "another cube");
@@ -434,10 +434,10 @@ int main(int argc, char** argv) {
         }
         const Result r = run(&model, text, ro);
         print("policy", r, ro.instruct_other);
-        std::printf("vla_app: model %.1f ms per call (%d envs at once, %d calls)\n",
+        std::printf("vla_eval_app: model %.1f ms per call (%d envs at once, %d calls)\n",
                     1e3 * model.seconds / std::max(1, model.calls), envs, model.calls);
         if (writer)
-            std::printf("vla_app: recorded %d episodes (the policy's states, the expert's actions) to %s\n", r.recorded,
+            std::printf("vla_eval_app: recorded %d episodes (the policy's states, the expert's actions) to %s\n", r.recorded,
                         record_path.c_str());
         if (eval_expert && !ro.instruct_other) {
             RunOptions xo = ro;

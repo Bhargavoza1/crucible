@@ -1,9 +1,9 @@
-// distill_app (Phase 10): DAgger distillation of the OpenArm VLA (the teacher: an
+// dagger_app (Phase 10): DAgger distillation of the OpenArm VLA (the teacher: an
 // ONNX graph from tools/vla_openarm.py, run by ONNX Runtime) into the small CNN + GRU
 // student (temper/algos/student: 64 x 64 images, trained in our engine).
 //
-//   ./distill_app --teacher runs/oa_vla12_d1.onnx --out runs/student.bin
-//   ./distill_app --load runs/student.bin --rounds 0 --eval_envs 500      # closed loop only
+//   ./dagger_app --teacher runs/oa_vla12_d1.onnx --out runs/student.bin
+//   ./dagger_app --load runs/student.bin --rounds 0 --eval_envs 500      # closed loop only
 //
 // Decisions: every --exec (3) env steps the driver takes fresh camera images and
 // plans an action chunk (the teacher's length, 12 steps); the robot runs the first
@@ -33,20 +33,20 @@
 // up). Random shifts of 4 pixels. The state is normalized by the teacher buffer's
 // mean / std. Each round prints how often its episodes ended done (cube in the tray,
 // arm home). At the end: the student in --eval_envs (500) envs of the test starts
-// (--eval_seed 1000, as vla_app); with --eval_teacher true also the teacher on the
+// (--eval_seed 1000, as vla_eval_app); with --eval_teacher true also the teacher on the
 // same starts and decisions every --exec steps.
 // Writes --out (checkpoint: the student, its state mean / std, cameras, exec) after
 // every round.
 // --task openarm_stack (Phase 11): the two-arm tower task instead (state obs 0-47,
 // 10 actions per step, default student cameras 0,1,3: head and both wrists; done =
-// the tower built and both hands home, as vla_app). The info file's "task" line must
+// the tower built and both hands home, as vla_eval_app). The info file's "task" line must
 // match. Example:
-//   ./distill_app --task openarm_stack --teacher runs/st5_d1_e1.onnx --exec 4 --out runs/st_student.bin
+//   ./dagger_app --task openarm_stack --teacher runs/st5_d1_e1.onnx --exec 4 --out runs/st_student.bin
 // --record FILE (with the eval): every eval episode of the student as a demo file
-// (collect_app's format, no images): obs every step, "expert" = the teacher's action
+// (record_app's format, no images): obs every step, "expert" = the teacher's action
 // planned in that state (it labels every decision), "executed" = the student's action.
 // Then: python tools/read_demos.py FILE --npz FILE.npz (joint positions: obs 0-17).
-//   ./distill_app --task openarm_stack --teacher runs/st5_d3_e7.onnx --load runs/st_student.bin
+//   ./dagger_app --task openarm_stack --teacher runs/st5_d3_e7.onnx --load runs/st_student.bin
 //       --rounds 0 --eval_envs 4 --record runs/st_student_track.bin
 // --aux_weight W (openarm_stack; default 1 there, 0 = off; pick-place: off): the
 // student also guesses from its images where each cube is (x y z and the yaw as
@@ -72,7 +72,7 @@
 // it gives the same chunk for the same state. With fresh noise every call samples a
 // different plan, and the student's MSE learns their average (timid, small moves:
 // the stack student's late moves were 0.021 vs the teacher's 0.075). The stack VLA
-// does as well with zero noise (vla_app --noise zero: 71.0% vs 70%). The teacher still
+// does as well with zero noise (vla_eval_app --noise zero: 71.0% vs 70%). The teacher still
 // drives round 0 with this noise.
 // --teacher expert (p15b): the task's scripted expert is the teacher (no ONNX, no
 // noise): behavior cloning in round 0 (the expert drives --teacher_envs envs), then
@@ -85,18 +85,18 @@
 // lenses, camera effects; CRUCIBLE_LOOK=nominal or off for a fixed look, apps/common/
 // scene_look.h). The drawer
 // task at 30 Hz, BC + DAgger (a window of --seq 32 decisions is about 1 s):
-//   ./distill_app --task openarm_drawer --teacher expert --teacher_envs 400 --envs 256 --rounds 6
+//   ./dagger_app --task openarm_drawer --teacher expert --teacher_envs 400 --envs 256 --rounds 6
 //       --seq 32 --burn_in 8 --train_steps 20000 --dagger_train_steps 4000 --keep_rounds true
 //       --out runs/dr_student.bin
 // --teacher <a student .bin> (p15d): a trained CNN + GRU student is the teacher (e.g.
 // the RL-tuned 64 x 64 drawer student), to distill it into a student with bigger
 // images: the same DAgger (round 0 the teacher drives, then the student drives and the
-// teacher labels), the teacher acting as it does in rl_app (its own cameras at its own
+// teacher labels), the teacher acting as it does in rl_finetune_app (its own cameras at its own
 // size, rendered at twice that and halved, its GRU memory per env, its mean action,
-// no noise). Chunk 1 and exec 1 (a teacher from distill_app --teacher expert or
-// rl_app). The student's size: camera 0 --image_size / 2 wide (512: a 256 x 256 student;
+// no noise). Chunk 1 and exec 1 (a teacher from dagger_app --teacher expert or
+// rl_finetune_app). The student's size: camera 0 --image_size / 2 wide (512: a 256 x 256 student;
 // openarm_drawer, p15p: each camera its real shape, 512 -> 256 x 144 and 192 x 120). E.g.
-//   ./distill_app --task openarm_drawer --teacher runs/dr16_rl_best.bin --image_size 512
+//   ./dagger_app --task openarm_drawer --teacher runs/dr16_rl_best.bin --image_size 512
 //       --teacher_envs 200 --envs 128 --rounds 20 --seq 32 --burn_in 8 --batch 2 ...
 // Options: task (openarm_pick_place | openarm_stack | openarm_handover | openarm_drawer), teacher (an .onnx, a student .bin or expert), image_size, info, device (ONNX Runtime: cpu | cuda), student_cameras, exec,
 // envs, teacher_envs, rounds, data_seed, teacher_frames, dagger_frames, teacher_frac,
@@ -125,7 +125,7 @@
 
 #include "common/student_sizes.h"
 #include "common/vision_task.h"
-#include "../vla_app/vla_model.h"
+#include "../vla_eval_app/vla_model.h"
 #include "forge/env/demo_file.h"
 #include "forge/env/env.h"
 #include "forge/util/config.h"
@@ -772,20 +772,20 @@ int main(int argc, char** argv) {
         else
             std::snprintf(teacher_txt, sizeof(teacher_txt), "%s (cameras %d..., %dx%d, chunk %d, ONNX Runtime on %s)",
                           teacher_path.c_str(), c.info.cameras[0], c.render.w[0], c.render.h[0], c.chunk, device.c_str());
-        std::printf("distill_app: teacher %s; student CNN + GRU "
+        std::printf("dagger_app: teacher %s; student CNN + GRU "
                     "%.2f M parameters (cameras %s at %s, GRU %d, chunk %d); a decision every %d steps%s\n",
                     teacher_txt, double(student->num_params()) / 1e6, cams_txt.c_str(),
                     pipeline::student_images(sc).text().c_str(), sc.hidden,
                     sc.act_dim / task->act, exec, load.empty() ? "" : (", from " + load).c_str());
         if (c.aux_weight > 0.0f)
-            std::printf("distill_app: aux head: the objects' pose from the images (%s' aux targets, %d numbers), "
+            std::printf("dagger_app: aux head: the objects' pose from the images (%s' aux targets, %d numbers), "
                         "loss weight %.2f\n",
                         task->name.c_str(), c.aux_dim, double(c.aux_weight));
         const bool teacher_first = load.empty() || teacher_round;
         char round0[64];
         if (teacher_first) std::snprintf(round0, sizeof(round0), "the teacher drives %d envs", teacher_envs);
         else std::snprintf(round0, sizeof(round0), "the student drives %d envs", envs);
-        std::printf("distill_app: %d rounds (round 0: %s; then the student %d), %d Adam steps (%d in the "
+        std::printf("dagger_app: %d rounds (round 0: %s; then the student %d), %d Adam steps (%d in the "
                     "student's rounds) of %d x %d-decision windows (burn-in %d, %.0f%% from the teacher's episodes); "
                     "buffers %d + %d decisions\n",
                     rounds, round0, envs, train_steps, dagger_train_steps, B, L, burn_in, 100.0 * teacher_frac,
@@ -795,7 +795,7 @@ int main(int argc, char** argv) {
             const int dsteps = dagger_max_steps > 0 ? std::min(dagger_max_steps, task->max_steps) : task->max_steps;
             const double bufs = double(teacher_frames + dagger_frames) * frame * gb;
             const double round_peak = double(std::max(envs * dsteps, teacher_envs * task->max_steps / 3)) * frame * gb;
-            std::printf("distill_app: RAM for images: buffers up to %.1f GB, a round's running episodes up to %.1f GB "
+            std::printf("dagger_app: RAM for images: buffers up to %.1f GB, a round's running episodes up to %.1f GB "
                         "(%d envs x %d steps; --dagger_max_steps cuts it)\n",
                         bufs, round_peak, envs, dsteps);
             std::fflush(stdout);

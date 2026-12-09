@@ -1,8 +1,8 @@
 # Panda picks a cube (Phase 9b): end-effector actions (hand move, turn, gripper),
 # physics 0.005 s x 4 = 50 Hz control, 250-step episodes (5 s). Used by
-# collect_app to record the scripted expert:
-#   ./collect_app --config ../configs/panda_pick.txt --episodes 10000 --out demos/pick.bin
-# The ppo keys are for RL on this task later (train_app); collect_app skips them.
+# record_app to record the scripted expert:
+#   ./record_app --config ../configs/panda_pick.txt --episodes 10000 --out demos/pick.bin
+# The ppo keys are for RL on this task later (rl_train_app); record_app skips them.
 task = panda_pick
 num_envs = 1024
 seed = 1

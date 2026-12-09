@@ -1,12 +1,12 @@
-// train_app: headless training (doc 7.1).
+// rl_train_app: headless training (doc 7.1).
 //
-//   ./train_app --config ../configs/cartpole.txt --save runs/       train PPO, write the run folder
-//   ./train_app --config ../configs/sac_cartpole.txt --save runs/   train SAC
-//   ./train_app --task cartpole --max_iterations 100                train, no files
-//   ./train_app --config ../configs/cartpole.txt --resume runs/cartpole_.../ckpt_000050.bin --save runs/
-//   ./train_app --task cartpole --num_envs 4096 --bench_env 1000     env steps/s with random actions
-//   ./train_app --task cartpole --backend cpu --num_envs 256 --bench_env 200
-//   ./train_app --config ../configs/g1_walk.txt --save runs/ --viz true   watch while training
+//   ./rl_train_app --config ../configs/cartpole.txt --save runs/       train PPO, write the run folder
+//   ./rl_train_app --config ../configs/sac_cartpole.txt --save runs/   train SAC
+//   ./rl_train_app --task cartpole --max_iterations 100                train, no files
+//   ./rl_train_app --config ../configs/cartpole.txt --resume runs/cartpole_.../ckpt_000050.bin --save runs/
+//   ./rl_train_app --task cartpole --num_envs 4096 --bench_env 1000     env steps/s with random actions
+//   ./rl_train_app --task cartpole --backend cpu --num_envs 256 --bench_env 200
+//   ./rl_train_app --config ../configs/g1_walk.txt --save runs/ --viz true   watch while training
 //                (like Isaac Gym's viewer: full speed, V = drawing on / off; train_viewer.h)
 #include <chrono>
 #include <cstdio>
@@ -115,7 +115,7 @@ int main(int argc, char** argv) {
         else temper::SacConfig::from_config(&cfg, algo == "tqc");
 #endif
 
-        std::printf("crucible train_app\n");
+        std::printf("crucible rl_train_app\n");
         std::printf("  task      %s\n", eopt.task.c_str());
         std::printf("  num_envs  %d\n", eopt.num_envs);
         std::printf("  seed      %llu\n", static_cast<unsigned long long>(eopt.seed));

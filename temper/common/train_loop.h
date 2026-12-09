@@ -1,5 +1,5 @@
 #pragma once
-// The training loop (doc 5.2) for any Algorithm (ppo, sac), used by train_app.
+// The training loop (doc 5.2) for any Algorithm (ppo, sac), used by rl_train_app.
 // Writes the run folder (doc 7.3): log.csv (with one r_<term> column per reward
 // term when the task names them, doc 7.4), ckpt_NNNNNN.bin every save_every
 // iterations, best.bin (highest mean episode return), final.bin.
@@ -19,7 +19,7 @@ struct TrainOptions {
     std::string run_dir;  // empty = no files
     std::string resume;   // checkpoint to continue from
     bool quiet = false;
-    // Called after every env step (train_app --viz draws here). Returns false to
+    // Called after every env step (rl_train_app --viz draws here). Returns false to
     // stop: the training ends after this step (the unfinished iteration is not
     // logged) and final.bin is saved.
     std::function<bool()> after_step;

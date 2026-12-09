@@ -58,7 +58,7 @@ const char* look_name(LookMode m);
 }  // namespace pipeline
 
 #ifndef CRUCIBLE_NO_CAMERAS
-#include "collect_app/stack_camera_rig.h"
+#include "record_app/stack_camera_rig.h"
 
 namespace pipeline {
 

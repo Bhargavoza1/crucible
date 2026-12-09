@@ -1,13 +1,13 @@
-// bc_app (Phase 9d): behavior cloning for panda_pick in our own engine. The same
+// bc_train_app (Phase 9d): behavior cloning for panda_pick in our own engine. The same
 // network, data, split and metrics as tools/bc_train.py (PyTorch), so the two can
 // be compared; then the closed-loop test: the policy drives the robot in the env,
 // with live camera images, and we count how often it lifts the cube.
 //
-//   ./bc_app --demos demos/pick_img.bin --out runs/bc_pick.bin --eval_envs 500
-//   ./bc_app --demos demos/pick_img.bin --input state          # full state, no images
-//   ./bc_app --load runs/bc_pick.bin --eval_envs 500           # closed loop only
+//   ./bc_train_app --demos demos/pick_img.bin --out runs/bc_pick.bin --eval_envs 500
+//   ./bc_train_app --demos demos/pick_img.bin --input state          # full state, no images
+//   ./bc_train_app --load runs/bc_pick.bin --eval_envs 500           # closed loop only
 //   # DAgger on a trained policy:
-//   ./bc_app --demos demos/pick_img.bin --load runs/bc_pick.bin --epochs 0 --dagger_rounds 4 --out runs/bc_dagger.bin
+//   ./bc_train_app --demos demos/pick_img.bin --load runs/bc_pick.bin --epochs 0 --dagger_rounds 4 --out runs/bc_dagger.bin
 //
 // Data: every image_every-th step of each episode (the steps with camera frames;
 // every 2nd step with --input state). Inputs: --input image: front + wrist images
@@ -22,8 +22,8 @@
 //
 // Closed loop (--eval_envs N > 0): N envs (seed --eval_seed, not the demo seed),
 // each runs one episode with the policy (images from the task's cameras each step,
-// rendered like collect_app's). Success: the cube is more than 8 cm up at the end
-// (collect_app's rule). Also printed, to see where failures stop: how many episodes
+// rendered like record_app's). Success: the cube is more than 8 cm up at the end
+// (record_app's rule). Also printed, to see where failures stop: how many episodes
 // brought the finger pads within 2 cm of the cube, and how many closed the gripper. With --eval_expert true (default) the scripted expert runs
 // the same N starts too, for comparison.
 // Failures (--save_failures K, default 20; 0 = off): each failed policy episode is
@@ -70,7 +70,7 @@
 #include "temper/common/checkpoint.h"
 #include "temper/optim/adam.h"
 #ifdef CRUCIBLE_HAS_FLUX
-#include "../collect_app/camera_rig.h"
+#include "../record_app/camera_rig.h"
 #endif
 
 namespace {
@@ -152,7 +152,7 @@ Data load(const std::string& path, bool images, int max_episodes, int val_every)
     if (f.act_dim != kAct) throw std::runtime_error("expected 5 actions");
     if (f.episodes.empty()) throw std::runtime_error("no episodes in " + path);
     if (images && f.images.cameras == 0)
-        throw std::runtime_error("no camera images in this file: record with collect_app --images true");
+        throw std::runtime_error("no camera images in this file: record with record_app --images true");
     if (images && f.images.width != f.images.height) throw std::runtime_error("images must be square");
     const int every = images ? f.images.every : 2;
     d.cols.resize(images ? 24 : 34);
@@ -536,13 +536,13 @@ int main(int argc, char** argv) {
         const auto be = eval_backend == "gpu" ? forge::EnvBackend::kGpu : forge::EnvBackend::kCpu;
         if (!load_path.empty()) {
             const auto c = temper::Checkpoint::load(load_path);
-            if (c.algo != "bc") throw std::runtime_error(load_path + " is not a bc_app checkpoint");
+            if (c.algo != "bc") throw std::runtime_error(load_path + " is not a bc_train_app checkpoint");
             pol = std::make_unique<temper::BcPolicy>(temper::BcPolicy::config_from(c), max_batch, uint64_t(seed));
             pol->load(c);
             mean = c.array("state_mean");
             stdev = c.array("state_std");
             for (float v : c.array("state_cols")) cols.push_back(int(v));
-            std::printf("bc_app: loaded %s (%s, %d state numbers, %d cameras)\n", load_path.c_str(),
+            std::printf("bc_train_app: loaded %s (%s, %d state numbers, %d cameras)\n", load_path.c_str(),
                         pol->config().cams ? "images" : "state", pol->config().state_dim, pol->config().cams);
         }
         const bool train = !demos.empty() && (epochs > 0 || dagger_rounds > 0);
@@ -551,7 +551,7 @@ int main(int argc, char** argv) {
             Data d = load(demos, input == "image", max_episodes, val_every);
             const int n_eps = int(d.file.episodes.size());
             const int n_val = (n_eps + val_every - 1) / val_every;
-            std::printf("bc_app: %d episodes (%d train, %d held out), %zu / %zu frames, input %s (%d state numbers",
+            std::printf("bc_train_app: %d episodes (%d train, %d held out), %zu / %zu frames, input %s (%d state numbers",
                         n_eps, n_eps - n_val, n_val, d.train.size(), d.val.size(), input.c_str(), d.S);
             if (d.cams) std::printf(", %d cameras %dx%d", d.cams, d.size, d.size);
             std::printf("), loaded in %.0f s\n", since(t0));
@@ -567,7 +567,7 @@ int main(int argc, char** argv) {
             cols = d.cols;
             mean = d.mean;
             stdev = d.stdev;
-            std::printf("bc_app: %.2f M parameters\n", double(pol->num_params()) / 1e6);
+            std::printf("bc_train_app: %.2f M parameters\n", double(pol->num_params()) / 1e6);
             std::vector<temper::Tensor*> P, G;
             pol->params(P, G);
             temper::Adam adam(P, G, temper::AdamOptions{lr});
@@ -652,23 +652,23 @@ int main(int argc, char** argv) {
                     std::fputs(json.c_str(), f);
                     std::fclose(f);
                 }
-                std::printf("bc_app: wrote %s and %s\n", out.c_str(), jpath.c_str());
+                std::printf("bc_train_app: wrote %s and %s\n", out.c_str(), jpath.c_str());
             }
         }
 
         if (eval_envs > 0) {
-            std::printf("bc_app: closed loop: %d episodes of panda_pick (seed %d, %s env)...\n", eval_envs, eval_seed,
+            std::printf("bc_train_app: closed loop: %d episodes of panda_pick (seed %d, %s env)...\n", eval_envs, eval_seed,
                         eval_backend.c_str());
             std::fflush(stdout);
             const std::string prefix = strip_bin(train || load_path.empty() ? out : load_path);
             const LoopResult r =
                 closed_loop(pol.get(), cols, mean, stdev, eval_envs, uint64_t(eval_seed), be, s, save_failures, prefix);
-            std::printf("bc_app: policy success %d / %d (%.1f%%)  (%.1f s); reached the cube %.1f%%, closed the gripper %.1f%%\n",
+            std::printf("bc_train_app: policy success %d / %d (%.1f%%)  (%.1f s); reached the cube %.1f%%, closed the gripper %.1f%%\n",
                         r.success, r.episodes, 100.0 * r.success / std::max(1, r.episodes), r.seconds,
                         100.0 * r.reached / std::max(1, r.episodes), 100.0 * r.closed / std::max(1, r.episodes));
             if (eval_expert) {
                 const LoopResult x = closed_loop(nullptr, cols, mean, stdev, eval_envs, uint64_t(eval_seed), be, s, 0, "");
-                std::printf("bc_app: expert success %d / %d (%.1f%%) on the same starts; reached %.1f%%, closed %.1f%%\n",
+                std::printf("bc_train_app: expert success %d / %d (%.1f%%) on the same starts; reached %.1f%%, closed %.1f%%\n",
                             x.success, x.episodes, 100.0 * x.success / std::max(1, x.episodes),
                             100.0 * x.reached / std::max(1, x.episodes), 100.0 * x.closed / std::max(1, x.episodes));
             }

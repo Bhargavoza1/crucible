@@ -21,7 +21,7 @@
 #include "temper/vla/vla_policy.h"
 #endif
 #ifdef CRUCIBLE_HAS_ORT
-#include "../vla_app/vla_model.h"
+#include "../vla_eval_app/vla_model.h"
 #endif
 
 namespace sandbox {
@@ -30,9 +30,9 @@ namespace {
 
 using pipeline::VisionTask;
 
-// Shared: one clock for all envs, as rl_app and distill_app run the policy: every
+// Shared: one clock for all envs, as rl_finetune_app and dagger_app run the policy: every
 // exec steps all envs decide (one render for all). An env whose episode starts
-// between two decisions holds still with the gripper open until the next one (rl_app
+// between two decisions holds still with the gripper open until the next one (rl_finetune_app
 // does the same), and starts it with an empty memory. (Per-env clocks drifted apart
 // after the resets and rendered every step: 3x the camera work.)
 class ChunkPolicy : public VisionPolicy {
@@ -52,7 +52,7 @@ public:
                                      "'s cameras are not square (their real shapes): use a student");
         return task.image_sizes(size);
     }
-    // k >= 0: ACT's temporal ensembling (as vla_app --ensemble): every env plans at every
+    // k >= 0: ACT's temporal ensembling (as vla_eval_app --ensemble): every env plans at every
     // step; its action is the weighted mean of its plans' actions for this step over the
     // last chunk steps of its episode, weight exp(-k i), i = 0 for the oldest plan.
     void set_ensemble(float k) {
@@ -213,8 +213,8 @@ private:
 
 #ifdef CRUCIBLE_HAS_STUDENT
 // The VLA on temper (Phase 12): a .vla checkpoint (tools/vla_export_temper.py, or
-// vla_rl_app's RL fine-tuned one) sampled on the GPU by temper::VlaPolicy, as
-// vla_app --vla. Cameras, instruction and task come from the checkpoint.
+// vla_rl_finetune_app's RL fine-tuned one) sampled on the GPU by temper::VlaPolicy, as
+// vla_eval_app --vla. Cameras, instruction and task come from the checkpoint.
 class TemperVlaPolicy : public ChunkPolicy {
 public:
     TemperVlaPolicy(const forge::RobotModel& m, int n, const temper::Checkpoint& c, const temper::VlaConfig& k,
@@ -284,7 +284,7 @@ private:
 
 #ifdef CRUCIBLE_HAS_STUDENT
 // ACT on temper (Phase 13): act_train_app's checkpoint, run by temper::ActPolicy (z = 0),
-// as vla_app --act. Cameras and task come from the checkpoint.
+// as vla_eval_app --act. Cameras and task come from the checkpoint.
 class TemperActPolicy : public ChunkPolicy {
 public:
     TemperActPolicy(const forge::RobotModel& m, int n, const temper::Checkpoint& c, const temper::ActConfig& k,
@@ -400,7 +400,7 @@ protected:
         for (int e = 0; e < n_; ++e)
             std::copy(h.obs.begin() + size_t(e) * obs_dim_, h.obs.begin() + size_t(e) * obs_dim_ + S,
                       st_.begin() + size_t(e) * S);
-        if (!zero_noise_)  // fresh: new noise at every plan; zero: the flow's middle path (as vla_app --noise)
+        if (!zero_noise_)  // fresh: new noise at every plan; zero: the flow's middle path (as vla_eval_app --noise)
             for (auto& z : noise_) z = gauss_(rng_);
         model_->run(n_, img_.data(), st_.data(), tx_.data(), noise_.data(), out_.data());
         const size_t row = size_t(chunk_) * act_;
@@ -432,7 +432,7 @@ std::unique_ptr<VisionPolicy> make_student_policy(const forge::RobotModel& m, in
     const temper::StudentConfig sc = temper::StudentPolicy::config_from(k);
     auto it = k.layer_sizes.find("student_run");
     if (it == k.layer_sizes.end() || it->second.size() < 2)
-        throw std::runtime_error(path + ": no student_run (cameras, exec): made by an older distill_app");
+        throw std::runtime_error(path + ": no student_run (cameras, exec): made by an older dagger_app");
     std::vector<int> cams(it->second.begin(), it->second.end() - 1);
     return std::make_unique<StudentPolicy>(m, num_envs, k, sc, cams, it->second.back(), path,
                                            pipeline::vision_task(task));

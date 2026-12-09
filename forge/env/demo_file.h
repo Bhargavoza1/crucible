@@ -1,6 +1,6 @@
 #pragma once
 // Demonstration files (Phase 9b): episodes of (obs, expert action, executed action,
-// reward), written by collect_app and read by tools/read_demos.py for imitation
+// reward), written by record_app and read by tools/read_demos.py for imitation
 // learning. Little-endian, float32:
 //
 //   header   char[8] "CRUCDEMO", u32 version (1 or 2), u32 obs_dim, u32 act_dim,

@@ -25,7 +25,7 @@ using namespace temper;
 namespace {
 
 TEST(StudentPolicy, StepByStepEqualsSequence) {
-    // as distill_app: 3 cameras, a 12-step chunk of 5 actions
+    // as dagger_app: 3 cameras, a 12-step chunk of 5 actions
     const int T = 6, B = 4, S = 40, cams = 3, A = 60;
     StudentConfig cfg{8, cams, S, A, 32};
     StudentPolicy pol(cfg, T * B, 3);

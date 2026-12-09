@@ -1,5 +1,5 @@
 #pragma once
-// vla_app's model: the ONNX graph from tools/vla_train.py / vla_openarm.py (the whole
+// vla_eval_app's model: the ONNX graph from tools/vla_train.py / vla_openarm.py (the whole
 // flow-matching sampler) run by ONNX Runtime. Inputs images uint8 [n, cams, size,
 // size, 3], state [n, S] (raw: normalized inside), text [n, E], noise [n, chunk * A];
 // output chunk [n, chunk, A]. S and A from the graph: 24 and 5 for panda_pick_color and
@@ -33,7 +33,7 @@ struct Policy {
 };
 
 struct Model : Policy {
-    Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "vla_app"};
+    Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "vla_eval_app"};
     std::unique_ptr<Ort::Session> session;
 
     Model(const std::string& path, bool cuda) {

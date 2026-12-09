@@ -314,7 +314,7 @@ TEST(BcGpu, PolicyMatchesCpu) {
 }
 
 TEST(BcGpu, StateOnlyPolicyLearns) {
-    // cams = 0 (bc_app --input state): a few hundred Adam steps fit a fixed batch.
+    // cams = 0 (bc_train_app --input state): a few hundred Adam steps fit a fixed batch.
     const BcPolicyConfig cfg{6, 0, 0, 5};
     const int batch = 64;
     BcPolicy pol(cfg, batch, 5);

@@ -27,7 +27,7 @@ Ant (forge/env/tasks/ant.h): same obs (36, with the world +x direction in the ba
 joint's range, kp 20, kv 0.5, 5 Nm), reward, termination and reset; floor
 contacts only between the robot and the floor (like our engine).
 
-Writes OUT/log.csv with the same columns as train_app. Plot both with
+Writes OUT/log.csv with the same columns as rl_train_app. Plot both with
 tools/plot_log.py.
 
   conda activate crucible-tools

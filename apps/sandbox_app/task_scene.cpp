@@ -8,8 +8,8 @@
 // openarm_stack (both arms):
 //   ./sandbox_app --config ../configs/openarm_stack.txt --vla runs/st_vla.onnx --exec 4
 //   ./sandbox_app --config ../configs/openarm_stack.txt --student runs/st_student.bin
-// --noise (the VLA's flow noise, as vla_app): fresh (default) | zero
-// The VLA on temper (Phase 12; a .vla file, e.g. vla_rl_app's RL fine-tuned one):
+// --noise (the VLA's flow noise, as vla_eval_app): fresh (default) | zero
+// The VLA on temper (Phase 12; a .vla file, e.g. vla_rl_finetune_app's RL fine-tuned one):
 //   ./sandbox_app --config ../configs/openarm_handover.txt --vla runs/ho_vla_rl_best.vla --exec 4 --flow_steps 4
 // ACT (Phase 13; act_train_app's checkpoint; temporal ensembling, --ensemble 0.01 by default):
 //   ./sandbox_app --config ../configs/openarm_handover.txt --vla runs/ho_act.act

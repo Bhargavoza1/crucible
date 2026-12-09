@@ -127,7 +127,7 @@ TEST(ReinFlowGpu, GradientMatchesFiniteDifferences) {
 TEST(ReinFlowGpu, GradientStepRaisesLogProb) {
     // One small plain gradient step on loss = -sum log pi raises sum log pi (the sign,
     // end to end). Small: log pi is very sensitive to the velocity net (sigma 0.04), so
-    // a large step overshoots (vla_rl_app's lr is small for the same reason).
+    // a large step overshoots (vla_rl_finetune_app's lr is small for the same reason).
     Rig s;
     const std::vector<float> cf(size_t(s.B), -1.0f);
     forge::DeviceBuffer<float> dcf;

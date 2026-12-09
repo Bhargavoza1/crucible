@@ -1,13 +1,13 @@
 // act_train_app (Phase 13): ACT (temper/act/act_policy.h: ResNet-18 + CVAE + DETR
-// transformer, action chunks) trained in the engine from collect_app's demo files. No
+// transformer, action chunks) trained in the engine from record_app's demo files. No
 // Python except the one-time ResNet-18 weight export:
 //
 //   python ../tools/act_export_resnet18.py runs/resnet18_imagenet.ckpt
 //   ./apps/act_train_app --demos demos/openarm_handover.bin --backbone runs/resnet18_imagenet.ckpt
 //       --out runs/ho_act.act         (one line)
-//   ./apps/vla_app --task openarm_handover --act runs/ho_act.act --eval_envs 500       (closed loop)
+//   ./apps/vla_eval_app --task openarm_handover --act runs/ho_act.act --eval_envs 500       (closed loop)
 //
-// Data (apps/act_app/act_data.h): the task, image size and frame rate come from the demo
+// Data (apps/act_train_app/act_data.h): the task, image size and frame rate come from the demo
 // files (--demos a.bin[,b.bin ...], all of one task); the expert's successful episodes;
 // held out: the first file's episodes i % --val_every (50) == 0, of which the first
 // --val_episodes (20) are scored after each epoch. A frame: the --cameras (default the
@@ -51,7 +51,7 @@
 
 #include <cuda_runtime.h>
 
-#include "act_app/act_data.h"
+#include "act_train_app/act_data.h"
 #include "common/vision_task.h"
 #include "forge/util/config.h"
 #include "forge/util/cuda_check.h"
@@ -91,7 +91,7 @@ struct Metrics {
 };
 
 // Held-out frames, z = 0 (as when running).
-Metrics evaluate(temper::ActPolicy& pol, const act_app::Group& v, const pipeline::VisionTask& task, int B,
+Metrics evaluate(temper::ActPolicy& pol, const act_train_app::Group& v, const pipeline::VisionTask& task, int B,
                  forge::DeviceBuffer<float>& dstate, forge::DeviceBuffer<uint8_t>& dimg, cudaStream_t s) {
     const temper::ActConfig& k = pol.config();
     const int S = k.state_dim, X = k.xdim(), A = k.act;
@@ -170,7 +170,7 @@ int main(int argc, char** argv) {
         if (init_ck && init_ck->task != task.name)
             throw std::runtime_error(init + ": a model for " + init_ck->task + ", the demos are " + task.name);
         const auto t_load = Clock::now();
-        const act_app::Dataset data = act_app::load_dataset(demos, max_episodes, val_every, cams, task.state, k.chunk);
+        const act_train_app::Dataset data = act_train_app::load_dataset(demos, max_episodes, val_every, cams, task.state, k.chunk);
         k.cams = int(cams.size()), k.size = data.size, k.act = data.act, k.state_dim = task.state;
         if (init_ck) {
             const temper::ActConfig c = temper::ActPolicy::config_from(*init_ck);
@@ -200,7 +200,7 @@ int main(int argc, char** argv) {
                 pol->load_backbone(temper::Checkpoint::load(backbone));
             }
             std::vector<float> mean, stdev;
-            act_app::state_stats(data, velocity, task.vel_begin, task.vel_end, mean, stdev);
+            act_train_app::state_stats(data, velocity, task.vel_begin, task.vel_end, mean, stdev);
             pol->set_state_norm(mean, stdev);
         }
         pol->set_train_backbone(lr_bb > 0.0f);
@@ -219,10 +219,10 @@ int main(int argc, char** argv) {
         temper::GradClip clip(all_g);
 
         // held out: the first val_episodes held-out episodes, unpacked once
-        const std::vector<act_app::EpisodeRef> vref(data.val.begin(),
+        const std::vector<act_train_app::EpisodeRef> vref(data.val.begin(),
                                                     data.val.begin() + std::min<long>(val_episodes, long(data.val.size())));
-        act_app::Group val;
-        act_app::unpack(data, vref, threads, val);
+        act_train_app::Group val;
+        act_train_app::unpack(data, vref, threads, val);
         const temper::ActConfig& kc = pol->config();
         std::printf("act_train_app: ACT %.1f M parameters (ResNet-18 %s), %d tokens (%d a camera), chunk %d, d %d, "
                     "%d + %d layers, CVAE %d; batch %d, lr %g, backbone lr %g; held out: %zu frames of %zu episodes\n",
@@ -304,7 +304,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         report(0, 0.0);
-        act_app::Loader loader(data, pool, threads, uint64_t(seed));
+        act_train_app::Loader loader(data, pool, threads, uint64_t(seed));
         long long step = 0;
         for (int epoch = 1; epoch <= epochs; ++epoch) {
             const auto t0 = Clock::now();
@@ -314,7 +314,7 @@ int main(int argc, char** argv) {
             loader.start_epoch(epoch);
             for (;;) {
                 const auto tw = Clock::now();
-                std::unique_ptr<act_app::Group> grp = loader.next();
+                std::unique_ptr<act_train_app::Group> grp = loader.next();
                 wait += since(tw);
                 if (!grp) break;
                 std::vector<size_t> perm(grp->n);

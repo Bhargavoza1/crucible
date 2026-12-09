@@ -3,7 +3,7 @@
     python tools/vla_train.py demos/color_img.bin --out runs/vla.pt
     python tools/vla_train.py demos/color_img.bin --text words     # no download (tests)
     python tools/vla_train.py --load runs/vla.pt --onnx runs/vla.onnx   # export for TensorRT
-    # DAgger: vla_app --record dagger1.bin, then continue training on demos + DAgger data
+    # DAgger: vla_eval_app --record dagger1.bin, then continue training on demos + DAgger data
     python tools/vla_train.py demos/color_img.bin dagger1.bin --init runs/vla.pt --epochs 5 --out runs/vla_d1.pt
 
 Inputs per frame: the two camera images (front, wrist), the robot state (obs 0-23)
@@ -30,7 +30,7 @@ velocity MLP (512 x 3) gets [noisy chunk, time features, all of that].
 Data, split, augmentation as bc_train.py: frames every image_every steps, episode i
 held out when i % val_every == 0, random shifts of 4 pixels. Several files (DAgger):
 the held-out episodes come from the first file only; every episode of the other
-files (vla_app --record: the policy's states, labeled with the expert's actions)
+files (vla_eval_app --record: the policy's states, labeled with the expert's actions)
 is for training. --init CHECKPOINT: start from that model (its state mean / std and
 text vectors) instead of a new one. State normalized by
 the training frames' mean / std. Held-out metrics on the first action of a sampled
@@ -76,7 +76,7 @@ def load(paths, max_episodes, chunk):
         if task != "panda_pick_color":
             raise SystemExit(f"{path}: expected panda_pick_color demos, got {task}")
         if "images" not in e[0]:
-            raise SystemExit(f"{path}: no camera images: record with collect_app --images true")
+            raise SystemExit(f"{path}: no camera images: record with record_app --images true")
         if n == 0:
             e = e[:max_episodes] if max_episodes else e
             first = len(e)
@@ -306,7 +306,7 @@ def export_onnx(ck, path):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("demos", nargs="*", help="demo files: collect_app demos first, then DAgger files")
+    ap.add_argument("demos", nargs="*", help="demo files: record_app demos first, then DAgger files")
     ap.add_argument("--text", choices=["clip", "words"], default="clip")
     ap.add_argument("--chunk", type=int, default=8)
     ap.add_argument("--flow_steps", type=int, default=10)

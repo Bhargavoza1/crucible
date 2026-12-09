@@ -71,7 +71,7 @@
 //                                             the block within 4 cm of M)
 //            else                          -> home
 //     Every decision is from the state. Measured on the CPU backend (the target border
-//     version): 128 / 128 done (tests_cpu, about 5.8 s each); collect_app's default noise
+//     version): 128 / 128 done (tests_cpu, about 5.8 s each); record_app's default noise
 //     (0.2): 116 / 128 (openarm_stack under the same settings: 62 / 74); --push_prob 0.3
 //     --slip_prob 0.3: 104 / 128.
 #include <cmath>

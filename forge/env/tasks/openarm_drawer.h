@@ -107,7 +107,7 @@
 //      preferred grip there; which one is nearer: random. Randomization: table friction
 //      0.6-1.2, marker mass x0.5-2.
 //   expert (scripted, true state; each arm in its arm frame). About 98 in 100 episodes
-//      end done (CPU, 64 envs: 64; with collect_app's DART noise ~88%); collect demos with --only_success true. The tilted
+//      end done (CPU, 64 envs: 64; with record_app's DART noise ~88%); collect demos with --only_success true. The tilted
 //      hand holds the round marker by its lowest pads; it lifts it slowly the first few cm.
 //     left:  drawer 1 open less than 10 cm (or holding the
 //            bar and below open_goal), the marker not in   -> fingers part open, over the

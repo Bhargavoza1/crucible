@@ -1,5 +1,5 @@
 #pragma once
-// vla_app's runner for the vision tasks (vision.cpp): the model's info file, the per-env
+// vla_eval_app's runner for the vision tasks (vision.cpp): the model's info file, the per-env
 // zlib frame stream for DAgger recording, the camera strips of failed episodes.
 #include <algorithm>
 #include <cstdint>

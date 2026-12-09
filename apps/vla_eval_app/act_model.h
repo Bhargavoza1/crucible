@@ -1,5 +1,5 @@
 #pragma once
-// vla_app's ACT (Phase 13): act_train_app's checkpoint run by temper::ActPolicy on the GPU
+// vla_eval_app's ACT (Phase 13): act_train_app's checkpoint run by temper::ActPolicy on the GPU
 // (z = 0, as ACT runs). The cameras and task come from the checkpoint; there is no text
 // and no noise (run()'s are not read). The envs go through the model in slices of
 // --act_batch rows (ResNet-18's activations of all envs' images at once would not fit).

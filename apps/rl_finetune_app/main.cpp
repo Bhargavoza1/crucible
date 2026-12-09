@@ -1,5 +1,5 @@
-// rl_app (Phase 10c, 11): PPO fine-tuning of the OpenArm CNN + GRU student (from
-// distill_app) on the task's reward. The task is the checkpoint's:
+// rl_finetune_app (Phase 10c, 11): PPO fine-tuning of the OpenArm CNN + GRU student (from
+// dagger_app) on the task's reward. The task is the checkpoint's:
 //   openarm_pick_place (Phase 10): the sparse reward (openarm_pick_place.h: success
 //     +20, centre up to +10, and the penalties: joint limits, right arm, table, push,
 //     approach, slam, jerk); state obs 0-23, 5 actions per step.
@@ -7,21 +7,21 @@
 //     from the checkpoint: 0,1,3), its reward (openarm_stack.h: success, aligned, the
 //     penalties and the dense progress potential); done = the tower built, both hands
 //     home. Its episodes are long (about 440 steps when done): use --gamma 0.997.
-//     A student with an aux head (distill_app) keeps it as it is (not trained here).
-//   openarm_drawer (Phase 14, p15b): both arms at 30 Hz, a student from distill_app
+//     A student with an aux head (dagger_app) keeps it as it is (not trained here).
+//   openarm_drawer (Phase 14, p15b): both arms at 30 Hz, a student from dagger_app
 //     --teacher expert (chunk 1, a decision every step); episodes about 280 steps when
 //     done: --gamma 0.995, --horizon 64 (about 2 s).
-//     ./rl_app --load runs/dr_student.bin --gamma 0.995 --horizon 64 --out runs/dr_rl.bin
+//     ./rl_finetune_app --load runs/dr_student.bin --gamma 0.995 --horizon 64 --out runs/dr_rl.bin
 //
-//   ./rl_app --load runs/student.bin --out runs/student_rl.bin
-//   ./rl_app --load runs/student_rl.bin --iters 0 --eval_envs 500        # eval only
-//   ./rl_app --load runs/st_student_z2_r29.bin --gamma 0.997 --out runs/st_rl.bin
+//   ./rl_finetune_app --load runs/student.bin --out runs/student_rl.bin
+//   ./rl_finetune_app --load runs/student_rl.bin --iters 0 --eval_envs 500        # eval only
+//   ./rl_finetune_app --load runs/st_student_z2_r29.bin --gamma 0.997 --out runs/st_rl.bin
 //   --start_mix 0.15,0.2,0.15 (openarm_stack): the training envs' start curriculum
 //     (openarm_stack.h, Env::set_task_input): the chances of red already placed, of red
 //     and green placed, of a cube at the outer edge; the rest normal. The eval keeps
 //     normal starts only (comparable with every eval before).
 //
-// The policy is the student as distill_app runs it: a decision every --exec steps
+// The policy is the student as dagger_app runs it: a decision every --exec steps
 // (from the checkpoint: 3) with fresh camera images, the GRU steps once per decision,
 // the head gives a chunk of actions and the robot runs the first exec of them. For
 // RL the executed actions (exec x the task's action numbers) get Gaussian noise: action = the head's
@@ -45,9 +45,9 @@
 // iterations train only the critic (the student does not move until its advantages
 // make sense).
 // Prints each iteration: episodes ended in the rollout, how many done (the task's
-// rule, as distill_app), mean return, the reward terms per episode, losses, KL, std. Every
+// rule, as dagger_app), mean return, the reward terms per episode, losses, KL, std. Every
 // --eval_every (25) iterations and at the end: the means in --eval_envs (500) envs
-// of the test starts (--eval_seed 1000, as distill_app and vla_app); --out is written
+// of the test starts (--eval_seed 1000, as dagger_app and vla_eval_app); --out is written
 // then, and <out>_best.bin when the eval is the best so far.
 // Options: load, out, envs, horizon, iters, epochs, minibatch_envs, lr, critic_lr,
 // gamma, lambda, clip, target_kl, max_grad, ent_coef, init_std, critic_warmup,
@@ -160,7 +160,7 @@ struct EvalResult {
     double steps_done = 0, seconds = 0;
 };
 
-// Every env runs one episode from its start; the student's means drive (distill_app's
+// Every env runs one episode from its start; the student's means drive (dagger_app's
 // closed loop).
 EvalResult evaluate(Ctx& c, uint64_t seed, int envs) {
     auto env = forge::make_env(env_options(envs, seed, c.backend));
@@ -258,12 +258,12 @@ void save(const Ctx& c, const std::string& path, int iter, const std::vector<flo
     k.act_dim = task->act;
     k.iteration = iter;
     c.student->save(k);
-    k.layer_sizes["student_run"] = c.scams;  // the cameras, then exec (distill_app's layout)
+    k.layer_sizes["student_run"] = c.scams;  // the cameras, then exec (dagger_app's layout)
     k.layer_sizes["student_run"].push_back(c.exec);
     k.arrays["state_mean"] = c.mean;
     k.arrays["state_std"] = c.stdev;
     k.arrays["rl_log_std"] = log_std;
-    if (!c.aux_mean.empty()) {  // the aux head's normalization (distill_app's), kept for --load there
+    if (!c.aux_mean.empty()) {  // the aux head's normalization (dagger_app's), kept for --load there
         k.arrays["aux_mean"] = c.aux_mean;
         k.arrays["aux_std"] = c.aux_std;
     }
@@ -355,7 +355,7 @@ int main(int argc, char** argv) {
         const int H = sc.hidden, CA = sc.act_dim;
         std::string cams_txt;
         for (int k : c.scams) cams_txt += (cams_txt.empty() ? "" : ",") + std::to_string(k);
-        std::printf("rl_app: %s student %s (%.2f M parameters, cameras %s at %s, GRU %d, chunk %d, a decision every %d "
+        std::printf("rl_finetune_app: %s student %s (%.2f M parameters, cameras %s at %s, GRU %d, chunk %d, a decision every %d "
                     "steps); PPO on %d envs x %d decisions, %d epochs of %d-env minibatches, lr %.1e, critic lr %.1e, "
                     "std %.3f, critic warm-up %d iterations\n",
                     task->name.c_str(), load.c_str(), double(student.num_params()) / 1e6, cams_txt.c_str(),
@@ -393,7 +393,7 @@ int main(int argc, char** argv) {
         if (!mix.empty()) {  // the start curriculum: from the first episodes on
             env->set_task_input(mix.data());
             env->reset_all();
-            std::printf("rl_app: training starts:");
+            std::printf("rl_finetune_app: training starts:");
             for (size_t k = 0; k < mix.size(); ++k) std::printf("%s %.0f%%", k ? "," : "", 100.0 * mix[k]);
             std::printf(" (%s), the rest normal (the eval: normal)\n", task->start_mix_names.c_str());
         }

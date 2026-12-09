@@ -66,7 +66,7 @@ public:
     const std::vector<std::string>& mesh_links() const { return mesh_links_; }
     static constexpr int kCameras = forge::OpenArmStackTask::kCameras;
     // Seconds spent in render() so far: forward kinematics + quads (host), and the Vulkan
-    // draw + copy of the atlas to the host. For timing only (rl_app --timing).
+    // draw + copy of the atlas to the host. For timing only (rl_finetune_app --timing).
     double fk_seconds = 0, draw_seconds = 0;
 
 private:

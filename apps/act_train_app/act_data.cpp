@@ -1,4 +1,4 @@
-#include "act_app/act_data.h"
+#include "act_train_app/act_data.h"
 
 #include <algorithm>
 #include <cmath>
@@ -9,7 +9,7 @@
 #include <random>
 #include <stdexcept>
 
-namespace act_app {
+namespace act_train_app {
 
 int Dataset::frames(const EpisodeRef& r) const {
     const auto& e = ep(r);
@@ -32,7 +32,7 @@ Dataset load_dataset(const std::vector<std::string>& paths, int max_episodes, in
     d.chunk = chunk;
     for (size_t i = 0; i < paths.size(); ++i) {
         forge::DemoIndex x = forge::index_demo_file(paths[i], i == 0 ? max_episodes : 0, state);
-        if (x.images.cameras == 0) throw std::runtime_error(paths[i] + ": no camera images (collect_app --images true)");
+        if (x.images.cameras == 0) throw std::runtime_error(paths[i] + ": no camera images (record_app --images true)");
         if (x.images.width != x.images.height) throw std::runtime_error(paths[i] + ": images must be square");
         if (i == 0) {
             d.task = x.task;
@@ -202,4 +202,4 @@ std::unique_ptr<Group> Loader::next() {
     return g;  // null: the epoch is over
 }
 
-}  // namespace act_app
+}  // namespace act_train_app

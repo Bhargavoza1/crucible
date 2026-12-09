@@ -1,4 +1,4 @@
-// The student's image sizes from a task's cameras (p15p), for distill_app, rl_app and the
+// The student's image sizes from a task's cameras (p15p), for dagger_app, rl_finetune_app and the
 // sandbox. A student sees its cameras at half the render size (rendered at twice and
 // halved: 2x supersampling). Square tasks keep the old checkpoint form (size only); a task
 // with real camera shapes (openarm_drawer) writes every camera's size.

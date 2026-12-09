@@ -8,8 +8,8 @@
 #include <stdexcept>
 
 #ifndef CRUCIBLE_NO_CAMERAS
-#include "collect_app/openarm_camera_rig.h"
-#include "collect_app/stack_camera_rig.h"
+#include "record_app/openarm_camera_rig.h"
+#include "record_app/stack_camera_rig.h"
 #include "common/scene_look.h"
 #endif
 #include "forge/env/tasks/openarm_drawer.h"

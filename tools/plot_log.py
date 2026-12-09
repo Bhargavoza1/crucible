@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plot learning curves from log.csv files (train_app or ppo_baseline.py).
+"""Plot learning curves from log.csv files (rl_train_app or ppo_baseline.py).
 
 Each argument is a run folder or a log.csv, optionally with a label:
   python3 tools/plot_log.py build/runs/cartpole_2026-11-15_seed1=crucible \\

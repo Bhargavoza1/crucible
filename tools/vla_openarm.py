@@ -18,8 +18,8 @@ demo file (all files must be of one task).
     python tools/vla_openarm.py demos/openarm_img.bin --out runs/oa_vla.pt --onnx runs/oa_vla.onnx
     python tools/vla_openarm.py demos/openarm_img.bin --max_episodes 300 --epochs 2 --text words   # quick test
     python tools/vla_openarm.py --load runs/oa_vla.pt --onnx runs/oa_vla.onnx                      # export only
-    then: ./apps/vla_app --task openarm_pick_place --onnx runs/oa_vla.onnx --eval_envs 500
-    DAgger: ./apps/vla_app --task openarm_pick_place --onnx runs/oa_vla.onnx --eval_envs 2000 --eval_seed 2000 \
+    then: ./apps/vla_eval_app --task openarm_pick_place --onnx runs/oa_vla.onnx --eval_envs 500
+    DAgger: ./apps/vla_eval_app --task openarm_pick_place --onnx runs/oa_vla.onnx --eval_envs 2000 --eval_seed 2000 \
                 --record demos/oa_dagger1.bin
             python tools/vla_openarm.py demos/openarm_img.bin demos/oa_dagger1.bin --init runs/oa_vla.pt \
                 --epochs 3 --out runs/oa_vla_d1.pt --onnx runs/oa_vla_d1.onnx
@@ -34,7 +34,7 @@ matching (as pi0 / SmolVLA): from noise, --flow_steps (10) Euler steps along a l
 velocity field. The network is vla_train.py's (per camera a CNN with FiLM from the
 text, state and text MLPs, a 512 x 3 velocity MLP).
 
-Data: collect_app's file with images (17 GB for 10 000 episodes; 180 GB unpacked) is
+Data: record_app's file with images (17 GB for 10 000 episodes; 180 GB unpacked) is
 read a few episodes at a time: --workers processes each unpack --pool episodes, mix
 their frames and hand out batches (a frame every image_every steps; its label is the
 expert's next --chunk actions, the last one repeated at the episode's end). The
@@ -58,7 +58,7 @@ Writes --out after every epoch (weights, sizes, cameras, state mean / std, the
 instruction's text vector) and <out>_metrics.json. --onnx: the whole sampler as one
 ONNX graph (vla_train.py's: images uint8 [B, 2, H, W, 3], state [B, 24], text
 [B, E], noise [B, chunk * 5] -> chunk [B, chunk, 5]) and <onnx without .onnx>_openarm.txt
-(the camera ids and the text vector) for vla_app.
+(the camera ids and the text vector) for vla_eval_app.
 """
 import argparse
 import json
@@ -126,7 +126,7 @@ def index_episodes(paths, max_episodes, val_every):
         if task not in TASKS or task != first:
             raise SystemExit(f"{path}: {task} demos (expected one of {list(TASKS)}, all files of one task)")
         if "image_shape" not in eps[0]:
-            raise SystemExit(f"{path}: no camera images: record with collect_app --images true")
+            raise SystemExit(f"{path}: no camera images: record with record_app --images true")
         if n == 0 and max_episodes:
             eps = eps[:max_episodes]
         for i, e in enumerate(eps):
@@ -297,7 +297,7 @@ def export_onnx(ck, path):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("demos", nargs="*", help="demo files: collect_app demos first, then DAgger files")
+    ap.add_argument("demos", nargs="*", help="demo files: record_app demos first, then DAgger files")
     ap.add_argument("--cameras", default="", help="the cell's camera ids: 0 head, 1 left wrist, 2 ceiling, 3 right wrist "
                     "(default: openarm_pick_place 0,1; openarm_stack 0,1,3)")
     ap.add_argument("--text", choices=["clip", "words"], default="clip")

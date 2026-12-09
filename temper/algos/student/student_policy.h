@@ -13,10 +13,10 @@
 //                LayerNorm (BcPolicy's)
 //   state:       Linear state_dim -> 128, ReLU
 //   core:        [cam 0 | cam 1 | state] -> Linear hidden, ReLU -> GRU hidden
-//   head:        Linear hidden, ReLU, Linear act_dim, Tanh (distill_app: act_dim = an
+//   head:        Linear hidden, ReLU, Linear act_dim, Tanh (dagger_app: act_dim = an
 //                action chunk, chunk x 5 numbers: the next steps' actions)
 //   aux (aux_dim > 0 only): [cam 0 | cam 1 | state] -> Linear 256, ReLU, Linear aux_dim:
-//                a per-frame guess of things the images show (distill_app, openarm_stack:
+//                a per-frame guess of things the images show (dagger_app, openarm_stack:
 //                the cubes' positions and yaw), trained by its own loss so the encoders
 //                must learn to find them. Not used to act.
 //

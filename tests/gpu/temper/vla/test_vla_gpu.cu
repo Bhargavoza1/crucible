@@ -240,7 +240,7 @@ TEST(VlaGpu, MatchesPyTorch) {
             EXPECT_LT(e, 1e-3) << t[1 + i] << " steps";
         }
     }  // free p before the big one
-    // speed: 500 envs (vla_app's eval), the model's flow steps
+    // speed: 500 envs (vla_eval_app's eval), the model's flow steps
     const int N = 500;
     std::vector<float> img(size_t(N) * k.cams * k.size * k.size * 3, 128.0f), st(size_t(N) * k.state_dim, 0.0f),
         nz(size_t(N) * k.xdim(), 0.0f);
@@ -257,7 +257,7 @@ TEST(VlaGpu, MatchesPyTorch) {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps;
     size_t free_b = 0, total_b = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-    std::printf("VlaGpu: %d envs, %d flow steps: %.1f ms per call (vla_app's ONNX Runtime on the CPU: about 300 ms); "
+    std::printf("VlaGpu: %d envs, %d flow steps: %.1f ms per call (vla_eval_app's ONNX Runtime on the CPU: about 300 ms); "
                 "GPU memory in use %.2f GB\n", N, k.flow_steps, ms, double(total_b - free_b) / 1e9);
 }
 
