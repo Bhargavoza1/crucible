@@ -107,6 +107,22 @@
 // --rounds 0 --load <student> --eval_envs 1 --camera_video cams.mp4), dagger_max_steps (p15e: the student's DAgger episodes end after this many
 // steps, 0 = the task's limit: with big images a round of stuck 900-step episodes is
 // envs x 900 x 3 images in RAM; at 256 x 256, 128 envs x 900 = 68 GB).
+// --demos FILE (p15v): BC from IK data on disk instead of the teacher driving in round 0:
+// record_app --student_images's file (only the student's cameras, already at its size,
+// with the cameras' effects: what a rollout here makes), read --demo_group (256) episodes
+// at a time (the next group loads while this one trains; RAM stays small whatever the
+// file's size), --demo_steps Adam steps per group (0: each decision about twice). Needs
+// --teacher expert (the file's labels are the expert's; DAgger rounds label with it too)
+// and the file's <FILE>.student to match --student_cameras and --image_size. Round 0
+// (no --load) is BC on the file; with --load, every round is DAgger, its teacher windows
+// from the file. Your pipeline: IK data, BC, DAgger, RL:
+//   ./record_app --config ../configs/openarm_drawer.txt --episodes 20000 --noise 0 --images true
+//       --student_images true --image_size 192 --image_every 1 --out demos/dr_ik.bin
+//   ./dagger_app --task openarm_drawer --teacher expert --image_size 192 --demos demos/dr_ik.bin
+//       --rounds 1 --seq 32 --burn_in 8 --train_steps 40000 --out runs/dr_bc.bin
+//   ./dagger_app --task openarm_drawer --teacher expert --image_size 192 --demos demos/dr_ik.bin
+//       --load runs/dr_bc.bin --rounds 6 --envs 256 --seq 32 --burn_in 8 --dagger_train_steps 4000
+//       --keep_rounds true --out runs/dr_dagger.bin
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -114,6 +130,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <random>
 #include <sstream>
@@ -472,6 +489,87 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
     return r;
 }
 
+// --demos (p15v): record_app --student_images's file, read a group of episodes at a time.
+// Each pass over the file takes every episode once, in a new random order.
+struct DemoSource {
+    forge::DemoIndex index;
+    pipeline::ImageSizes SS;  // the student's images (each top-left in the file's tile)
+    int group = 256;
+    std::vector<int> order;
+    size_t next = 0;
+    std::mt19937_64 rng;
+    size_t frames = 0;  // all the file's decisions
+    std::vector<int> pick() {
+        std::vector<int> ids;
+        const int n = std::min(group, int(index.episodes.size()));
+        while (int(ids.size()) < n) {
+            if (next >= order.size()) {
+                std::shuffle(order.begin(), order.end(), rng);
+                next = 0;
+            }
+            ids.push_back(order[next++]);
+        }
+        return ids;
+    }
+    // index episode i as the rollouts' Episode (state: obs 0..state-1, label: the expert's
+    // action, aux from the obs, the student's images)
+    Episode episode(std::FILE* f, int i) const {
+        const forge::DemoIndexEpisode& d = index.episodes[size_t(i)];
+        if (d.frames != d.steps)
+            throw std::runtime_error(index.path + ": an episode has " + std::to_string(d.frames) + " frames for " +
+                                     std::to_string(d.steps) + " steps (record it with --image_every 1)");
+        const std::vector<uint8_t> raw = forge::read_demo_images(f, index, d);
+        const int D = index.obs_cols, T = d.steps, X = task->aux_dim;
+        const size_t tile = size_t(index.images.width) * index.images.height * 3, fb = index.images.frame_bytes();
+        Episode ep;
+        ep.T = T;
+        ep.state.resize(size_t(T) * task->state);
+        ep.label = d.expert;
+        if (X > 0) ep.aux.resize(size_t(T) * X);
+        ep.img.resize(size_t(T) * SS.total());
+        for (int t = 0; t < T; ++t) {
+            const float* o = d.obs.data() + size_t(t) * D;
+            std::copy(o, o + task->state, ep.state.begin() + size_t(t) * task->state);
+            if (X > 0) task->aux(o, ep.aux.data() + size_t(t) * X);
+            uint8_t* dst = ep.img.data() + size_t(t) * SS.total();
+            for (int j = 0; j < SS.cams(); ++j) {
+                const uint8_t* src = raw.data() + size_t(t) * fb + size_t(j) * tile;
+                const size_t row = size_t(SS.w[size_t(j)]) * 3;
+                for (int y = 0; y < SS.h[size_t(j)]; ++y)
+                    std::memcpy(dst + size_t(y) * row, src + size_t(y) * index.images.width * 3, row);
+                dst += SS.bytes(j);
+            }
+        }
+        return ep;
+    }
+    // the next group, decoded on 'threads' threads (each its own file handle)
+    Buffer load(int threads) {
+        const std::vector<int> ids = pick();
+        std::vector<Episode> eps(ids.size());
+        const int nt = std::max(1, std::min(threads, int(ids.size())));
+        std::vector<std::thread> pool;
+        std::vector<std::exception_ptr> err(static_cast<size_t>(nt));
+        for (int k = 0; k < nt; ++k)
+            pool.emplace_back([&, k]() {
+                try {
+                    std::FILE* f = std::fopen(index.path.c_str(), "rb");
+                    if (!f) throw std::runtime_error("cannot open " + index.path);
+                    for (size_t i = size_t(k); i < ids.size(); i += size_t(nt)) eps[i] = episode(f, ids[i]);
+                    std::fclose(f);
+                } catch (...) {
+                    err[size_t(k)] = std::current_exception();
+                }
+            });
+        for (auto& th : pool) th.join();
+        for (auto& e : err)
+            if (e) std::rethrow_exception(e);
+        Buffer b;
+        b.cap = size_t(-1);
+        for (auto& e : eps) b.add(std::move(e));
+        return b;
+    }
+};
+
 // Host staging of one training batch, time major (row k * B + b), and its device copy.
 struct TrainBatch {
     std::vector<float> state, label, mask, aux;
@@ -573,6 +671,26 @@ TrainLoss train(Ctx& c, const Buffer& teach, const Buffer& dag, float teacher_fr
     return TrainLoss{sum / std::max(1, steps), aux_sum / std::max(1, steps)};
 }
 
+// --demos (p15v): 'steps' Adam steps, the teacher's windows from the file, a group of
+// episodes at a time (per_group steps each; the next group loads meanwhile).
+TrainLoss train_demos(Ctx& c, DemoSource& src, const Buffer& dag, float teacher_frac, temper::Adam& adam,
+                      temper::GradClip& clip, TrainBatch& tb, int steps, int L, int B, int burn_in, int per_group,
+                      int threads) {
+    TrainLoss sum;
+    int done = 0;
+    std::future<Buffer> next = std::async(std::launch::async, [&]() { return src.load(threads); });
+    while (done < steps) {
+        const Buffer group = next.get();
+        const int n = std::min(per_group, steps - done);
+        if (done + n < steps) next = std::async(std::launch::async, [&]() { return src.load(threads); });
+        const TrainLoss l = train(c, group, dag, teacher_frac, adam, clip, tb, n, L, B, burn_in);
+        sum.chunk += l.chunk * n, sum.aux += l.aux * n;
+        done += n;
+    }
+    sum.chunk /= std::max(1, steps), sum.aux /= std::max(1, steps);
+    return sum;
+}
+
 void save(Ctx& c, const std::string& path, int round) {
     temper::Checkpoint k;
     k.algo = "student";
@@ -638,6 +756,9 @@ int main(int argc, char** argv) {
         const std::string record = cfg.get_string("record", "");
         // p15f: a video of env 0's cameras during the eval (needs ffmpeg)
         const std::string camera_video = cfg.get_string("camera_video", "");
+        // p15v: BC from IK data on disk (record_app --student_images)
+        const std::string demos = cfg.get_string("demos", "");
+        const int demo_group = cfg.get_int("demo_group", 256), demo_steps_opt = cfg.get_int("demo_steps", 0);
         const bool aux_given = cfg.has("aux_weight");
         float aux_weight = cfg.get_float("aux_weight", task->aux_dim > 0 ? 1.0f : 0.0f);
         for (const auto& k : cfg.unused_keys())
@@ -758,6 +879,55 @@ int main(int argc, char** argv) {
         c.aux_dim = sc.aux_dim;
         c.aux_weight = sc.aux_dim > 0 ? aux_weight : 0.0f;
         c.student = student.get();
+        DemoSource src;
+        int demo_steps = 0;
+        const int load_threads = std::max(1, std::min(int(std::thread::hardware_concurrency()), 16));
+        if (!demos.empty()) {  // p15v: the file must hold what this student sees, labeled by the expert
+            if (!expert) throw std::runtime_error("--demos: needs --teacher expert (its labels are the expert's)");
+            if (demo_group < 1 || demo_steps_opt < 0) throw std::runtime_error("demo_group >= 1, demo_steps >= 0");
+            src.index = forge::index_demo_file(demos);
+            const forge::DemoIndex& x = src.index;
+            src.SS = c.render.half().of(scams);
+            if (x.task != task->name || x.obs_dim != task->obs || x.act_dim != task->act)
+                throw std::runtime_error(demos + ": task " + x.task + " (obs " + std::to_string(x.obs_dim) + ", act " +
+                                         std::to_string(x.act_dim) + "), not " + task->name);
+            if (x.episodes.empty()) throw std::runtime_error(demos + ": no episodes");
+            if (x.images.cameras != src.SS.cams() || x.images.width != src.SS.max_w() ||
+                x.images.height != src.SS.max_h() || x.images.every != exec)
+                throw std::runtime_error(demos + ": its images (" + std::to_string(x.images.cameras) + " cameras in " +
+                                         std::to_string(x.images.width) + " x " + std::to_string(x.images.height) +
+                                         " tiles, every " + std::to_string(x.images.every) + " steps) are not this "
+                                         "student's (" + src.SS.text() + ", every " + std::to_string(exec) +
+                                         " steps): record it with record_app --student_images true, the same "
+                                         "--image_size and --image_every " + std::to_string(exec));
+            std::ifstream sf(demos + ".student");
+            if (!sf) throw std::runtime_error("--demos: no " + demos + ".student (record_app --student_images writes it)");
+            std::string key, val, file_cams;
+            int file_size = 0;
+            while (sf >> key >> val) {
+                if (key == "student_cameras") file_cams = val;
+                if (key == "image_size") file_size = std::stoi(val);
+            }
+            if (parse_cameras(file_cams) != scams || file_size != image_size)
+                throw std::runtime_error(demos + ": recorded with cameras " + file_cams + " at --image_size " +
+                                         std::to_string(file_size) + "; this run: --student_cameras / --image_size " +
+                                         std::to_string(image_size) + " must be the same");
+            for (const auto& e : x.episodes) src.frames += size_t(e.steps);
+            src.group = demo_group;
+            src.order.resize(x.episodes.size());
+            for (size_t i = 0; i < src.order.size(); ++i) src.order[i] = int(i);
+            src.next = src.order.size();  // shuffled before the first pick
+            src.rng.seed(uint64_t(data_seed) * 7919u + 3u);
+            const double avg = double(src.frames) / double(x.episodes.size());
+            demo_steps = demo_steps_opt > 0 ? demo_steps_opt
+                                            : std::max(1, int(std::lround(2.0 * std::min(demo_group, int(x.episodes.size())) *
+                                                                          avg / double(L * B))));
+            std::printf("dagger_app: demos %s: %zu episodes, %zu decisions (%.0f per episode), %.1f GB of images "
+                        "unpacked; groups of %d episodes, %d Adam steps each\n",
+                        demos.c_str(), x.episodes.size(), src.frames, avg,
+                        double(src.frames) * double(src.SS.total()) / (1024.0 * 1024.0 * 1024.0),
+                        std::min(demo_group, int(x.episodes.size())), demo_steps);
+        }
         std::string cams_txt;
         for (int k : scams) cams_txt += (cams_txt.empty() ? "" : ",") + std::to_string(k);
         char teacher_txt[256];
@@ -783,7 +953,8 @@ int main(int argc, char** argv) {
                         task->name.c_str(), c.aux_dim, double(c.aux_weight));
         const bool teacher_first = load.empty() || teacher_round;
         char round0[64];
-        if (teacher_first) std::snprintf(round0, sizeof(round0), "the teacher drives %d envs", teacher_envs);
+        if (teacher_first && !demos.empty()) std::snprintf(round0, sizeof(round0), "BC on the demos");
+        else if (teacher_first) std::snprintf(round0, sizeof(round0), "the teacher drives %d envs", teacher_envs);
         else std::snprintf(round0, sizeof(round0), "the student drives %d envs", envs);
         std::printf("dagger_app: %d rounds (round 0: %s; then the student %d), %d Adam steps (%d in the "
                     "student's rounds) of %d x %d-decision windows (burn-in %d, %.0f%% from the teacher's episodes); "
@@ -812,12 +983,55 @@ int main(int argc, char** argv) {
         for (int round = 0; round < rounds; ++round) {
             const bool student_acts = round > 0 || (!load.empty() && !teacher_round);
             const int steps = student_acts ? dagger_train_steps : train_steps;
-            const RolloutResult r = rollout(c, student_acts, uint64_t(data_seed + round),
-                                            student_acts ? envs : teacher_envs, student_acts ? &dag : &teach, nullptr,
-                                            student_acts ? dagger_max_steps : 0);
-            char who[96];
-            std::snprintf(who, sizeof(who), "round %d, %s drives", round, student_acts ? "the student" : "the teacher");
-            print(who, r);
+            if (!demos.empty() && !student_acts) {  // p15v: BC on the file, no rollout
+                std::printf("round %d: BC on %s (%zu episodes)\n", round, demos.c_str(), src.index.episodes.size());
+            } else {
+                const RolloutResult r = rollout(c, student_acts, uint64_t(data_seed + round),
+                                                student_acts ? envs : teacher_envs, student_acts ? &dag : &teach,
+                                                nullptr, student_acts ? dagger_max_steps : 0);
+                char who[96];
+                std::snprintf(who, sizeof(who), "round %d, %s drives", round,
+                              student_acts ? "the student" : "the teacher");
+                print(who, r);
+            }
+            if (c.mean.empty() && !demos.empty()) {  // p15v: normalization from all the file's decisions
+                const int X = c.aux_dim;
+                std::vector<double> m(task->state, 0.0), v(task->state, 0.0), am(X, 0.0), av(X, 0.0);
+                std::vector<float> a(size_t(std::max(1, task->aux_dim)));
+                size_t n = 0;
+                const int D = src.index.obs_cols;
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (const auto& ep : src.index.episodes)
+                        for (int t = 0; t < ep.steps; ++t) {
+                            const float* o = ep.obs.data() + size_t(t) * D;
+                            if (X > 0) task->aux(o, a.data());
+                            if (pass == 0) {
+                                ++n;
+                                for (int j = 0; j < task->state; ++j) m[j] += o[j];
+                                for (int j = 0; j < X; ++j) am[j] += a[size_t(j)];
+                            } else {
+                                for (int j = 0; j < task->state; ++j) v[j] += (o[j] - m[j]) * (o[j] - m[j]);
+                                for (int j = 0; j < X; ++j) av[j] += (a[size_t(j)] - am[j]) * (a[size_t(j)] - am[j]);
+                            }
+                        }
+                    if (pass == 0) {
+                        for (auto& q : m) q /= double(std::max<size_t>(1, n));
+                        for (auto& q : am) q /= double(std::max<size_t>(1, n));
+                    }
+                }
+                c.mean.resize(task->state), c.stdev.resize(task->state);
+                for (int j = 0; j < task->state; ++j) {
+                    c.mean[j] = float(m[j]);
+                    c.stdev[j] = float(std::sqrt(v[j] / double(std::max<size_t>(1, n))) + 1e-6);
+                }
+                if (X > 0) {
+                    c.aux_mean.resize(X), c.aux_std.resize(X);
+                    for (int j = 0; j < X; ++j) {
+                        c.aux_mean[j] = float(am[j]);
+                        c.aux_std[j] = float(std::sqrt(av[j] / double(std::max<size_t>(1, n))) + 1e-3);
+                    }
+                }
+            }
             if (c.mean.empty()) {  // state normalization from the teacher's decisions
                 std::vector<double> m(task->state, 0.0), v(task->state, 0.0);
                 size_t n = 0;
@@ -860,13 +1074,22 @@ int main(int argc, char** argv) {
                 }
             }
             const auto t0 = Clock::now();
-            const TrainLoss loss = train(c, teach, dag, teacher_frac, adam, clip, tb, steps, L, B, burn_in);
+            const TrainLoss loss =
+                demos.empty() ? train(c, teach, dag, teacher_frac, adam, clip, tb, steps, L, B, burn_in)
+                              : train_demos(c, src, dag, teacher_frac, adam, clip, tb, steps, L, B, burn_in, demo_steps,
+                                            load_threads);
             char aux_txt[48] = "";
             if (c.aux_weight > 0.0f) std::snprintf(aux_txt, sizeof(aux_txt), ", aux loss %.4f", loss.aux);
-            std::printf("round %d: buffers %zu + %zu episodes (%zu + %zu decisions); %d Adam steps, loss %.4f%s "
-                        "(%.0f s)\n",
-                        round, teach.eps.size(), dag.eps.size(), teach.frames, dag.frames, steps, loss.chunk,
-                        aux_txt, since(t0));
+            if (demos.empty())
+                std::printf("round %d: buffers %zu + %zu episodes (%zu + %zu decisions); %d Adam steps, loss %.4f%s "
+                            "(%.0f s)\n",
+                            round, teach.eps.size(), dag.eps.size(), teach.frames, dag.frames, steps, loss.chunk,
+                            aux_txt, since(t0));
+            else
+                std::printf("round %d: demos %zu episodes (%zu decisions) + DAgger buffer %zu episodes (%zu decisions); "
+                            "%d Adam steps, loss %.4f%s (%.0f s)\n",
+                            round, src.index.episodes.size(), src.frames, dag.eps.size(), dag.frames, steps, loss.chunk,
+                            aux_txt, since(t0));
             std::fflush(stdout);
             save(c, out, round);
             if (keep_rounds) {

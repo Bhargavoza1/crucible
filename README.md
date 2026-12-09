@@ -188,6 +188,13 @@ python ../tools/vla_train.py demos/color_img.bin dagger1.bin --init vla.pt --epo
 ./apps/record_app --config ../configs/openarm_drawer.txt --episodes 2000 --only_success true --images true --image_size 128 --out demos/openarm_drawer.bin
 ./apps/act_train_app --demos demos/openarm_drawer.bin --backbone runs/resnet18_imagenet.ckpt --out runs/dr_act.act
 ./apps/vla_eval_app --task openarm_drawer --act runs/dr_act.act --eval_envs 500
+# the CNN + GRU for the real robot (p15v): IK data to disk (only the student's cameras, at its
+# size), BC on it, DAgger, RL, then DAgger into the big-image student
+./apps/record_app --config ../configs/openarm_drawer.txt --episodes 20000 --only_success true --noise 0 --images true --student_images true --image_size 192 --image_every 1 --out demos/dr_ik.bin
+./apps/dagger_app --task openarm_drawer --teacher expert --image_size 192 --demos demos/dr_ik.bin --rounds 1 --seq 32 --burn_in 8 --train_steps 40000 --out runs/dr_bc.bin
+./apps/dagger_app --task openarm_drawer --teacher expert --image_size 192 --demos demos/dr_ik.bin --load runs/dr_bc.bin --rounds 6 --envs 256 --seq 32 --burn_in 8 --dagger_train_steps 4000 --keep_rounds true --out runs/dr_dagger.bin
+./apps/rl_finetune_app --load runs/dr_dagger.bin --gamma 0.995 --horizon 64 --out runs/dr_rl.bin
+./apps/dagger_app --task openarm_drawer --teacher runs/dr_rl_best.bin --image_size 512 --teacher_envs 200 --envs 128 --rounds 20 --seq 32 --burn_in 8 --keep_rounds true --out runs/dr_big.bin
 ```
 
 Drawing paths: **Stage B** (default with a GPU) shares memory between CUDA and

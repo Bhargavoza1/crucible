@@ -37,15 +37,24 @@
 // The labels (expert) are always the expert's action, also during a mistake; the
 // executed actions are what ran. With --only_success only the recovered episodes are
 // kept. Prints how many episodes were pushed or slipped and how many of them succeeded.
+// --student_images true (a vision task; p15v): the file keeps exactly what dagger_app's
+// student sees: only its cameras (--student_cameras, default the task's: openarm_drawer
+// 0,1,3), each rendered at --image_size (camera 0's width, each camera its real shape),
+// halved, then the camera's effects at that size (as dagger_app's rollouts). Each image is
+// top-left in a tile of the largest. Writes <out>.student (the cameras, image_size and
+// image_every) for dagger_app --demos, which checks it. Pure IK data for BC:
+//   ./record_app --config ../configs/openarm_drawer.txt --episodes 20000 --noise 0 --images true
+//       --student_images true --image_size 192 --image_every 1 --out demos/dr_ik.bin
 // Options: the env keys (task, num_envs, seed, physics_dt, decimation, solver,
 // backend), episodes, out, noise, only_success, images, image_every, image_size,
-// push_prob, push_steps, slip_prob, slip_steps.
+// student_images, student_cameras, push_prob, push_steps, slip_prob, slip_steps.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -137,6 +146,24 @@ void copy_frame(const flux::BatchCamera& cams, const pipeline::CameraRig* rig, i
         for (int y = 0; y < h; ++y) std::memcpy(t + size_t(y) * im.width * 3, one.data() + size_t(y) * w * 3, size_t(w) * 3);
     }
 }
+// --student_images (p15v): the student's cameras 'ids', each rendered at RS (camera id's
+// size), halved to SS (in ids' order), then the camera's effects at that size: as
+// dagger_app's rollout makes its student images. Each top-left in its tile.
+void copy_student_frame(const flux::BatchCamera& cams, const pipeline::CameraRig* rig, int e,
+                        const forge::DemoImages& im, const std::vector<int>& ids, const pipeline::ImageSizes& RS,
+                        const pipeline::ImageSizes& SS, uint8_t* frame) {
+    const size_t tile = size_t(im.width) * im.height * 3;
+    std::vector<uint8_t> full(RS.max_bytes()), half(SS.max_bytes());
+    for (size_t j = 0; j < ids.size(); ++j) {
+        const int cam = ids[j], w = SS.w[j], h = SS.h[j];
+        cams.copy_rgb(e, cam, full.data());
+        pipeline::halve(full.data(), RS.w[size_t(cam)], RS.h[size_t(cam)], half.data());
+        if (rig) rig->finish(e, cam, half.data(), w, h);
+        uint8_t* t = frame + j * tile;
+        std::memset(t, 0, tile);
+        for (int y = 0; y < h; ++y) std::memcpy(t + size_t(y) * im.width * 3, half.data() + size_t(y) * w * 3, size_t(w) * 3);
+    }
+}
 #endif
 
 int main(int argc, char** argv) {
@@ -151,6 +178,8 @@ int main(int argc, char** argv) {
         const int image_every = cfg.get_int("image_every", 2), image_size = cfg.get_int("image_size", 64);
         const float push_prob = cfg.get_float("push_prob", 0.0f), slip_prob = cfg.get_float("slip_prob", 0.0f);
         const int push_steps = cfg.get_int("push_steps", 20), slip_steps = cfg.get_int("slip_steps", 6);
+        const bool student_images = cfg.get_bool("student_images", false);
+        const std::string student_cams_txt = cfg.get_string("student_cameras", "");
         // keys of other apps in a shared config file (algo, ppo.*) are fine here
         for (const auto& k : cfg.unused_keys())
             if (k.rfind("ppo.", 0) != 0 && k.rfind("sac.", 0) != 0 && k != "algo" && k != "max_iterations" &&
@@ -173,6 +202,21 @@ int main(int argc, char** argv) {
         if (images && !panda && !(vt && vt->make_rig))
             throw std::runtime_error("--images: only panda_pick, panda_pick_color and the vision tasks (" +
                                      pipeline::vision_task_list() + ") have cameras");
+        if (student_images && !(images && vt && vt->make_rig))
+            throw std::runtime_error("--student_images: needs --images true and a vision task");
+        // the student's cameras (--student_images): as dagger_app parses --student_cameras
+        std::vector<int> sids;
+        if (student_images) {
+            std::stringstream ss(student_cams_txt.empty() ? vt->student_cameras : student_cams_txt);
+            std::string tok;
+            while (std::getline(ss, tok, ',')) {
+                const int c = std::stoi(tok);
+                if (c < 0 || c >= vt->cameras)
+                    throw std::runtime_error("student_cameras: camera ids are 0-" + std::to_string(vt->cameras - 1));
+                sids.push_back(c);
+            }
+            if (sids.empty()) throw std::runtime_error("student_cameras: give at least one camera id");
+        }
 
         auto env = forge::make_env(eopt);
         if (!env->has_expert()) throw std::runtime_error("task '" + eopt.task + "' has no scripted expert");
@@ -208,7 +252,22 @@ int main(int argc, char** argv) {
         std::unique_ptr<PickCameraRig> rig;           // panda_pick(_color): front and wrist
         std::unique_ptr<pipeline::CameraRig> vt_rig;  // a vision task's cameras
         const flux::BatchCamera* cams = nullptr;
-        if (images && vt) {
+        pipeline::ImageSizes RS, SS;  // --student_images: the render sizes, the student's (halved)
+        if (images && vt && student_images) {
+            RS = vt->image_sizes(image_size, true);
+            SS = RS.half().of(sids);
+            for (int k = 0; k < SS.cams(); ++k)
+                if (std::min(SS.w[size_t(k)], SS.h[size_t(k)]) < 36)
+                    throw std::runtime_error("image_size: every student image must be at least 36 x 36 (dagger_app's "
+                                             "rule); " + std::to_string(image_size) + " makes " + SS.text());
+            vt_rig = vt->make_rig(env->model(), N, RS);
+            im = forge::DemoImages{SS.cams(), SS.max_w(), SS.max_h(), image_every};
+            std::printf("record_app: the student's images (cameras %s): rendered %s, kept halved %s (each top-left "
+                        "in a %d x %d tile)\n",
+                        student_cams_txt.empty() ? vt->student_cameras.c_str() : student_cams_txt.c_str(),
+                        RS.text().c_str(), SS.text().c_str(), im.width, im.height);
+            cams = &vt_rig->camera();
+        } else if (images && vt) {
             // each camera its real shape (p15p: the drawer's head 16:9, wrists 16:10; camera 0
             // --image_size wide); the file keeps one size: each image top-left in a tile of the
             // largest, the rest black
@@ -239,6 +298,14 @@ int main(int argc, char** argv) {
         std::vector<int> frames(N, 0);
         [[maybe_unused]] const int nthreads = std::max(1, int(std::thread::hardware_concurrency()));
         forge::DemoWriter writer(out, eopt.task, D, A, im);
+        if (student_images) {  // p15v: what dagger_app --demos checks
+            std::FILE* sf = std::fopen((out + ".student").c_str(), "w");
+            if (!sf) throw std::runtime_error("cannot write " + out + ".student");
+            std::fprintf(sf, "student_cameras %s\nimage_size %d\nimage_every %d\n",
+                         student_cams_txt.empty() ? vt->student_cameras.c_str() : student_cams_txt.c_str(), image_size,
+                         image_every);
+            std::fclose(sf);
+        }
         std::vector<forge::DemoEpisode> cur(N);
         std::vector<float> level(N);
         std::mt19937 rng(static_cast<unsigned>(eopt.seed) * 7919u + 1u);
@@ -320,7 +387,10 @@ int main(int argc, char** argv) {
                                 std::vector<uint8_t> frame(im.frame_bytes());
                                 for (int e = t; e < N; e += nthreads) {
                                     if (cur[e].reward.size() % size_t(image_every) != 0) continue;
-                                    copy_frame(*cams, vt_rig.get(), e, im, frame.data());
+                                    if (student_images)
+                                        copy_student_frame(*cams, vt_rig.get(), e, im, sids, RS, SS, frame.data());
+                                    else
+                                        copy_frame(*cams, vt_rig.get(), e, im, frame.data());
                                     zs[size_t(e)]->add(frame.data(), frame.size());
                                     ++frames[size_t(e)];
                                 }
@@ -332,7 +402,10 @@ int main(int argc, char** argv) {
                             auto& img = cur[e].images;
                             const size_t at = img.size();
                             img.resize(at + im.frame_bytes());
-                            copy_frame(*cams, vt_rig.get(), e, im, img.data() + at);
+                            if (student_images)
+                                copy_student_frame(*cams, vt_rig.get(), e, im, sids, RS, SS, img.data() + at);
+                            else
+                                copy_frame(*cams, vt_rig.get(), e, im, img.data() + at);
                         }
                     }
                     copy_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - r1).count();
