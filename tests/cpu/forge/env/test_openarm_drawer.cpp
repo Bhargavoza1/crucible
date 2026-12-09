@@ -284,7 +284,7 @@ const char* kJointName[16] = {"right j1", "right j2", "right j3", "right j4", "r
 // 4 N) while the right hand carries the marker over (steps 3-4.6 s, until the marker is in:
 // then the left hand closes it). p15r: with the real motors (soft wrists, no gravity
 // feed-forward) the nominal robot moves it up to 3.3 mm (< 5 mm here; < 3 mm before p15r);
-// with the robot noise (the dead time and random gains) the expert's let-go disturbs it more:
+// with the robot noise (the dead time; p15s: the gains are no longer random) the expert's let-go disturbs it more:
 // its opening fingers push the bar, the drawer runs into its end stop, the hand pushes it
 // back: up to 3 cm (< 4 cm here). The expert still finishes (ExpertDoesTask). A known
 // weakness of the expert's release, to fix.
@@ -562,7 +562,7 @@ TEST(OpenArmDrawer, RobotStateReadWithNoise) {
 
 // p15r: no gravity feed-forward (as the real robot): the arms held at their start sag below
 // their targets as the real ones do (Kartik Rana's recordings, tools/real_motion_check.py:
-// the elbows 22 mrad while still, the wrists' pitch 13, mirrored); nominal gains (noise off)
+// the elbows 22 mrad while still, the wrists' pitch 13, mirrored); LeRobot's default gains
 TEST(OpenArmDrawer, ArmsSagLikeTheRealOnes) {
     NoiseEnv off("off");
     const int N = 8;

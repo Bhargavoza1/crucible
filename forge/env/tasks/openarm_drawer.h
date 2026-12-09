@@ -75,9 +75,10 @@
 //      sit 22 mrad below their targets while still, its wrists 13: its PD holds the arm
 //      against gravity; before p15r the sim compensated gravity fully). The expert asks
 //      for the sag on top (it sees the true state, as a teleoperator watching the arm).
-//   robot noise (p15r; CRUCIBLE_ROBOT_NOISE=off: none), drawn per episode: kp x 0.85-1.15,
-//      kd x 0.7-1.3 (per env); a dead time of 0-30 ms between the action and the motors (the
-//      policy's compute; the motors' own response is the physics): the target in effect over
+//      The gains are always LeRobot's defaults, never randomized (p15s: the real robot runs
+//      them as they are; the replay of its recordings matched them without changes).
+//   robot noise (p15r; CRUCIBLE_ROBOT_NOISE=off: none), drawn per episode: a dead time
+//      of 0-30 ms between the action and the motors (the policy's compute; the motors' own response is the physics): the target in effect over
 //      a step is the time-average of the last and this step's (the real one switches within
 //      the step); the robot's state (0-15) read with a calibration offset per
 //      joint (+-5 mrad: an assumption, not measurable from the recordings) and per-step noise
@@ -371,12 +372,11 @@ struct OpenArmDrawerTask {
         // p15r: the motors and the robot's noise (see the file's top)
         float gravity_comp = 0.0f;  // the share of gravity the motors' feed-forward holds (the real one: 0)
         bool robot_noise = true;    // CRUCIBLE_ROBOT_NOISE=off: false
-        float kp_lo = 0.85f, kp_hi = 1.15f, kv_lo = 0.7f, kv_hi = 1.3f;
         float delay_max = 0.9f;     // the dead time, a share of a step (0.9: 30 ms)
         // closed finger targets this far past closed (rad). 0: the real policy's wrapper sends
         // exactly closed (gripper_state 0), and the sim then holds the marker as the real robot
         // does (its finger stops at about 0.24 rad: 0.32 rad of the motor; the recordings: 0.31-
-        // 0.34); the squeeze still varies with kp (+-15 %). A wider range (-0.03 .. 0.06) made the
+        // 0.34); A wider range (-0.03 .. 0.06) made the
         // expert's right hand lose the marker in 1 of 3 episodes (squeezed out of the tilted grip).
         float grip_lo = 0.0f, grip_hi = 0.0f;
         float q_cal = 0.005f;       // calibration offset per joint, +- (rad)
@@ -826,15 +826,14 @@ struct OpenArmDrawerTask {
         return p.turn0 + wrap_pi(t - p.turn0);
     }
     // the sag each arm joint's PD leaves without a gravity feed-forward (p15r): its gravity
-    // torque at qpos / its kp (the env's random factor in it), times 1 - gravity_comp
+    // torque at qpos / its kp, times 1 - gravity_comp
     FORGE_HD static void gravity_sag(const Params& p, const EnvView& v, int e, float sag[kSides][kArm]) {
         float gt[kMaxDofs];
         Fk fk;
         forward_kinematics(v.model, v.qpos(e), fk.w);
         gravity_torques(v.model, fk.w, 0, gt);
-        const float kps = v.rand_kp ? v.rand_kp[e] : 1.0f;
         for (int s = 0; s < kSides; ++s)
-            for (int k = 0; k < kArm; ++k) sag[s][k] = (1.0f - p.gravity_comp) * gt[p.d[s][k]] / (kps * p.kp_arm[k]);
+            for (int k = 0; k < kArm; ++k) sag[s][k] = (1.0f - p.gravity_comp) * gt[p.d[s][k]] / p.kp_arm[k];
     }
     FORGE_HD static void arm_qpos(const Params& p, const EnvView& v, int e, int s, bool plan, float* qa) {
         const float* q = v.qpos(e);
@@ -1418,8 +1417,9 @@ struct OpenArmDrawerTask {
                 ts[kCalSlot + k] = on && !grip ? rn.uniform(-p.q_cal, p.q_cal) : 0.0f;
             }
             for (int s = 0; s < kSides; ++s) ts[kGripSlot + s] = on ? rn.uniform(p.grip_lo, p.grip_hi) : 0.0f;
-            if (v.rand_kp) v.rand_kp[e] = on ? rn.uniform(p.kp_lo, p.kp_hi) : 1.0f;
-            if (v.rand_kv) v.rand_kv[e] = on ? rn.uniform(p.kv_lo, p.kv_hi) : 1.0f;
+            // p15s: the gains stay LeRobot's defaults (no random factor)
+            if (v.rand_kp) v.rand_kp[e] = 1.0f;
+            if (v.rand_kv) v.rand_kv[e] = 1.0f;
             Fk f;
             forward_kinematics(v.model, q, f.w);
             ts[kPhiSlot] = potential(p, v, e, f);
