@@ -424,6 +424,7 @@ DrawerLook::DrawerLook(StackCameraRig& rig, int num_envs, const std::vector<int>
     : rig_(rig), n_(num_envs), w_(w), h_(h), mode_(mode), seed_(look_seed()) {
     if (int(w.size()) != kCams || int(h.size()) != kCams) throw std::runtime_error("DrawerLook: one size per camera");
     episode_.assign(size_t(n_), 0);
+    delay_.assign(size_t(n_), 0.0f);
     images_.assign(size_t(n_) * kCams, ImageLook{});
     for (const std::string& name : rig.mesh_links()) link_group_.push_back(group_of(name));
     // the head lens (all modes; CRUCIBLE_HEAD_LENS): off: each env its own, as p15o
@@ -468,6 +469,7 @@ void DrawerLook::draw(int e) {
     }
     if (mode_ == LookMode::kOff) return;
     const bool nominal = mode_ == LookMode::kNominal;
+    delay_[size_t(e)] = nominal ? 1.5f : g.uniform(1.0f, 2.0f);
     rig_.set_lighting(e, light(g, nominal));
     rig_.set_env_quads(e, room(g, nominal));
     std::vector<std::array<float, 4>> tints(link_group_.size(), std::array<float, 4>{1.0f, 1.0f, 1.0f, 0.0f});

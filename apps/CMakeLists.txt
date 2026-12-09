@@ -36,6 +36,12 @@ else()
   target_compile_definitions(collect_app PRIVATE CRUCIBLE_NO_CAMERAS=1)
 endif()
 
+# replay_app (p15r): the real robot's recorded targets through the sim's openarm_drawer (CPU)
+add_executable(replay_app replay_app/main.cpp)
+target_link_libraries(replay_app PRIVATE forge)
+target_compile_definitions(replay_app PRIVATE CRUCIBLE_ASSET_DIR="${PROJECT_SOURCE_DIR}/assets")
+target_compile_options(replay_app PRIVATE ${CRUCIBLE_CXX_WARNINGS})
+
 # bc_app: behavior cloning for panda_pick (Phase 9d). Needs temper with cuDNN
 # (Conv2d); the closed-loop test with camera images also needs flux.
 if(TARGET temper)

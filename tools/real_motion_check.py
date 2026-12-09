@@ -17,6 +17,11 @@ Measured here, so the sim's robot noise is set from data and not guessed:
   python tools/real_motion_check.py                       # downloads data/ and meta/ only (no videos)
   python tools/real_motion_check.py --root ~/path/to/the/dataset   # a local copy
 
+The sim on the same targets (p15r, apps/replay_app):
+  python tools/real_motion_check.py --export_csv runs/real_targets.csv
+  CRUCIBLE_ROBOT_NOISE=off ./build/apps/replay_app --in runs/real_targets.csv --out runs/sim_replay.csv
+  python tools/real_motion_check.py --csv runs/sim_replay.csv
+
 Prints a table; --json writes the numbers.
 """
 import argparse
@@ -40,6 +45,12 @@ def load(root):
     A = np.stack(df["action"].to_numpy()).astype(np.float64)
     S = np.stack(df["observation.state"].to_numpy()).astype(np.float64)
     return A, S, df["episode_index"].to_numpy()
+
+
+def load_csv(path):
+    """replay_app's output (or --export_csv's): episode, frame, a0..a15, s0..s15"""
+    d = np.loadtxt(path, delimiter=",", skiprows=1)
+    return d[:, 2:18], d[:, 18:34], d[:, 0].astype(int)
 
 
 def episodes(ep):
@@ -91,12 +102,25 @@ def main():
     ap.add_argument("--repo", default="NIATphysicalAI/openarm_marker_drawer_3cam")
     ap.add_argument("--root", default="")
     ap.add_argument("--json", default="")
+    ap.add_argument("--csv", default="", help="measure a CSV (replay_app's output) instead of the recordings")
+    ap.add_argument("--export_csv", default="", help="write the recordings' targets and states as CSV (for replay_app)")
     a = ap.parse_args()
-    root = os.path.expanduser(a.root)
-    if not root:
-        from huggingface_hub import snapshot_download
-        root = snapshot_download(a.repo, repo_type="dataset", allow_patterns=["data/*", "data/**", "meta/*"])
-    A, S, ep = load(root)
+    if a.csv:
+        A, S, ep = load_csv(a.csv)
+    else:
+        root = os.path.expanduser(a.root)
+        if not root:
+            from huggingface_hub import snapshot_download
+            root = snapshot_download(a.repo, repo_type="dataset", allow_patterns=["data/*", "data/**", "meta/*"])
+        A, S, ep = load(root)
+    if a.export_csv:
+        os.makedirs(os.path.dirname(os.path.abspath(a.export_csv)), exist_ok=True)
+        frame = np.concatenate([np.arange(len(e)) for e in episodes(ep)])
+        head = "episode,frame," + ",".join(f"a{k}" for k in range(16)) + "," + ",".join(f"s{k}" for k in range(16))
+        np.savetxt(a.export_csv, np.column_stack([ep, frame, A, S]), delimiter=",", header=head, comments="",
+                   fmt=["%d", "%d"] + ["%.6f"] * 32)
+        print(f"wrote {a.export_csv}: {len(A)} frames")
+        return
     eps = [e for e in episodes(ep) if len(e) > 20]
     print(f"{len(eps)} episodes, {len(A)} frames; |values| up to {np.abs(S).max():.2f} (rad expected, < 6.3)")
     vel_a = np.concatenate([np.abs(np.gradient(A[e], axis=0)) for e in eps])

@@ -75,6 +75,9 @@ public:
     // the camera effects on one of env's images (any size: the student's halved one)
     void finish(int env, int cam, uint8_t* rgb, int w, int h, uint64_t frame) const;
     LookMode mode() const { return mode_; }
+    // p15r: how late env's images are, in steps (1-2: USB cameras' latency, 33-67 ms at 30 Hz;
+    // an assumption: the recordings cannot show it; nominal 1.5; off 0)
+    float delay(int env) const { return delay_[size_t(env)]; }
     const ImageLook& image_look(int env, int cam) const { return images_[size_t(env) * kCams + size_t(cam)]; }
 
 private:
@@ -86,6 +89,7 @@ private:
     LookMode mode_;
     uint64_t seed_;
     std::vector<uint32_t> episode_;    // per env: looks drawn so far
+    std::vector<float> delay_;         // per env: the images' delay (steps)
     std::vector<ImageLook> images_;    // per env and camera
     std::vector<int> link_group_;      // per mesh link: which colour group
     // lenses with their maps, shared by the envs that draw them (a map per env would be

@@ -2,6 +2,7 @@
 // marker in it, the left hand closes it).
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -80,7 +81,8 @@ TEST(OpenArmDrawer, ShapesAndStart) {
                 }
                 best = std::fmin(best, worst);
             }
-            EXPECT_LE(best, p.start_noise + 1e-4f) << "env " << e << " side " << s;
+            // p15r: read with its calibration offset and noise
+            EXPECT_LE(best, p.start_noise + p.q_cal + 6.0f * p.q_noise + 1e-4f) << "env " << e << " side " << s;
         }
         for (int k = 0; k < T::kMarkers; ++k) {
             const Vec3 x = at(o, T::kObsMarker + 7 * k);
@@ -89,10 +91,12 @@ TEST(OpenArmDrawer, ShapesAndStart) {
         }
         EXPECT_GT(length(at(o, T::kObsMarker) - at(o, T::kObsMarker + 7)), 0.05f);
         // the real robot's state (p15c): right arm's joints then its gripper, then the left's
-        for (int s = 0; s < 2; ++s) {
+        for (int s = 0; s < 2; ++s) {  // p15r: the robot state read with its calibration offset and noise
             for (int k = 0; k < T::kArm; ++k)
-                EXPECT_EQ(o[T::kObsRobot + T::act_off(s) + k], o[T::kObsQ + 9 * s + k]) << "side " << s << " joint " << k;
-            EXPECT_FLOAT_EQ(o[T::kObsRobot + T::act_off(s) + T::kArm], T::gripper_state(s, o[T::kObsHand + 6 * s + 5]))
+                EXPECT_NEAR(o[T::kObsRobot + T::act_off(s) + k], o[T::kObsQ + 9 * s + k], p.q_cal + 6.0f * p.q_noise)
+                    << "side " << s << " joint " << k;
+            EXPECT_NEAR(o[T::kObsRobot + T::act_off(s) + T::kArm], T::gripper_state(s, o[T::kObsHand + 6 * s + 5]),
+                        6.0f * p.grip_noise)
                 << "side " << s;
         }
         EXPECT_NEAR(o[T::kObsDrawer], 0.0f, 1e-5f);
@@ -268,16 +272,28 @@ TEST(OpenArmDrawer, ExpertDoesTask) {
     EXPECT_GE(done, N * 85 / 100);
 }
 
+// CRUCIBLE_ROBOT_NOISE for one env's making (Params read it then)
+struct NoiseEnv {
+    explicit NoiseEnv(const char* v) { setenv("CRUCIBLE_ROBOT_NOISE", v, 1); }
+    ~NoiseEnv() { unsetenv("CRUCIBLE_ROBOT_NOISE"); }
+};
+const char* kJointName[16] = {"right j1", "right j2", "right j3", "right j4", "right j5", "right j6", "right j7", "right grip",
+                              "left j1",  "left j2",  "left j3",  "left j4",  "left j5",  "left j6",  "left j7",  "left grip"};
+
 // Drawer 1, pulled open by the expert and let go, stays where it is (dry joint friction,
-// 4 N): it moves less than 3 mm while the right hand carries the marker over (steps
-// 3-4.6 s, until the marker is in: then the left hand closes it).
-TEST(OpenArmDrawer, DrawerStaysOpenWhenLetGo) {
-    const int N = 16;
+// 4 N) while the right hand carries the marker over (steps 3-4.6 s, until the marker is in:
+// then the left hand closes it). p15r: with the real motors (soft wrists, no gravity
+// feed-forward) the nominal robot moves it up to 3.3 mm (< 5 mm here; < 3 mm before p15r);
+// with the robot noise (the dead time and random gains) the expert's let-go disturbs it more:
+// its opening fingers push the bar, the drawer runs into its end stop, the hand pushes it
+// back: up to 3 cm (< 4 cm here). The expert still finishes (ExpertDoesTask). A known
+// weakness of the expert's release, to fix.
+float drawer_moved_after_let_go(int N) {
     auto env = make_env_cpu(drawer_opts(N));
     const T::Params p = T::make_params(env->model());
-    std::vector<float> a(N * A);
-    std::vector<float> d0(N, 0.0f);
-    std::vector<int> dropped(N, 0);
+    std::vector<float> a(size_t(N) * A);
+    std::vector<float> d0(size_t(N), 0.0f);
+    std::vector<int> dropped(size_t(N), 0);
     Env::HostCopy h;
     const int nq = env->model().nq;
     float worst = 0.0f;
@@ -297,7 +313,19 @@ TEST(OpenArmDrawer, DrawerStaysOpenWhenLetGo) {
     }
     std::printf("openarm_drawer: %d / %d drawers open at 3 s; moved at most %.4f m after\n", open, N, worst);
     EXPECT_GE(open, N * 9 / 10);
-    EXPECT_LT(worst, 0.003f);
+    return worst;
+}
+TEST(OpenArmDrawer, DrawerStaysOpenWhenLetGo) {
+    float nominal = 0.0f;
+    {
+        NoiseEnv off("off");
+        nominal = drawer_moved_after_let_go(16);
+    }
+    const float noisy = drawer_moved_after_let_go(16);
+    std::printf("openarm_drawer: the let-go moves drawer 1 up to %.1f mm (nominal robot), %.1f mm (robot noise)\n",
+                1000 * nominal, 1000 * noisy);
+    EXPECT_LT(nominal, 0.005f);
+    EXPECT_LT(noisy, 0.04f);
 }
 
 // The expert's grippers do not flicker (open, close, open ... in a few steps): over a
@@ -363,6 +391,7 @@ TEST(OpenArmDrawer, ProgressHoldingStill) {
     const int N = 16;
     auto env = make_env_cpu(drawer_opts(N));
     std::vector<float> a = hold_open(N);
+    for (int t = 0; t < at50(50); ++t) env->step(a.data());  // p15r: the arms settle (they sag: no gravity feed-forward)
     env->read_reward_terms();
     for (int t = 0; t < at50(100); ++t) env->step(a.data());
     const auto m = env->read_reward_terms();
@@ -484,4 +513,78 @@ TEST(OpenArmDrawer, RealCameraMounts) {
     EXPECT_EQ(T::kHeadRawH_i, 720);
     const float hfov_wrist = 2.0f * std::atan(std::tan(0.5f * cams[1].fovy) * T::kWristW_i / T::kWristH_i) * deg;
     EXPECT_NEAR(hfov_wrist, 77.04f, 0.02f) << "the B0495: 2 atan(480 / 603.024)";
+}
+
+
+
+// p15r: the robot's state (obs 0-15) is read as the real robot reads it: a calibration offset
+// per joint and episode (the same every step) and a new small noise every step; the true
+// joints (obs 16-33) are exact; CRUCIBLE_ROBOT_NOISE=off: the reading is exact.
+TEST(OpenArmDrawer, RobotStateReadWithNoise) {
+    const int N = 4;
+    auto env = make_env_cpu(drawer_opts(N));
+    const T::Params p = T::make_params(env->model());
+    ASSERT_TRUE(p.robot_noise) << "on by default";
+    std::vector<float> a = hold_open(N);
+    Env::HostCopy h;
+    std::vector<double> off0(16), sum(16, 0.0), sum2(16, 0.0);
+    const int steps = 40;
+    for (int t = 0; t < steps; ++t) {
+        env->step(a.data());
+        env->download(h);
+        const float* o = h.obs.data();  // env 0
+        for (int s = 0; s < 2; ++s)
+            for (int k = 0; k < T::kArm; ++k) {
+                const int r = T::act_off(s) + k;
+                const double d = double(o[T::kObsRobot + r]) - double(o[T::kObsQ + 9 * s + k]);
+                sum[size_t(r)] += d, sum2[size_t(r)] += d * d;
+            }
+    }
+    double worst_sd = 0, biggest_off = 0;
+    for (int r = 0; r < 16; ++r) {
+        if (r == T::kArm || r == T::kArm + 8) continue;
+        const double m = sum[size_t(r)] / steps, sd = std::sqrt(std::max(0.0, sum2[size_t(r)] / steps - m * m));
+        EXPECT_LE(std::fabs(m), p.q_cal + 1e-4) << kJointName[r] << ": the offset";
+        EXPECT_NEAR(sd, p.q_noise, 0.5 * p.q_noise) << kJointName[r] << ": the per-step noise";
+        worst_sd = std::max(worst_sd, sd), biggest_off = std::max(biggest_off, std::fabs(m));
+    }
+    std::printf("openarm_drawer reading: calibration offsets up to %.2f mrad, noise %.3f mrad (set %.2f, %.3f)\n",
+                1000 * biggest_off, 1000 * worst_sd, 1000 * p.q_cal, 1000 * p.q_noise);
+    EXPECT_GT(biggest_off, 0.2 * p.q_cal) << "the offsets are there";
+    NoiseEnv off("off");
+    auto clean = make_env_cpu(drawer_opts(N));
+    clean->download(h);
+    for (int e = 0; e < N; ++e)
+        for (int s = 0; s < 2; ++s)
+            for (int k = 0; k < T::kArm; ++k)
+                EXPECT_EQ(h.obs[size_t(e) * 96 + T::kObsRobot + T::act_off(s) + k], h.obs[size_t(e) * 96 + T::kObsQ + 9 * s + k]);
+}
+
+// p15r: no gravity feed-forward (as the real robot): the arms held at their start sag below
+// their targets as the real ones do (Kartik Rana's recordings, tools/real_motion_check.py:
+// the elbows 22 mrad while still, the wrists' pitch 13, mirrored); nominal gains (noise off)
+TEST(OpenArmDrawer, ArmsSagLikeTheRealOnes) {
+    NoiseEnv off("off");
+    const int N = 8;
+    auto env = make_env_cpu(drawer_opts(N));
+    Env::HostCopy h0, h;
+    env->download(h0);
+    std::vector<float> a = hold_open(N);  // the targets stay at the start posture
+    for (int t = 0; t < T::kControlHz; ++t) env->step(a.data());  // 1 s
+    env->download(h);
+    double elbow = 0, wrist = 0;
+    for (int e = 0; e < N; ++e)
+        for (int s = 0; s < 2; ++s) {
+            const float* o0 = h0.obs.data() + size_t(e) * 96;
+            const float* o = h.obs.data() + size_t(e) * 96;
+            // target (the start) - measured, the real robot's sign convention (its recordings)
+            elbow += (o0[T::kObsQ + 9 * s + 3] - o[T::kObsQ + 9 * s + 3]) / (2 * N);
+            wrist += std::fabs(o0[T::kObsQ + 9 * s + 5] - o[T::kObsQ + 9 * s + 5]) / (2 * N);
+        }
+    std::printf("openarm_drawer sag after 1 s still: elbows %.1f mrad (real 22), wrists' pitch %.1f mrad (real 13)\n",
+                1000 * elbow, 1000 * wrist);
+    EXPECT_GT(elbow, 0.010);
+    EXPECT_LT(elbow, 0.035);
+    EXPECT_GT(wrist, 0.006);
+    EXPECT_LT(wrist, 0.025);
 }

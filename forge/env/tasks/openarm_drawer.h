@@ -68,6 +68,20 @@
 //      of the start posture (the recordings' mean: their last frames end there too, mean
 //      within 0.19 rad).
 //   control: 30 Hz (physics 1/600 s x 20; p15a: the real OpenArm's recordings run at 30 fps).
+//      The motors (p15r: as the real robot, measured on Kartik Rana's recordings with
+//      tools/real_motion_check.py): LeRobot's OpenArm defaults kp 240 240 240 240 24 31 25,
+//      kd 5 5 3 5 0.3 0.3 0.3, the gripper kp 25 kd 0.3 (its motor's units; the finger
+//      joint's x kGripperReal^2), and NO gravity feed-forward (the real follower's elbows
+//      sit 22 mrad below their targets while still, its wrists 13: its PD holds the arm
+//      against gravity; before p15r the sim compensated gravity fully). The expert asks
+//      for the sag on top (it sees the true state, as a teleoperator watching the arm).
+//   robot noise (p15r; CRUCIBLE_ROBOT_NOISE=off: none), drawn per episode: kp x 0.85-1.15,
+//      kd x 0.7-1.3 (per env); a dead time of 0-30 ms between the action and the motors (the
+//      policy's compute; the motors' own response is the physics): the target in effect over
+//      a step is the time-average of the last and this step's (the real one switches within
+//      the step); the robot's state (0-15) read with a calibration offset per
+//      joint (+-5 mrad: an assumption, not measurable from the recordings) and per-step noise
+//      (0.15 mrad, the real reading's jitter; the grippers 0.1).
 //   episode: ends (terminated) when done; at most 900 steps (30 s).
 //   reward: success +20 at the done step; penalties per second, both arms: joint_limits,
 //      arms, table, push (a marker sliding on the table, not held), approach (a hand fast
@@ -112,6 +126,7 @@
 //                                                            the lowest pads)
 //            else                                          -> wide open, up, home
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -162,8 +177,21 @@ struct OpenArmDrawerTask {
     static constexpr int kControlHz = 30, kDecimation = 20;
     static constexpr float kPhysicsDt = 1.0f / 600.0f;
     // task_state: the arm joints' velocities before this step's physics (14, jerk), the
-    // progress potential after the last step (1), the highest stage this episode (1)
-    static constexpr int kTaskState = 16, kPhiSlot = 14, kStageSlot = 15;
+    // progress potential after the last step (1), the highest stage this episode (1); p15r:
+    // the commanded targets (18: what the policy asked for, ctrl's layout; the motors get
+    // them after the dead time), last step's (18), the dead time (1: the share of a step the
+    // last target stays in effect), the reading's calibration offsets (16, the robot state's
+    // order), the grip offsets (2, per side, finger rad toward closed)
+    static constexpr int kCmdSlot = 16, kPrevCmdSlot = 34, kDelaySlot = 52, kCalSlot = 53, kGripSlot = 69;
+    static constexpr int kTaskState = 71, kPhiSlot = 14, kStageSlot = 15;
+    // task input (p15r, replay_app): 1 number, a real start's index (0 .. 203: that start
+    // exactly, no start noise; < 0 or no input: random, as before)
+    static constexpr int kTaskInputDim = 1;
+    // the motors (p15r: LeRobot's OpenArm defaults; the fingers: the gripper motor's 25 / 0.3
+    // in the finger joint's units, x kGripperReal^2)
+    static constexpr float kKp[7] = {240, 240, 240, 240, 24, 31, 25};
+    static constexpr float kKv[7] = {5.0f, 5.0f, 3.0f, 5.0f, 0.3f, 0.3f, 0.3f};
+    static constexpr float kGripKp = 25.0f, kGripKv = 0.3f;
     static constexpr int kMarkers = 2, kBlue = 0, kRed = 1;
     // the marker that goes in the drawer and the distractor (the obs lists the target first)
     static constexpr int kTarget = kRed, kOther = kBlue;
@@ -173,7 +201,6 @@ struct OpenArmDrawerTask {
     // smaller push) plus damping
     static constexpr float kDrawerFriction = 4.0f;  // N
     static constexpr float kDrawerDamping = 5.0f;   // N s / m
-    static constexpr float kFingerKp = 30.0f;  // a firmer grip than openarm_handover's 10 (a thin, round marker)
     static constexpr float kMarkerRollDamping = 5e-5f;  // N m s / rad, on each turning dof of a marker
     // friction factors per material (Phase 14; a contact: the env's friction x the larger of its
     // two shapes'): pad on marker or handle 1.0, marker on table 0.5, on wood 0.35
@@ -341,6 +368,20 @@ struct OpenArmDrawerTask {
         float exp_reopen = 0.10f, exp_place_open = 0.10f;  // the left opens drawer 1 again below this; the right places above this
         bool randomize = true;
         float friction_lo = 0.8f, friction_hi = 1.2f, mass_lo = 0.5f, mass_hi = 2.0f;
+        // p15r: the motors and the robot's noise (see the file's top)
+        float gravity_comp = 0.0f;  // the share of gravity the motors' feed-forward holds (the real one: 0)
+        bool robot_noise = true;    // CRUCIBLE_ROBOT_NOISE=off: false
+        float kp_lo = 0.85f, kp_hi = 1.15f, kv_lo = 0.7f, kv_hi = 1.3f;
+        float delay_max = 0.9f;     // the dead time, a share of a step (0.9: 30 ms)
+        // closed finger targets this far past closed (rad). 0: the real policy's wrapper sends
+        // exactly closed (gripper_state 0), and the sim then holds the marker as the real robot
+        // does (its finger stops at about 0.24 rad: 0.32 rad of the motor; the recordings: 0.31-
+        // 0.34); the squeeze still varies with kp (+-15 %). A wider range (-0.03 .. 0.06) made the
+        // expert's right hand lose the marker in 1 of 3 episodes (squeezed out of the tilted grip).
+        float grip_lo = 0.0f, grip_hi = 0.0f;
+        float q_cal = 0.005f;       // calibration offset per joint, +- (rad)
+        float q_noise = 0.00015f, grip_noise = 0.0001f;  // reading noise per step (rad, Gaussian sigma)
+        float kp_arm[kArm] = {kKp[0], kKp[1], kKp[2], kKp[3], kKp[4], kKp[5], kKp[6]};  // the arm motors' kp (a device copy)
     };
 
     // ---- host ----
@@ -559,6 +600,8 @@ struct OpenArmDrawerTask {
     }
     static Params make_params(const RobotModel& m) {
         Params p;
+        if (const char* rn = std::getenv("CRUCIBLE_ROBOT_NOISE"))  // p15r: on (default) | off
+            p.robot_noise = std::string(rn) != "off";
         if (m.nq > kMaxQ) throw std::runtime_error("openarm_drawer: nq too large");
         for (int s = 0; s < kSides; ++s) {
             const std::vector<int> j = joint_bodies(m, s);
@@ -662,8 +705,9 @@ struct OpenArmDrawerTask {
     }
     static Actuators make_actuators(const RobotModel& m) {
         Actuators a;
-        const float kp[kJoints] = {230, 230, 190, 190, 30, 30, 30, kFingerKp, kFingerKp};
-        const float kv[kJoints] = {2.7f, 2.7f, 2.2f, 2.2f, 1.5f, 1.5f, 1.5f, 0.2f, 0.2f};
+        const float g2 = kGripperReal * kGripperReal;  // the gripper motor's gains in finger joint units
+        const float kp[kJoints] = {kKp[0], kKp[1], kKp[2], kKp[3], kKp[4], kKp[5], kKp[6], kGripKp * g2, kGripKp * g2};
+        const float kv[kJoints] = {kKv[0], kKv[1], kKv[2], kKv[3], kKv[4], kKv[5], kKv[6], kGripKv * g2, kGripKv * g2};
         for (int s = 0; s < kSides; ++s) {
             const std::vector<int> j = joint_bodies(m, s);
             for (int k = 0; k < kJoints; ++k) a.add_position(m, m.joint_name[size_t(j[k])], kp[k], kv[k], 0.0f, 0.0f);
@@ -781,12 +825,27 @@ struct OpenArmDrawerTask {
         const float t = atan2f(-a.x, a.y);
         return p.turn0 + wrap_pi(t - p.turn0);
     }
+    // the sag each arm joint's PD leaves without a gravity feed-forward (p15r): its gravity
+    // torque at qpos / its kp (the env's random factor in it), times 1 - gravity_comp
+    FORGE_HD static void gravity_sag(const Params& p, const EnvView& v, int e, float sag[kSides][kArm]) {
+        float gt[kMaxDofs];
+        Fk fk;
+        forward_kinematics(v.model, v.qpos(e), fk.w);
+        gravity_torques(v.model, fk.w, 0, gt);
+        const float kps = v.rand_kp ? v.rand_kp[e] : 1.0f;
+        for (int s = 0; s < kSides; ++s)
+            for (int k = 0; k < kArm; ++k) sag[s][k] = (1.0f - p.gravity_comp) * gt[p.d[s][k]] / (kps * p.kp_arm[k]);
+    }
     FORGE_HD static void arm_qpos(const Params& p, const EnvView& v, int e, int s, bool plan, float* qa) {
         const float* q = v.qpos(e);
         for (int i = 0; i < v.model.nq; ++i) qa[i] = q[i];
-        const float* ctrl = v.ctrl + size_t(e) * v.nu;
+        const float* ctrl = commanded(v, e);  // p15r: the commanded targets (the motors get them later)
+        float sag[kSides][kArm] = {};
+        // the plan: the posture the commanded targets mean (the expert asks for the sag on top
+        // of it; the PD's sag is not part of the plan)
+        if (plan && p.gravity_comp != 1.0f) gravity_sag(p, v, e, sag);
         for (int k = 0; k < kJoints; ++k) {
-            const float x = plan && k < kArm ? ctrl[s * kJoints + k] : q[p.q[s][k]];
+            const float x = plan && k < kArm ? ctrl[s * kJoints + k] - sag[s][k] : q[p.q[s][k]];
             qa[p.q[0][k]] = s == 0 ? x : p.sgn[k] * x;
         }
     }
@@ -948,22 +1007,48 @@ struct OpenArmDrawerTask {
         }
     }
 
+    // The commanded targets (p15r: what the policy asked for; ctrl holds what the motors get)
+    FORGE_HD static float* commanded(const EnvView& v, int e) {
+        return v.task_state ? v.task_state + size_t(e) * kTaskState + kCmdSlot : v.ctrl + size_t(e) * v.nu;
+    }
+    // a standard normal number (Box-Muller)
+    FORGE_HD static float gauss(Rng& r) {
+        const float u1 = fmaxf(r.uniform(), 1e-7f), u2 = r.uniform();
+        return sqrtf(-2.0f * logf(u1)) * cosf(6.2831853f * u2);
+    }
     // a (16, the real robot's order): each joint's target moves kJointStep * a (cut to +-1)
-    // from its last target, inside the joint's range; the grippers -1 open, +1 closed.
+    // from its last commanded target, inside the joint's range; the grippers -1 open, +1
+    // closed. The motors get it after the dead time, the grip offset on closed fingers; p15r.
     FORGE_HD static void apply_action(const Params& p, const EnvView& v, int e, const float* a) {
         float* ctrl = v.ctrl + size_t(e) * v.nu;
+        float* cmd = commanded(v, e);
+        float* ts = v.task_state ? v.task_state + size_t(e) * kTaskState : nullptr;
+        if (ts)
+            for (int k = 0; k < kSides * kJoints; ++k) ts[kPrevCmdSlot + k] = cmd[k];
+        float close[kSides];
         for (int s = 0; s < kSides; ++s) {
             const float* as = a + act_off(s);
             for (int k = 0; k < kArm; ++k) {
-                const float t = ctrl[s * kJoints + k] + kJointStep * fminf(fmaxf(as[k], -1.0f), 1.0f);
-                ctrl[s * kJoints + k] = fminf(fmaxf(t, p.jlo[s][k]), p.jhi[s][k]);
+                const float t = cmd[s * kJoints + k] + kJointStep * fminf(fmaxf(as[k], -1.0f), 1.0f);
+                cmd[s * kJoints + k] = fminf(fmaxf(t, p.jlo[s][k]), p.jhi[s][k]);
             }
             const float g = fminf(fmaxf(as[kArm], -1.0f), 1.0f);
-            ctrl[s * kJoints + 7] = ctrl[s * kJoints + 8] = ms(s) * p.finger_open * 0.5f * (1.0f - g);
+            cmd[s * kJoints + 7] = cmd[s * kJoints + 8] = ms(s) * p.finger_open * 0.5f * (1.0f - g);
+            close[s] = 0.5f * (1.0f + g);
+        }
+        if (ts) {  // what the motors get: last step's target for the dead time's share, the grip offset
+            const float fr = ts[kDelaySlot];
+            for (int k = 0; k < kSides * kJoints; ++k) ctrl[k] = cmd[k] + fr * (ts[kPrevCmdSlot + k] - cmd[k]);
+            for (int s = 0; s < kSides; ++s) {
+                const float off = -ms(s) * ts[kGripSlot + s] * close[s];
+                ctrl[s * kJoints + 7] += off, ctrl[s * kJoints + 8] += off;
+            }
         }
         Fk f;
         forward_kinematics(v.model, v.qpos(e), f.w);
         gravity_torques(v.model, f.w, 0, v.tau(e));
+        if (p.gravity_comp != 1.0f)  // p15r: the real motors have no gravity feed-forward (0)
+            for (int i = 0; i < v.model.nv; ++i) v.tau(e)[i] *= p.gravity_comp;
         if (v.task_state)
             for (int s = 0; s < kSides; ++s)
                 for (int k = 0; k < kArm; ++k) v.task_state[size_t(e) * kTaskState + s * kArm + k] = v.qvel(e)[p.d[s][k]];
@@ -1000,6 +1085,16 @@ struct OpenArmDrawerTask {
         }
         for (int d = 0; d < kDrawers; ++d) o[kObsDrawer + d] = drawer_open(p, v, e, d);
         for (int k = 0; k < kActDim; ++k) o[kObsLast + k] = v.last_action[size_t(e) * kActDim + k];
+        // p15r: the robot's state as the real robot reads it: its calibration offsets and a
+        // new noise every step (only 0-15, what a real policy sees; the rest stays exact)
+        if (p.robot_noise && v.task_state) {
+            const float* cal = v.task_state + size_t(e) * kTaskState + kCalSlot;
+            Rng r(v.seed ^ 0x51A7Eull, uint64_t(e), (uint64_t(v.episode_index[e]) << 20) + uint64_t(v.episode_step[e]));
+            for (int k = 0; k < kRobotDim; ++k) {
+                const bool grip = k == kArm || k == kArm + 8;
+                o[kObsRobot + k] += cal[k] + (grip ? p.grip_noise : p.q_noise) * gauss(r);
+            }
+        }
     }
 
     // hand s (world FK of the real qpos in f) holds marker k: pads of both fingers touch it
@@ -1284,15 +1379,20 @@ struct OpenArmDrawerTask {
         // the arms (p15k): a real start (random) + start_noise per joint, inside the joint's
         // range; drawn again while a fingertip is near the table or the cabinet (after
         // start_tries: the mean start, which is clear)
+        const int given = v.task_input && v.task_input[0] >= 0.0f
+                              ? int(fminf(v.task_input[0], float(OpenArmDrawerStarts::kCount - 1)))
+                              : -1;  // p15r: replay_app's start
         for (int attempt = 0; attempt < p.start_tries; ++attempt) {
-            const bool mean = attempt == p.start_tries - 1;
+            const bool mean = given < 0 && attempt == p.start_tries - 1;
             int pick = int(rng.uniform() * float(OpenArmDrawerStarts::kCount));
             if (pick >= OpenArmDrawerStarts::kCount) pick = OpenArmDrawerStarts::kCount - 1;
+            if (given >= 0) pick = given;
             for (int s = 0; s < kSides; ++s) {
                 for (int k = 0; k < kArm; ++k) {
                     // the real start's joint (as the robot reports it: not mirrored) + the noise
                     const float j = mean ? (s == 0 ? p.start[s][k] : p.sgn[k] * p.start[s][k])
-                                         : openarm_drawer_start(pick, act_off(s) + k) + rng.uniform(-p.start_noise, p.start_noise);
+                                         : openarm_drawer_start(pick, act_off(s) + k) +
+                                               (given >= 0 ? 0.0f : rng.uniform(-p.start_noise, p.start_noise));
                     q[p.q[s][k]] = fminf(fmaxf(j, p.jlo[s][k]), p.jhi[s][k]);
                 }
                 // the fingers: the real start's gripper (its motor angle -> finger joint), or open
@@ -1301,12 +1401,25 @@ struct OpenArmDrawerTask {
             }
             Fk f;
             forward_kinematics(v.model, q, f.w);
-            if (mean || start_clear(p, f)) break;
+            if (mean || given >= 0 || start_clear(p, f)) break;
         }
         for (int s = 0; s < kSides; ++s)
             for (int k = 0; k < kJoints; ++k) ctrl[s * kJoints + k] = q[p.q[s][k]];
         if (v.task_state) {
             float* ts = v.task_state + size_t(e) * kTaskState;
+            // p15r: the commanded targets start at the measured posture (as the real wrapper's)
+            for (int k = 0; k < kSides * kJoints; ++k) ts[kCmdSlot + k] = ts[kPrevCmdSlot + k] = ctrl[k];
+            // the robot's noise for this episode (its own stream: the rest of reset draws as before)
+            Rng rn(v.seed ^ 0x4E015Eull, uint64_t(e), uint64_t(v.episode_index[e]));
+            const bool on = p.robot_noise;
+            ts[kDelaySlot] = on ? rn.uniform(0.0f, p.delay_max) : 0.0f;
+            for (int k = 0; k < kRobotDim; ++k) {
+                const bool grip = k == kArm || k == kArm + 8;
+                ts[kCalSlot + k] = on && !grip ? rn.uniform(-p.q_cal, p.q_cal) : 0.0f;
+            }
+            for (int s = 0; s < kSides; ++s) ts[kGripSlot + s] = on ? rn.uniform(p.grip_lo, p.grip_hi) : 0.0f;
+            if (v.rand_kp) v.rand_kp[e] = on ? rn.uniform(p.kp_lo, p.kp_hi) : 1.0f;
+            if (v.rand_kv) v.rand_kv[e] = on ? rn.uniform(p.kv_lo, p.kv_hi) : 1.0f;
             Fk f;
             forward_kinematics(v.model, q, f.w);
             ts[kPhiSlot] = potential(p, v, e, f);
@@ -1358,7 +1471,7 @@ struct OpenArmDrawerTask {
         forward_kinematics(v.model, qa, f.w);
         n.hm = tcp_pos(p, f), n.turn_m = hand_turn(p, f);
         n.open = opening(p, v, e, s);
-        n.target_open = fabsf(v.ctrl[size_t(e) * v.nu + s * kJoints + 7]);
+        n.target_open = fabsf(commanded(v, e)[s * kJoints + 7]);
         return n;
     }
     FORGE_HD static void write_action(const Params& p, int s, const ArmNow& n, Vec3 goal, float turn_goal, float grip,
@@ -1583,10 +1696,17 @@ struct OpenArmDrawerTask {
         expert_cart(p, v, e, c, homing);
         float tgt[kSides][kArm + 1];
         cart_targets(p, v, e, c, tgt, homing);
-        const float* ctrl = v.ctrl + size_t(e) * v.nu;
+        const float* ctrl = commanded(v, e);
+        // p15r: no gravity feed-forward: the PD holds each joint below its target by the joint's
+        // gravity torque / kp; the expert (true state, as a teleoperator watching the arm) asks
+        // that much more, the gravity torque at the current posture (the rest of it: comp)
+        float sag[kSides][kArm] = {};
+        if (p.gravity_comp != 1.0f) gravity_sag(p, v, e, sag);
         for (int s = 0; s < kSides; ++s) {
-            for (int k = 0; k < kArm; ++k)
-                a[act_off(s) + k] = fminf(fmaxf((tgt[s][k] - ctrl[s * kJoints + k]) / kJointStep, -1.0f), 1.0f);
+            for (int k = 0; k < kArm; ++k) {
+                const float want = fminf(fmaxf(tgt[s][k] + sag[s][k], p.jlo[s][k]), p.jhi[s][k]);
+                a[act_off(s) + k] = fminf(fmaxf((want - ctrl[s * kJoints + k]) / kJointStep, -1.0f), 1.0f);
+            }
             a[act_off(s) + kArm] = tgt[s][kArm];
         }
     }

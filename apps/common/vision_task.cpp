@@ -200,21 +200,55 @@ public:
     // and the robot's meshes as the viewer does (the real cameras will)
     // p15q: the look (scene_look.h, CRUCIBLE_LOOK): room, light, shadows, colours, mounts,
     // lenses (the head's as p15o, CRUCIBLE_HEAD_LENS), camera effects; a new one per episode
+    // p15r: the images are late (DrawerLook::delay: a camera's frame is 1-2 steps old when
+    // the policy sees it): the cameras show the state of that many steps ago (between two
+    // steps: their joints interpolated); note_step keeps the last kHistory steps' states.
     DrawerRig(const forge::RobotModel& m, int n, const ImageSizes& s)
-        : mode_(look_mode()),
+        : m_(m), n_(n), mode_(look_mode()),
           rig_(m, n, s.w, s.h, FLUX_SHADER_DIR, drawer_mesh(), camera_lod(0), drawer_cameras(m), DrawerLook::extras(mode_)),
           look_(rig_, n, s.w, s.h, mode_) {}
     void note_step(const forge::Env::HostCopy& h) override {
-        // an env whose step ended its episode now shows its new episode: a new look
-        if (pending_.empty()) pending_.assign(h.terminated.size(), 0);
+        const size_t nq = size_t(m_.nq);
+        if (pending_.empty()) pending_.assign(size_t(n_), 0);
+        if (hist_.empty()) hist_.assign(kHistory, h.qpos);  // the first state: as if it had been there
+        else {
+            std::rotate(hist_.rbegin(), hist_.rbegin() + 1, hist_.rend());  // hist_[k]: k steps ago
+            hist_[0] = h.qpos;
+        }
         for (size_t e = 0; e < h.terminated.size() && e < pending_.size(); ++e)
-            if (h.terminated[e] || (e < h.truncated.size() && h.truncated[e])) pending_[e] = 1;
+            if (h.terminated[e] || (e < h.truncated.size() && h.truncated[e])) {
+                // an env whose step ended its episode now shows its new episode: a new look, and no
+                // late frames from the last one
+                pending_[e] = 1;
+                for (size_t k = 1; k < kHistory; ++k)
+                    std::copy(h.qpos.begin() + long(e * nq), h.qpos.begin() + long((e + 1) * nq), hist_[k].begin() + long(e * nq));
+            }
+        noted_ = true;
     }
     void render(const forge::Env::HostCopy& h, int obs_dim) override {
-        note_step(h);  // the step just before this render (seen twice: no harm)
+        if (!noted_) note_step(h);  // an app that does not call note_step: this state, once
+        noted_ = false;
         for (size_t e = 0; e < pending_.size(); ++e)
             if (pending_[e]) look_.new_episode(int(e)), pending_[e] = 0;
-        rig_.render(h.qpos.data(), h.obs.data(), obs_dim);
+        const size_t nq = size_t(m_.nq);
+        late_.resize(h.qpos.size());
+        for (int e = 0; e < n_; ++e) {
+            const float d = std::fmin(look_.delay(e), float(kHistory - 1));
+            const int k = std::min(int(d), int(kHistory) - 2);
+            const float f = d - float(k);
+            const float* a = hist_[size_t(k)].data() + size_t(e) * nq;
+            const float* b = hist_[size_t(k) + 1].data() + size_t(e) * nq;
+            float* o = late_.data() + size_t(e) * nq;
+            for (size_t i = 0; i < nq; ++i) o[i] = a[i] + f * (b[i] - a[i]);
+            for (int body = 0; body < m_.nbody(); ++body)  // free joints' quaternions back to unit length
+                if (m_.jtype[size_t(body)] == forge::kJointFree) {
+                    float* qq = o + m_.qadr[size_t(body)] + 3;
+                    const float l = std::sqrt(qq[0] * qq[0] + qq[1] * qq[1] + qq[2] * qq[2] + qq[3] * qq[3]);
+                    if (l > 0.0f)
+                        for (int c = 0; c < 4; ++c) qq[c] /= l;
+                }
+        }
+        rig_.render(late_.data(), h.obs.data(), obs_dim);
         ++frame_;
     }
     const flux::BatchCamera& camera() const override { return rig_.camera(); }
@@ -223,11 +257,17 @@ public:
     double draw_seconds() const override { return rig_.draw_seconds; }
 
 private:
+    static constexpr size_t kHistory = 3;  // states kept: now, 1 and 2 steps ago
+    const forge::RobotModel& m_;
+    int n_;
     LookMode mode_;
     StackCameraRig rig_;
     DrawerLook look_;
     uint64_t frame_ = 0;
     std::vector<char> pending_;  // per env: a new look at the next render
+    std::vector<std::vector<float>> hist_;  // the last kHistory steps' qpos (all envs), [0] now
+    std::vector<float> late_;               // the qpos the cameras show
+    bool noted_ = false;
 };
 #endif
 
