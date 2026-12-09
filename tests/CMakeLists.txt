@@ -26,12 +26,14 @@ include(GoogleTest)
 
 # ---- CPU tests ----------------------------------------------------------------
 file(GLOB_RECURSE TESTS_CPU_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/cpu/*.cpp)
-add_executable(tests_cpu ${TESTS_CPU_SOURCES})
-target_include_directories(tests_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})  # for common/
+# p15q: the camera effects (apps/common/scene_look.cpp: its camera-free part)
+add_executable(tests_cpu ${TESTS_CPU_SOURCES} ${PROJECT_SOURCE_DIR}/apps/common/scene_look.cpp)
+target_include_directories(tests_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}  # for common/
+                                             ${PROJECT_SOURCE_DIR}/apps)
 # forge_cpu has no CUDA in it, so tests_cpu builds and runs on any machine.
 target_link_libraries(tests_cpu PRIVATE forge_cpu temper_cpu GTest::gtest_main)
 target_compile_options(tests_cpu PRIVATE ${CRUCIBLE_CXX_WARNINGS})
-target_compile_definitions(tests_cpu PRIVATE CRUCIBLE_TEST_TMP="${CMAKE_CURRENT_BINARY_DIR}/tmp"
+target_compile_definitions(tests_cpu PRIVATE CRUCIBLE_NO_CAMERAS=1 CRUCIBLE_TEST_TMP="${CMAKE_CURRENT_BINARY_DIR}/tmp"
                                              CRUCIBLE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 gtest_discover_tests(tests_cpu DISCOVERY_MODE PRE_TEST)
 

@@ -117,7 +117,9 @@ private:
 #ifdef CRUCIBLE_HAS_FLUX
 // env e's camera images into one frame of the demo file: camera c's width(c) x height(c) image
 // top-left in its im.width x im.height tile (p15p: cameras of different sizes), the rest black
-void copy_frame(const flux::BatchCamera& cams, int e, const forge::DemoImages& im, uint8_t* frame) {
+// p15q: through the rig's camera effects (CameraRig::finish; null: none)
+void copy_frame(const flux::BatchCamera& cams, const pipeline::CameraRig* rig, int e, const forge::DemoImages& im,
+                uint8_t* frame) {
     const size_t tile = size_t(im.width) * im.height * 3;
     std::vector<uint8_t> one;
     for (int c = 0; c < im.cameras; ++c) {
@@ -125,10 +127,12 @@ void copy_frame(const flux::BatchCamera& cams, int e, const forge::DemoImages& i
         const int w = cams.width(c), h = cams.height(c);
         if (w == im.width && h == im.height) {
             cams.copy_rgb(e, c, t);
+            if (rig) rig->finish(e, c, t, w, h);
             continue;
         }
         one.resize(size_t(w) * h * 3);
         cams.copy_rgb(e, c, one.data());
+        if (rig) rig->finish(e, c, one.data(), w, h);
         std::memset(t, 0, tile);
         for (int y = 0; y < h; ++y) std::memcpy(t + size_t(y) * im.width * 3, one.data() + size_t(y) * w * 3, size_t(w) * 3);
     }
@@ -316,7 +320,7 @@ int main(int argc, char** argv) {
                                 std::vector<uint8_t> frame(im.frame_bytes());
                                 for (int e = t; e < N; e += nthreads) {
                                     if (cur[e].reward.size() % size_t(image_every) != 0) continue;
-                                    copy_frame(*cams, e, im, frame.data());
+                                    copy_frame(*cams, vt_rig.get(), e, im, frame.data());
                                     zs[size_t(e)]->add(frame.data(), frame.size());
                                     ++frames[size_t(e)];
                                 }
@@ -328,7 +332,7 @@ int main(int argc, char** argv) {
                             auto& img = cur[e].images;
                             const size_t at = img.size();
                             img.resize(at + im.frame_bytes());
-                            copy_frame(*cams, e, im, img.data() + at);
+                            copy_frame(*cams, vt_rig.get(), e, im, img.data() + at);
                         }
                     }
                     copy_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - r1).count();
@@ -343,6 +347,7 @@ int main(int argc, char** argv) {
             }
             step();
             env->download(h);
+            if (vt_rig) vt_rig->note_step(h);  // p15q: a new look per episode
             // Episodes that ended this step: compress their images on all cores at
             // once (all envs often end together), then write them in env order.
             std::vector<int> done;

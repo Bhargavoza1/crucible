@@ -1,7 +1,9 @@
 #include "flux/lighting.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <stdexcept>
 
 #include "flux/context.h"
 #include "flux/vk_check.h"
@@ -53,9 +55,12 @@ void clear_dummy_map(const Context& ctx, VkImage image) {
 
 }  // namespace
 
-Lighting::Lighting(const Context& ctx, int slots, uint32_t shadow_size, bool encode_srgb)
-    : ctx_(ctx), encode_srgb_(encode_srgb), size_(shadow_size > 0 ? shadow_size : 1) {
+Lighting::Lighting(const Context& ctx, int slots, uint32_t shadow_w, uint32_t shadow_h, bool encode_srgb)
+    : ctx_(ctx), encode_srgb_(encode_srgb) {
     VkDevice dev = ctx.device;
+    if (slots <= 0) throw std::runtime_error("Lighting: slots must be > 0");
+    const bool shadows = shadow_w > 0 && shadow_h > 0;
+    width_ = shadows ? shadow_w : 1, height_ = shadows ? shadow_h : 1;
     // A depth format we can draw into and sample with linear filtering: D32 float
     // (NVIDIA, AMD, lavapipe), else D16 (always a depth attachment; sampled almost everywhere).
     VkFormat fmt = VK_FORMAT_D16_UNORM;
@@ -67,7 +72,7 @@ Lighting::Lighting(const Context& ctx, int slots, uint32_t shadow_size, bool enc
                                           VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
         if ((fp.optimalTilingFeatures & need) == need) fmt = VK_FORMAT_D32_SFLOAT;
     }
-    map_ = create_image(ctx, size_, size_, fmt, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+    map_ = create_image(ctx, width_, height_, fmt, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
                         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;  // with compare: 2 x 2 filtered shadow lookups
@@ -78,7 +83,7 @@ Lighting::Lighting(const Context& ctx, int slots, uint32_t shadow_size, bool enc
     sci.maxLod = 0.0f;
     VK_CHECK(vkCreateSampler(dev, &sci, nullptr, &sampler_));
 
-    if (shadow_size > 0) {
+    if (shadows) {
         VkAttachmentDescription att{};
         att.format = fmt;
         att.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -119,7 +124,8 @@ Lighting::Lighting(const Context& ctx, int slots, uint32_t shadow_size, bool enc
         fci.renderPass = shadow_pass_;
         fci.attachmentCount = 1;
         fci.pAttachments = &map_.view;
-        fci.width = fci.height = size_;
+        fci.width = width_;
+        fci.height = height_;
         fci.layers = 1;
         VK_CHECK(vkCreateFramebuffer(dev, &fci, nullptr, &framebuffer_));
     }
@@ -148,10 +154,15 @@ Lighting::Lighting(const Context& ctx, int slots, uint32_t shadow_size, bool enc
     ai.descriptorSetCount = uint32_t(slots);
     ai.pSetLayouts = layouts.data();
     VK_CHECK(vkAllocateDescriptorSets(dev, &ai, sets_.data()));
-    ubos_.resize(size_t(slots));
+    {  // one buffer, each slot at a multiple of the device's uniform offset alignment
+        VkPhysicalDeviceProperties props;
+        vkGetPhysicalDeviceProperties(ctx.physical, &props);
+        const size_t a = std::max<size_t>(1, size_t(props.limits.minUniformBufferOffsetAlignment));
+        stride_ = (sizeof(LightingUbo) + a - 1) / a * a;
+        ubo_ = create_host_buffer(ctx, stride_ * size_t(slots), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+    }
     for (int s = 0; s < slots; ++s) {
-        ubos_[size_t(s)] = create_host_buffer(ctx, sizeof(LightingUbo), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-        VkDescriptorBufferInfo bi{ubos_[size_t(s)].buffer, 0, sizeof(LightingUbo)};
+        VkDescriptorBufferInfo bi{ubo_.buffer, VkDeviceSize(stride_ * size_t(s)), sizeof(LightingUbo)};
         VkDescriptorImageInfo ii{sampler_, map_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet w[2]{};
         for (int k = 0; k < 2; ++k) {
@@ -171,7 +182,7 @@ Lighting::Lighting(const Context& ctx, int slots, uint32_t shadow_size, bool enc
 
 Lighting::~Lighting() {
     VkDevice dev = ctx_.device;
-    for (auto& u : ubos_) destroy(ctx_, u);
+    destroy(ctx_, ubo_);
     if (pool_) vkDestroyDescriptorPool(dev, pool_, nullptr);
     if (set_layout_) vkDestroyDescriptorSetLayout(dev, set_layout_, nullptr);
     if (framebuffer_) vkDestroyFramebuffer(dev, framebuffer_, nullptr);
@@ -180,8 +191,8 @@ Lighting::~Lighting() {
     destroy(ctx_, map_);
 }
 
-Mat4 Lighting::sun_view_proj(Vec3 center, Vec3 half) const {
-    const Vec3 d = forge::normalize(settings.sun_dir);
+Mat4 Lighting::sun_view_proj(Vec3 sun_dir, Vec3 center, Vec3 half) {
+    const Vec3 d = forge::normalize(sun_dir);
     const float r = forge::length(half);  // a sphere around the box: any sun direction fits
     const Vec3 up = std::fabs(d.z) > 0.99f ? Vec3{0, 1, 0} : Vec3{0, 0, 1};
     const Mat4 view = look_at(center + d * (2.0f * r), center, up);
@@ -197,12 +208,17 @@ Mat4 Lighting::sun_view_proj(Vec3 center, Vec3 half) const {
 }
 
 void Lighting::update(int slot, const Mat4& light_vp, Vec3 eye, bool shadows) {
-    const LightingSettings& s = settings;
+    const float whole[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    update(slot, light_vp, eye, shadows, settings, whole);
+}
+
+void Lighting::update(int slot, const Mat4& light_vp, Vec3 eye, bool shadows, const LightingSettings& s,
+                      const float tile[4]) {
     const Vec3 d = forge::normalize(s.sun_dir);
     LightingUbo u{};
     u.light_vp = light_vp;
     const float sd[4] = {d.x, d.y, d.z, s.sun_intensity};
-    const float sc[4] = {s.sun_color.x, s.sun_color.y, s.sun_color.z, 1.0f / float(size_)};
+    const float sc[4] = {s.sun_color.x, s.sun_color.y, s.sun_color.z, s.shadow_soft};
     const float e[4] = {eye.x, eye.y, eye.z, shadows && has_shadows() ? 1.0f : 0.0f};
     const float sk[4] = {s.sky.x, s.sky.y, s.sky.z, s.exposure};
     const float gr[4] = {s.ground.x, s.ground.y, s.ground.z, encode_srgb_ ? 1.0f : 0.0f};
@@ -211,7 +227,8 @@ void Lighting::update(int slot, const Mat4& light_vp, Vec3 eye, bool shadows) {
     std::memcpy(u.eye, e, sizeof(e));
     std::memcpy(u.sky, sk, sizeof(sk));
     std::memcpy(u.ground, gr, sizeof(gr));
-    std::memcpy(ubos_[size_t(slot)].mapped, &u, sizeof(u));
+    std::memcpy(u.tile, tile, sizeof(u.tile));
+    std::memcpy(static_cast<char*>(ubo_.mapped) + stride_ * size_t(slot), &u, sizeof(u));
 }
 
 void Lighting::begin_shadow(VkCommandBuffer cmd) const {
@@ -220,12 +237,12 @@ void Lighting::begin_shadow(VkCommandBuffer cmd) const {
     VkRenderPassBeginInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     rp.renderPass = shadow_pass_;
     rp.framebuffer = framebuffer_;
-    rp.renderArea = {{0, 0}, {size_, size_}};
+    rp.renderArea = {{0, 0}, {width_, height_}};
     rp.clearValueCount = 1;
     rp.pClearValues = &clear;
     vkCmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
-    const VkViewport vp{0.0f, 0.0f, float(size_), float(size_), 0.0f, 1.0f};
-    const VkRect2D sc{{0, 0}, {size_, size_}};
+    const VkViewport vp{0.0f, 0.0f, float(width_), float(height_), 0.0f, 1.0f};
+    const VkRect2D sc{{0, 0}, {width_, height_}};
     vkCmdSetViewport(cmd, 0, 1, &vp);
     vkCmdSetScissor(cmd, 0, 1, &sc);
 }

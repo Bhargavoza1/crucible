@@ -58,6 +58,7 @@ MeshDrawer::MeshDrawer(const Context& ctx, VkRenderPass render_pass, const std::
     ai.pSetLayouts = layouts.data();
     VK_CHECK(vkAllocateDescriptorSets(dev, &ai, sets_.data()));
     poses_.resize(slots);
+    tint_base_.assign(size_t(slots), -1);
 }
 
 VkPipeline MeshDrawer::make_pipeline(VkRenderPass pass, const std::string& shader_dir, VkSampleCountFlagBits samples,
@@ -219,17 +220,20 @@ void MeshDrawer::ensure_pose_capacity(int slot, size_t bytes) {
     vkUpdateDescriptorSets(ctx_.device, 1, &w, 0, nullptr);
 }
 
-void MeshDrawer::set_poses(int slot, const float* poses, int num_envs) {
+void MeshDrawer::set_poses(int slot, const float* poses, int num_envs, const float* tints) {
     const size_t bytes = size_t(num_envs) * links_ * 12 * sizeof(float);
-    ensure_pose_capacity(slot, bytes);
+    const size_t tbytes = tints ? size_t(num_envs) * links_ * 4 * sizeof(float) : 0;
+    ensure_pose_capacity(slot, bytes + tbytes);
     std::memcpy(poses_[size_t(slot)].mapped, poses, bytes);
+    if (tints) std::memcpy(static_cast<char*>(poses_[size_t(slot)].mapped) + bytes, tints, tbytes);
+    tint_base_[size_t(slot)] = tints ? num_envs * links_ * 3 : -1;  // in vec4s, after the poses' rows
 }
 
 void MeshDrawer::push_and_draw(VkCommandBuffer cmd, VkPipeline pipe, int slot, const Mat4& m, Vec3 eye, bool grid,
                                float spacing, int per_row, int rows, int first_env, int count) const {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &sets_[size_t(slot)], 0, nullptr);
-    MeshPush pc{m, {spacing, float(per_row), float(rows), grid ? 1.0f : 0.0f}, {first_env, links_, 0, 0},
+    MeshPush pc{m, {spacing, float(per_row), float(rows), grid ? 1.0f : 0.0f}, {first_env, links_, std::max(tint_base_[size_t(slot)], 0), tint_base_[size_t(slot)] >= 0 ? 1 : 0},
                 {eye.x, eye.y, eye.z, 0.0f}};
     vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
     VkDeviceSize off = 0;

@@ -56,6 +56,13 @@ public:
     virtual ~CameraRig() = default;
     virtual void render(const forge::Env::HostCopy& h, int obs_dim) = 0;
     virtual const flux::BatchCamera& camera() const = 0;
+    // p15q: what the real camera does to an image (blur, colour, noise: scene_look.h's
+    // ImageLook), on env's camera cam's image after copy_rgb (and the apps' halving), in
+    // place, any size. Thread safe. Default: nothing.
+    virtual void finish(int env, int cam, uint8_t* rgb, int w, int h) const { (void)env, (void)cam, (void)rgb, (void)w, (void)h; }
+    // p15q: call after every env step (h: just downloaded), also the steps it does not render:
+    // the rig sees which episodes ended (a new episode: a new look at the next render)
+    virtual void note_step(const forge::Env::HostCopy& h) { (void)h; }
     // For rl_app --timing: seconds in forward kinematics / the Vulkan draw so far
     // (0 when the rig does not count them).
     virtual double fk_seconds() const { return 0.0; }

@@ -10,6 +10,7 @@
 #ifndef CRUCIBLE_NO_CAMERAS
 #include "collect_app/openarm_camera_rig.h"
 #include "collect_app/stack_camera_rig.h"
+#include "common/scene_look.h"
 #endif
 #include "forge/env/tasks/openarm_drawer.h"
 #include "forge/env/tasks/openarm_handover.h"
@@ -170,37 +171,6 @@ std::string stack_detail(const forge::RobotModel&, const float* p, const float* 
 }
 
 #ifndef CRUCIBLE_NO_CAMERAS
-// The drawer's head camera lens per env (p15o): the ZED Mini's raw lens (Drawer::kHeadRaw),
-// each env's drawn around it (kHeadRawJitter; its own random stream: env e gets the same lens
-// in every run), in the image's pixels: the whole raw 1280 x 720 scaled (p15p: no cut).
-// CRUCIBLE_HEAD_LENS: random (default), fixed (kHeadRaw in every env), pinhole (no lens:
-// p15j's rectified view; empty result).
-std::vector<flux::Lens> head_lenses(int n, int width, int height) {
-    const char* mode_env = std::getenv("CRUCIBLE_HEAD_LENS");
-    const std::string mode = mode_env && *mode_env ? mode_env : "random";
-    if (mode != "random" && mode != "fixed" && mode != "pinhole")
-        throw std::runtime_error("CRUCIBLE_HEAD_LENS must be random, fixed or pinhole");
-    if (mode == "pinhole") return {};
-    const float cut = 0.0f;
-    const float s = float(width) / Drawer::kHeadRawW;
-    if (std::fabs(Drawer::kHeadRawH * s - float(height)) > 0.5f)
-        throw std::runtime_error("the drawer's head camera: its image is 16:9 (the raw 1280 x 720 scaled)");
-    std::vector<flux::Lens> out(static_cast<size_t>(n));
-    for (int e = 0; e < n; ++e) {
-        const Drawer::RawLens& b = Drawer::kHeadRaw;
-        const Drawer::RawLensJitter& j = Drawer::kHeadRawJitter;
-        forge::Rng rng(0x4c454e53ull, uint64_t(e), 0);  // "LENS"
-        const bool jit = mode == "random";
-        const float df = jit ? rng.uniform(-j.f, j.f) : 0.0f, dcx = jit ? rng.uniform(-j.c, j.c) : 0.0f,
-                    dcy = jit ? rng.uniform(-j.c, j.c) : 0.0f, dk1 = jit ? rng.uniform(-j.k1, j.k1) : 0.0f,
-                    dk2 = jit ? rng.uniform(-j.k2, j.k2) : 0.0f;
-        flux::Lens& L = out[size_t(e)];
-        L.fx = b.fx * (1.0f + df) * s, L.fy = b.fy * (1.0f + df) * s;
-        L.cx = (b.cx + dcx - cut) * s, L.cy = (b.cy + dcy) * s;
-        L.k1 = b.k1 + dk1, L.k2 = b.k2 + dk2, L.k3 = b.k3, L.p1 = b.p1, L.p2 = b.p2;
-    }
-    return out;
-}
 StackCameraRig::CamerasFn drawer_cameras(const forge::RobotModel& m) {
     const Drawer::Params p = Drawer::make_params(m);
     return [p](const forge::ModelView& mv, const float* q, forge::DynamicsWork& w, flux::CameraView* out) {
@@ -228,18 +198,36 @@ class DrawerRig : public CameraRig {
 public:
     // full detail by default (p15g): the cameras see the CAD's cabinet, drawers and handles
     // and the robot's meshes as the viewer does (the real cameras will)
+    // p15q: the look (scene_look.h, CRUCIBLE_LOOK): room, light, shadows, colours, mounts,
+    // lenses (the head's as p15o, CRUCIBLE_HEAD_LENS), camera effects; a new one per episode
     DrawerRig(const forge::RobotModel& m, int n, const ImageSizes& s)
-        : rig_(m, n, s.w, s.h, FLUX_SHADER_DIR, drawer_mesh(), camera_lod(0), drawer_cameras(m)) {
-        const std::vector<flux::Lens> lenses = head_lenses(n, s.w[0], s.h[0]);
-        if (!lenses.empty()) rig_.set_lens(0, lenses);
+        : mode_(look_mode()),
+          rig_(m, n, s.w, s.h, FLUX_SHADER_DIR, drawer_mesh(), camera_lod(0), drawer_cameras(m), DrawerLook::extras(mode_)),
+          look_(rig_, n, s.w, s.h, mode_) {}
+    void note_step(const forge::Env::HostCopy& h) override {
+        // an env whose step ended its episode now shows its new episode: a new look
+        if (pending_.empty()) pending_.assign(h.terminated.size(), 0);
+        for (size_t e = 0; e < h.terminated.size() && e < pending_.size(); ++e)
+            if (h.terminated[e] || (e < h.truncated.size() && h.truncated[e])) pending_[e] = 1;
     }
-    void render(const forge::Env::HostCopy& h, int obs_dim) override { rig_.render(h.qpos.data(), h.obs.data(), obs_dim); }
+    void render(const forge::Env::HostCopy& h, int obs_dim) override {
+        note_step(h);  // the step just before this render (seen twice: no harm)
+        for (size_t e = 0; e < pending_.size(); ++e)
+            if (pending_[e]) look_.new_episode(int(e)), pending_[e] = 0;
+        rig_.render(h.qpos.data(), h.obs.data(), obs_dim);
+        ++frame_;
+    }
     const flux::BatchCamera& camera() const override { return rig_.camera(); }
+    void finish(int env, int cam, uint8_t* rgb, int w, int h) const override { look_.finish(env, cam, rgb, w, h, frame_); }
     double fk_seconds() const override { return rig_.fk_seconds; }
     double draw_seconds() const override { return rig_.draw_seconds; }
 
 private:
+    LookMode mode_;
     StackCameraRig rig_;
+    DrawerLook look_;
+    uint64_t frame_ = 0;
+    std::vector<char> pending_;  // per env: a new look at the next render
 };
 #endif
 

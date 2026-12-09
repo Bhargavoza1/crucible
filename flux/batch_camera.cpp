@@ -50,6 +50,24 @@ BatchCamera::BatchCamera(const BatchCameraOptions& opt) : opt_(opt) {
     floor_pipeline_ = std::make_unique<QuadPipeline>(ctx_->device, render_pass_, opt.shader_dir, false);
     solid_pipeline_ = std::make_unique<QuadPipeline>(ctx_->device, render_pass_, opt.shader_dir, true);
 
+    // lighting (p15q: per env, and its shadow tile)
+    uint32_t sw = 0, sh = 0;
+    if (opt.shadows) {
+        if (opt.shadow_tile < 16) throw std::invalid_argument("BatchCamera: shadow_tile must be >= 16");
+        shadow_per_row_ = std::max(1, int(std::ceil(std::sqrt(double(opt.num_envs)))));
+        shadow_rows_ = (opt.num_envs + shadow_per_row_ - 1) / shadow_per_row_;
+        sw = uint32_t(shadow_per_row_ * opt.shadow_tile), sh = uint32_t(shadow_rows_ * opt.shadow_tile);
+        if (int(sw) > max_dim || int(sh) > max_dim)
+            throw std::runtime_error("BatchCamera: the shadow atlas is too big (smaller shadow_tile)");
+    }
+    lighting_ = std::make_unique<Lighting>(*ctx_, opt.num_envs, sw, sh, true);  // the atlas is UNORM: encode sRGB in the shader
+    env_light_.assign(size_t(opt.num_envs), LightingSettings{});
+    light_vp_.resize(size_t(opt.num_envs));
+    for (int e = 0; e < opt.num_envs; ++e) set_lighting(e, env_light_[size_t(e)]);
+    if (opt.lit_quads)
+        lit_pipeline_ = std::make_unique<QuadPipeline>(ctx_->device, render_pass_, opt.shader_dir, true,
+                                                       VK_SAMPLE_COUNT_1_BIT, lighting_->set_layout());
+
     // Point buffer: 5 regions (px, py, pz, radius, env_id) like the viewer. env_id stays 0:
     // the env grid offset is off (spacing 0), every tile shows its env at its true place.
     const size_t npts = std::max<size_t>(1, size_t(opt.num_envs) * opt.points_per_env);
@@ -88,6 +106,7 @@ BatchCamera::~BatchCamera() {
     points_pipeline_.reset();
     floor_pipeline_.reset();
     solid_pipeline_.reset();
+    lit_pipeline_.reset();
     vkDestroyFramebuffer(d, framebuffer_, nullptr);
     destroy(*ctx_, color_);
     destroy(*ctx_, depth_);
@@ -162,11 +181,27 @@ void BatchCamera::create_targets() {
 }
 
 void BatchCamera::set_robot_mesh(const RobotMesh& mesh, int lod) {
-    if (!mesh_) {
-        lighting_ = std::make_unique<Lighting>(*ctx_, 1, 0u, true);  // the atlas is UNORM: encode sRGB in the shader
-        mesh_ = std::make_unique<MeshDrawer>(*ctx_, render_pass_, opt_.shader_dir, 1, lighting_->set_layout());
-    }
+    if (!mesh_)
+        mesh_ = std::make_unique<MeshDrawer>(*ctx_, render_pass_, opt_.shader_dir, 1, lighting_->set_layout(),
+                                             VK_SAMPLE_COUNT_1_BIT,
+                                             opt_.shadows ? lighting_->shadow_pass() : VK_NULL_HANDLE);
     mesh_->set_mesh(mesh, lod);
+}
+
+void BatchCamera::set_lighting(int env, const LightingSettings& s) {
+    if (env < 0 || env >= opt_.num_envs) throw std::out_of_range("BatchCamera::set_lighting: no such env");
+    env_light_[size_t(env)] = s;
+    light_vp_[size_t(env)] = Lighting::sun_view_proj(s.sun_dir, opt_.shadow_center, opt_.shadow_half);
+}
+
+void BatchCamera::shadow_tile_uv(int env, float out[4]) const {
+    if (!opt_.shadows) {
+        out[0] = out[1] = 0.0f, out[2] = out[3] = 1.0f;
+        return;
+    }
+    const float W = float(shadow_per_row_), H = float(shadow_rows_);
+    const int tx = env % shadow_per_row_, ty = env / shadow_per_row_;
+    out[0] = float(tx) / W, out[1] = float(ty) / H, out[2] = float(tx + 1) / W, out[3] = float(ty + 1) / H;
 }
 
 void BatchCamera::set_static_quads(const std::vector<Quad>& quads) {
@@ -196,10 +231,16 @@ bool BatchCamera::project(int cam, const CameraView& view, Vec3 p, float& x, flo
 }
 
 void BatchCamera::render(const float* px, const float* py, const float* pz, const float* radius, const Quad* quads,
-                         const CameraView* views, const float* mesh_poses) {
+                         const CameraView* views, const float* mesh_poses, const float* mesh_tints) {
     const int E = opt_.num_envs, P = opt_.points_per_env, Q = opt_.quads_per_env;
     const bool draw_mesh = mesh_ && mesh_->has_mesh() && mesh_poses;
-    if (draw_mesh) mesh_->set_poses(0, mesh_poses, E);  // render() waits for the GPU: one slot is enough
+    if (draw_mesh) mesh_->set_poses(0, mesh_poses, E, mesh_tints);  // render() waits for the GPU: one slot is enough
+    for (int e = 0; e < E; ++e) {  // each env's lighting (p15q); eye: its first camera (lit quads' highlights)
+        float tile[4];
+        shadow_tile_uv(e, tile);
+        lighting_->update(e, light_vp_[size_t(e)], views[size_t(e) * opt_.num_cams].eye, opt_.shadows,
+                          env_light_[size_t(e)], tile);
+    }
     const size_t npts = size_t(E) * P, region = std::max<size_t>(1, npts) * 4;
     char* base = static_cast<char*>(point_buf_.mapped);
     if (npts) {
@@ -214,6 +255,19 @@ void BatchCamera::render(const float* px, const float* py, const float* pz, cons
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK_CHECK(vkBeginCommandBuffer(cmd_, &bi));
+    if (opt_.shadows && draw_mesh) {  // p15q: each env's shadow map, from its sun, into its tile
+        lighting_->begin_shadow(cmd_);
+        const int T = opt_.shadow_tile;
+        for (int e = 0; e < E; ++e) {
+            const int tx = (e % shadow_per_row_) * T, ty = (e / shadow_per_row_) * T;
+            const VkViewport vp{float(tx), float(ty), float(T), float(T), 0.0f, 1.0f};
+            const VkRect2D sc{{tx, ty}, {uint32_t(T), uint32_t(T)}};
+            vkCmdSetViewport(cmd_, 0, 1, &vp);
+            vkCmdSetScissor(cmd_, 0, 1, &sc);
+            mesh_->draw_shadow(cmd_, 0, light_vp_[size_t(e)], false, 0.0f, 1, 1, e, 1);
+        }
+        lighting_->end_shadow(cmd_);
+    }
     VkClearValue clear[2]{};
     clear[0].color = {{opt_.clear_color[0], opt_.clear_color[1], opt_.clear_color[2], 1.0f}};
     clear[1].depthStencil = {1.0f, 0};
@@ -250,12 +304,17 @@ void BatchCamera::render(const float* px, const float* py, const float* pz, cons
             vkCmdDraw(cmd_, 6, static_count_, 0, 0);
         }
         if (Q > 0) {
-            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, solid_pipeline_->pipeline);
-            vkCmdPushConstants(cmd_, solid_pipeline_->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Mat4), &m);
+            const QuadPipeline& qp = lit_pipeline_ ? *lit_pipeline_ : *solid_pipeline_;
+            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, qp.pipeline);
+            if (lit_pipeline_) {
+                const VkDescriptorSet ls = lighting_->set(e);
+                vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, qp.layout, 0, 1, &ls, 0, nullptr);
+            }
+            vkCmdPushConstants(cmd_, qp.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Mat4), &m);
             vkCmdBindVertexBuffers(cmd_, 0, 1, &quad_buf_.buffer, &zero);
             vkCmdDraw(cmd_, 6, uint32_t(Q), 0, uint32_t(e * Q));
         }
-        if (draw_mesh) mesh_->draw(cmd_, 0, m, cv.eye, false, 0.0f, 1, 1, e, 1, lighting_->set(0));
+        if (draw_mesh) mesh_->draw(cmd_, 0, m, cv.eye, false, 0.0f, 1, 1, e, 1, lighting_->set(e));
         if (P > 0) {
             ParticlePushConstants pc{};
             pc.view_proj = m;
@@ -300,13 +359,24 @@ void BatchCamera::render(const float* px, const float* py, const float* pz, cons
 const uint8_t* BatchCamera::pixels() const { return static_cast<const uint8_t*>(readback_.mapped); }
 
 void BatchCamera::set_lens(int env, int cam, const Lens& lens, float render_fovy) {
+    set_lens(env, cam, lens, render_fovy,
+             lens.on() && width(cam) >= 2 && height(cam) >= 2
+                 ? std::make_shared<const std::vector<float>>(lens_map(lens, width(cam), height(cam), render_fovy))
+                 : nullptr);
+}
+
+void BatchCamera::set_lens(int env, int cam, const Lens& lens, float render_fovy,
+                           std::shared_ptr<const std::vector<float>> map) {
+    (void)render_fovy;  // the map was made for it (the caller renders the view with it)
     if (env < 0 || env >= opt_.num_envs || cam < 0 || cam >= opt_.num_cams)
         throw std::out_of_range("BatchCamera::set_lens: no such image");
     if (lens.on() && (width(cam) < 2 || height(cam) < 2)) throw std::invalid_argument("BatchCamera::set_lens: image too small");
     const size_t t = size_t(env * opt_.num_cams + cam);
     if (lens_.empty()) lens_.resize(size_t(tiles_)), lens_map_.resize(size_t(tiles_));
     lens_[t] = lens;
-    lens_map_[t] = lens.on() ? lens_map(lens, width(cam), height(cam), render_fovy) : std::vector<float>();
+    if (lens.on() && (!map || map->size() != size_t(width(cam)) * size_t(height(cam)) * 2))
+        throw std::invalid_argument("BatchCamera::set_lens: the map is not this image's");
+    lens_map_[t] = lens.on() ? std::move(map) : nullptr;
 }
 
 bool BatchCamera::project_lens(int env, int cam, const CameraView& v, Vec3 p, float& x, float& y) const {
@@ -331,8 +401,8 @@ void BatchCamera::copy_rgb(int env, int cam, uint8_t* out) const {
     const int tx = (t % tiles_per_row_) * opt_.width, ty = (t / tiles_per_row_) * opt_.height;
     const uint8_t* src = pixels();
     const size_t stride = size_t(atlas_width()) * 4;
-    if (!lens_map_.empty() && !lens_map_[size_t(t)].empty()) {  // through the lens: bilinear from the render
-        const float* m = lens_map_[size_t(t)].data();
+    if (!lens_map_.empty() && lens_map_[size_t(t)]) {  // through the lens: bilinear from the render
+        const float* m = lens_map_[size_t(t)]->data();
         const int W = width(cam), H = height(cam);
         for (int y = 0; y < H; ++y)
             for (int x = 0; x < W; ++x, m += 2) {

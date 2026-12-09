@@ -14,7 +14,7 @@ layout(std430, set = 0, binding = 0) readonly buffer Poses { vec4 rows[]; } pose
 layout(push_constant) uniform PushConstants {
     mat4 view_proj;
     vec4 grid;   // x: env spacing (m), y: envs per row, z: rows, w: 1 = place instances on the grid
-    ivec4 info;  // x: first env, y: links per env
+    ivec4 info;  // x: first env, y: links per env, z: where the tints start (vec4s), w: 1 = tints (p15q)
     vec4 eye;    // xyz: camera position (for the specular highlight)
 } pc;
 
@@ -22,6 +22,7 @@ layout(location = 0) out vec3 v_normal;
 layout(location = 1) out vec4 v_color;
 layout(location = 2) out vec3 v_world;
 layout(location = 3) flat out vec3 v_eye;
+layout(location = 4) flat out vec4 v_tint;  // p15q: the link's rgb gains and lift (linear)
 
 void main() {
     int env = pc.info.x + gl_InstanceIndex;
@@ -40,4 +41,5 @@ void main() {
     v_color = in_color;
     v_world = world;
     v_eye = pc.eye.xyz;
+    v_tint = pc.info.w != 0 ? poses.rows[pc.info.z + env * pc.info.y + int(in_link)] : vec4(1.0, 1.0, 1.0, 0.0);
 }

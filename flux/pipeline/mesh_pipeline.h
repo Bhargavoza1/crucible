@@ -37,7 +37,9 @@ public:
     bool has_mesh() const { return index_count_ > 0; }
     int num_links() const { return links_; }
     // poses: num_envs * num_links() * 12 floats (per link: 3 rows of R | t, world).
-    void set_poses(int slot, const float* poses, int num_envs);
+    // tints (p15q, may be null: none): num_envs * num_links() * 4 floats, per link a colour
+    // change in linear light: rgb gains and a lift, base * gain + lift.
+    void set_poses(int slot, const float* poses, int num_envs, const float* tints = nullptr);
     // Viewer: all envs as instances, on the env grid (spacing, per_row, rows as in
     // env_grid_offset). Tiles: grid = false, only env 'first_env'.
     // eye: the camera position (specular highlights).
@@ -62,6 +64,7 @@ private:
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> sets_;
     std::vector<HostBuffer> poses_;
+    std::vector<int> tint_base_;  // per slot: where the tints start (vec4s into the poses buffer); -1: none
     VkBuffer vbuf_ = VK_NULL_HANDLE;
     VkDeviceMemory vmem_ = VK_NULL_HANDLE;
     uint32_t index_count_ = 0;

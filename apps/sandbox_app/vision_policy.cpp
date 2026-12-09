@@ -63,6 +63,7 @@ public:
         }
     }
     void act(const forge::Env::HostCopy& h, const std::vector<char>& new_episode, float* actions) override {
+        rig_->note_step(h);  // p15q: a new look per episode
         if (ensemble_ >= 0.0f) {
             act_ensemble(h, new_episode, actions);
             return;
@@ -92,6 +93,7 @@ protected:
     virtual void plan(const forge::Env::HostCopy& h, const std::vector<char>& new_episode,
                       const std::vector<char>& decide) = 0;
     const flux::BatchCamera& cams() const { return rig_->camera(); }
+    const pipeline::CameraRig& rig() const { return *rig_; }
     const VisionTask& task_;
     int n_, chunk_, exec_, act_, step_ = 0;
     std::vector<char> wait_, fresh_;  // waiting for the next decision; starts an episode at it
@@ -171,8 +173,9 @@ protected:
             for (int j = 0; j < C; ++j) {  // each camera's image in turn (p15p: each its own size)
                 const int k = cams_[size_t(j)];
                 cams().copy_rgb(e, k, full_.data());
-                pipeline::halve(full_.data(), sizes_.w[size_t(k)], sizes_.h[size_t(k)],
-                                simg_.data() + size_t(e) * frame + cfg_.cam_offset(j));
+                uint8_t* o = simg_.data() + size_t(e) * frame + cfg_.cam_offset(j);
+                pipeline::halve(full_.data(), sizes_.w[size_t(k)], sizes_.h[size_t(k)], o);
+                rig().finish(e, k, o, cfg_.w_of(j), cfg_.h_of(j));  // p15q: the camera's effects
             }
         for (int e = 0; e < n_; ++e)
             for (int j = 0; j < state_; ++j)

@@ -11,10 +11,11 @@
 layout(std140, set = LIGHTING_SET, binding = 0) uniform LightingUbo {
     mat4 light_vp;   // world -> shadow map clip space
     vec4 sun_dir;    // xyz: toward the sun (unit), w: sun intensity
-    vec4 sun_color;  // rgb, w: 1 / shadow map size (texels)
+    vec4 sun_color;  // rgb, w: the shadows' softness (p15q: the blur's radius in shadow map texels)
     vec4 eye;        // xyz: camera position (the window's; meshes get theirs per draw), w: 1 = shadows on
     vec4 sky;        // rgb: sky light (from above), w: exposure
     vec4 ground;     // rgb: ground bounce (from below), w: 1 = write sRGB-encoded values
+    vec4 tile;       // p15q: this slot's part of the shadow map (uv min xy, max zw; the window: 0 0 1 1)
 } L;
 layout(set = LIGHTING_SET, binding = 1) uniform sampler2DShadow shadow_map;
 
@@ -30,12 +31,15 @@ float sun_visibility(vec3 world, vec3 n) {
     if (L.eye.w < 0.5) return 1.0;
     vec4 c = L.light_vp * vec4(world + n * 0.004, 1.0);
     vec3 p = c.xyz / c.w;
-    vec2 uv = p.xy * 0.5 + 0.5;
-    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))) || p.z > 1.0) return 1.0;
+    vec2 f = p.xy * 0.5 + 0.5;  // where in the sun's view (0..1)
+    if (any(lessThan(f, vec2(0.0))) || any(greaterThan(f, vec2(1.0))) || p.z > 1.0) return 1.0;
+    vec2 uv = mix(L.tile.xy, L.tile.zw, f);  // p15q: a slot's tile of a shadow atlas
+    // 5 x 5 filtered samples over +- softness texels (a soft edge: real lights are not points)
+    vec2 step_uv = 0.5 * max(L.sun_color.w, 0.5) / vec2(textureSize(shadow_map, 0));
     float s = 0.0;
-    for (int i = -1; i <= 1; ++i)
-        for (int j = -1; j <= 1; ++j) s += texture(shadow_map, vec3(uv + vec2(i, j) * L.sun_color.w, p.z - 0.0005));
-    return s / 9.0;
+    for (int i = -2; i <= 2; ++i)
+        for (int j = -2; j <= 2; ++j) s += texture(shadow_map, vec3(uv + vec2(i, j) * step_uv, p.z - 0.0005));
+    return s / 25.0;
 }
 
 // Light leaving a surface point toward the camera at 'eye' (linear, before tone mapping).

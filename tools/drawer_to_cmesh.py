@@ -16,7 +16,9 @@ markers with 8 sides.
 The scene (p15n: Kartik Rana's real setup, from his recordings' camera frames): the cell's
 table and its frame are left out (his robot stands at an office table, not in the OpenArm
 cell); kept: the robot's body pillar. His table: white, 1 cm dark edge at the front, the
-front at x = 0.273 (forge OpenArmDrawerTask::kTableFront), to x 1.6 and y +-1.0, 3 cm thick.
+front at x = 0.273 (forge OpenArmDrawerTask::kTableFront), 3 cm thick; p15q: its back edge at
+x = 0.94 and its right edge at y = -0.445 (both fitted in his head frames: straight lines on
+the table once the ZED lens is taken out), the left edge past his head camera's view (y 1.0).
 Colours as his: the cabinet black, the drawer fronts dark gray, the handles green; the target
 marker black with a black cap and a red ring where the cap starts; the other silver with a
 blue cap; the gripper fingers white (their pads stay black).
@@ -44,6 +46,7 @@ HANDLE = (0.15, 0.70, 0.30)   # their handles: green
 MARKER = {"marker_blue": ((0.80, 0.82, 0.84), None, (0.10, 0.20, 0.65)),     # silver, blue cap
           "marker_red": ((0.06, 0.06, 0.07), (0.80, 0.12, 0.12), (0.06, 0.06, 0.07))}  # black, red ring, black cap
 TABLE_FRONT = 0.273           # forge OpenArmDrawerTask::kTableFront
+TABLE_BACK, TABLE_RIGHT, TABLE_LEFT = 0.94, -0.445, 1.0  # p15q: his table's other edges (x, y, y)
 TABLE = (0.92, 0.92, 0.91)
 TABLE_EDGE = (0.15, 0.15, 0.16)
 PILLAR = (63, 63, 63)         # the cell link's robot body pillar (its colour in openarm_cell.cmesh)
@@ -165,9 +168,10 @@ def main():
         links[name] = tuple(lod)
 
     # the scene (p15n): the cell link keeps only the robot's body pillar; Kartik's table
-    table = join(colored(box_tris(np.array([TABLE_FRONT + 0.01, -1.0, -0.03]), np.array([1.6, 1.0, 0.0])), TABLE),
-                 colored(box_tris(np.array([TABLE_FRONT, -1.0, -0.03]), np.array([TABLE_FRONT + 0.01, 1.0, 0.0])),
-                         TABLE_EDGE))
+    table = join(colored(box_tris(np.array([TABLE_FRONT + 0.01, TABLE_RIGHT, -0.03]),
+                                  np.array([TABLE_BACK, TABLE_LEFT, 0.0])), TABLE),
+                 colored(box_tris(np.array([TABLE_FRONT, TABLE_RIGHT, -0.03]),
+                                  np.array([TABLE_FRONT + 0.01, TABLE_LEFT, 0.0])), TABLE_EDGE))
     ci = list(names).index("openarm_cell")
     cell_lods = []
     for lod in (0, 1):

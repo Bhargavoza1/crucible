@@ -136,6 +136,7 @@ struct Eyes {
                     const int cam = c.scams[size_t(j)];
                     rig->camera().copy_rgb(e, cam, buf);
                     halve(buf, RS.w[size_t(cam)], RS.h[size_t(cam)], img + o);
+                    rig->finish(e, cam, img + o, SS.w[size_t(j)], SS.h[size_t(j)]);  // p15q: the camera's effects
                     o += SS.bytes(j);
                 }
             }
@@ -201,6 +202,7 @@ EvalResult evaluate(Ctx& c, uint64_t seed, int envs) {
             env->step(act.data());
         }
         env->download(h);
+        if (eyes.rig) eyes.rig->note_step(h);  // p15q: a new look per episode
         for (int e = 0; e < N; ++e) {
             if (ended[e] || !(h.terminated[e] || h.truncated[e])) continue;
             ended[e] = 1;
@@ -514,6 +516,7 @@ int main(int argc, char** argv) {
                         env->step(act.data());
                     }
                     env->download(h);
+                    if (eyes.rig) eyes.rig->note_step(h);  // p15q: a new look per episode
                     t_physics += since(ts);
                     ++env_steps;
                     for (int e = 0; e < N; ++e) {

@@ -18,7 +18,7 @@ endif()
 # collect_app: records a task's scripted expert into a demonstration file (Phase 9b).
 # The vision tasks (apps/common/vision_task) are its source of task rules; without flux it
 # builds them without cameras (CRUCIBLE_NO_CAMERAS).
-add_executable(collect_app collect_app/main.cpp common/vision_task.cpp)
+add_executable(collect_app collect_app/main.cpp common/vision_task.cpp common/scene_look.cpp)
 target_include_directories(collect_app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 find_package(Threads REQUIRED)
 find_package(ZLIB REQUIRED)  # openarm_stack: frames compressed as they come
@@ -61,7 +61,7 @@ endif()
 if(TARGET temper)
   get_target_property(_temper_defs4 temper INTERFACE_COMPILE_DEFINITIONS)
   if(_temper_defs4 MATCHES "TEMPER_HAS_CUDNN")
-    add_executable(act_train_app act_app/main.cpp act_app/act_data.cpp common/vision_task.cpp)
+    add_executable(act_train_app act_app/main.cpp act_app/act_data.cpp common/vision_task.cpp common/scene_look.cpp)
     target_include_directories(act_train_app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(act_train_app PRIVATE forge temper Threads::Threads)
     target_compile_definitions(act_train_app PRIVATE CRUCIBLE_ASSET_DIR="${PROJECT_SOURCE_DIR}/assets"
@@ -83,7 +83,7 @@ if(BUILD_FLUX AND ONNXRUNTIME_DIR)
   find_path(ORT_INCLUDE onnxruntime_cxx_api.h PATHS "${ONNXRUNTIME_DIR}/include" NO_DEFAULT_PATH)
   find_library(ORT_LIB onnxruntime PATHS "${ONNXRUNTIME_DIR}/lib" NO_DEFAULT_PATH)
   if(ORT_INCLUDE AND ORT_LIB)
-    add_executable(vla_app vla_app/main.cpp vla_app/vision.cpp common/vision_task.cpp collect_app/camera_rig.cpp
+    add_executable(vla_app vla_app/main.cpp vla_app/vision.cpp common/vision_task.cpp common/scene_look.cpp collect_app/camera_rig.cpp
       collect_app/openarm_camera_rig.cpp collect_app/stack_camera_rig.cpp)
     target_include_directories(vla_app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_include_directories(vla_app SYSTEM PRIVATE ${ORT_INCLUDE})
@@ -106,7 +106,7 @@ if(BUILD_FLUX AND ONNXRUNTIME_DIR)
     if(TARGET temper)
       get_target_property(_temper_defs2 temper INTERFACE_COMPILE_DEFINITIONS)
       if(_temper_defs2 MATCHES "TEMPER_HAS_CUDNN")
-        add_executable(distill_app distill_app/main.cpp common/vision_task.cpp collect_app/openarm_camera_rig.cpp
+        add_executable(distill_app distill_app/main.cpp common/vision_task.cpp common/scene_look.cpp collect_app/openarm_camera_rig.cpp
                        collect_app/stack_camera_rig.cpp)
         target_include_directories(distill_app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
         target_include_directories(distill_app SYSTEM PRIVATE ${ORT_INCLUDE})
@@ -133,7 +133,7 @@ if(BUILD_FLUX)
     sandbox_app/task_scene.cpp
     sandbox_app/grasp_scene.cpp
     sandbox_app/vision_policy.cpp
-    common/vision_task.cpp
+    common/vision_task.cpp common/scene_look.cpp
     collect_app/openarm_camera_rig.cpp
     collect_app/stack_camera_rig.cpp)
   target_include_directories(sandbox_app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -146,7 +146,7 @@ if(BUILD_FLUX)
     if(_temper_defs3 MATCHES "TEMPER_HAS_CUDNN")  # --student: the CNN + GRU student
       target_compile_definitions(sandbox_app PRIVATE CRUCIBLE_HAS_STUDENT=1)
       # rl_app: PPO fine-tuning of the OpenArm student (Phase 10c; openarm_stack: Phase 11)
-      add_executable(rl_app rl_app/main.cpp common/vision_task.cpp collect_app/openarm_camera_rig.cpp
+      add_executable(rl_app rl_app/main.cpp common/vision_task.cpp common/scene_look.cpp collect_app/openarm_camera_rig.cpp
                      collect_app/stack_camera_rig.cpp)
       target_include_directories(rl_app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
       target_link_libraries(rl_app PRIVATE forge flux temper Threads::Threads)
@@ -154,7 +154,7 @@ if(BUILD_FLUX)
       target_compile_options(rl_app PRIVATE ${CRUCIBLE_CXX_WARNINGS} -Wno-missing-field-initializers)
       message(STATUS "rl_app: on")
       # vla_rl_app: ReinFlow PPO fine-tuning of the OpenArm VLA on temper (Phase 12)
-      add_executable(vla_rl_app vla_rl_app/main.cpp common/vision_task.cpp collect_app/openarm_camera_rig.cpp
+      add_executable(vla_rl_app vla_rl_app/main.cpp common/vision_task.cpp common/scene_look.cpp collect_app/openarm_camera_rig.cpp
                      collect_app/stack_camera_rig.cpp)
       target_include_directories(vla_rl_app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
       target_link_libraries(vla_rl_app PRIVATE forge flux temper Threads::Threads)

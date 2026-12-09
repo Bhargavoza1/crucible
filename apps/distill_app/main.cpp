@@ -80,7 +80,10 @@
 // gives one action per state, so chunk 1 and a decision every step (exec 1); the
 // cameras are rendered with camera 0 --image_size (128) wide and halved for the student
 // (p15p: each camera at its real shape, e.g. openarm_drawer 512: head 512 x 288, wrists
-// 384 x 240, the student 256 x 144 and 192 x 120; a multiple of 64). The drawer
+// 384 x 240, the student 256 x 144 and 192 x 120; a multiple of 64; p15q: what the cameras
+// see is drawn anew every episode: room, light and shadows, colours, camera mounts and
+// lenses, camera effects; CRUCIBLE_LOOK=nominal or off for a fixed look, apps/common/
+// scene_look.h). The drawer
 // task at 30 Hz, BC + DAgger (a window of --seq 32 decisions is about 1 s):
 //   ./distill_app --task openarm_drawer --teacher expert --teacher_envs 400 --envs 256 --rounds 6
 //       --seq 32 --burn_in 8 --train_steps 20000 --dagger_train_steps 4000 --keep_rounds true
@@ -304,6 +307,7 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
                 std::vector<uint8_t> grid(row_bytes * size_t(rows) * CH, 0), one(RS.max_bytes());
                 for (int j = 0; j < nc; ++j) {
                     rig->camera().copy_rgb(0, j, one.data());
+                    rig->finish(0, j, one.data(), RS.w[size_t(j)], RS.h[size_t(j)]);  // as the cameras would
                     const int gx = j % cols, gy = j / cols, W = RS.w[size_t(j)];
                     for (int y = 0; y < RS.h[size_t(j)]; ++y)
                         std::memcpy(grid.data() + (size_t(gy) * CH + y) * row_bytes + size_t(gx) * CW * 3,
@@ -317,6 +321,7 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
                     const int k = c.tcams[size_t(j)];
                     tr_rig.camera().copy_rgb(e, k, tfull.data());
                     halve(tfull.data(), c.trender.w[size_t(k)], c.trender.h[size_t(k)], tsimg.data() + o);
+                    tr_rig.finish(e, k, tsimg.data() + o, TSS.w[size_t(j)], TSS.h[size_t(j)]);
                     o += TSS.bytes(j);
                 }
                 for (int j = 0; j < TC; ++j)
@@ -326,6 +331,7 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
                     const int k = c.scams[size_t(j)];
                     rig->camera().copy_rgb(e, k, full.data());
                     halve(full.data(), RS.w[size_t(k)], RS.h[size_t(k)], simg.data() + o);
+                    rig->finish(e, k, simg.data() + o, SS.w[size_t(j)], SS.h[size_t(j)]);  // p15q: the camera's effects
                     o += SS.bytes(j);
                 }
             }
@@ -410,6 +416,8 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
             env->step(act.data());
         }
         env->download(h);
+        rig->note_step(h);  // p15q: a new look per episode
+        if (trig) trig->note_step(h);
         const bool cut = max_steps > 0 && t + 1 >= max_steps;
         for (int e = 0; e < N; ++e) {
             if (ended[e]) continue;
