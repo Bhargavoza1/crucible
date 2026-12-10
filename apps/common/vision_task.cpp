@@ -253,6 +253,8 @@ public:
     }
     const flux::BatchCamera& camera() const override { return rig_.camera(); }
     void finish(int env, int cam, uint8_t* rgb, int w, int h) const override { look_.finish(env, cam, rgb, w, h, frame_); }
+    const ImageLook* image_look(int env, int cam) const override { return &look_.image_look(env, cam); }
+    uint64_t look_frame() const override { return frame_; }
     double fk_seconds() const override { return rig_.fk_seconds; }
     double draw_seconds() const override { return rig_.draw_seconds; }
 

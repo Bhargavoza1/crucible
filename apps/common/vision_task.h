@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "common/image_look.h"
 #include "forge/env/env.h"
 #ifndef CRUCIBLE_NO_CAMERAS
 #include "flux/batch_camera.h"
@@ -63,6 +64,10 @@ public:
     // p15q: call after every env step (h: just downloaded), also the steps it does not render:
     // the rig sees which episodes ended (a new episode: a new look at the next render)
     virtual void note_step(const forge::Env::HostCopy& h) { (void)h; }
+    // p15y: what finish applies, for the GPU path (common/rig_gpu.h): env's camera cam's look
+    // (null: finish does nothing) and the frame number finish passes it (the last render's)
+    virtual const ImageLook* image_look(int env, int cam) const { (void)env, (void)cam; return nullptr; }
+    virtual uint64_t look_frame() const { return 0; }
     // For rl_finetune_app --timing: seconds in forward kinematics / the Vulkan draw so far
     // (0 when the rig does not count them).
     virtual double fk_seconds() const { return 0.0; }

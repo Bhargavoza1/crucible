@@ -5,6 +5,7 @@
 
 #include "flux/robot_mesh.h"
 #include "forge/dynamics/articulated.h"
+#include "common/camera_share.h"
 
 OpenArmCameraRig::OpenArmCameraRig(const forge::RobotModel& m, int num_envs, int size, const std::string& shader_dir,
                                    const std::string& cmesh)
@@ -16,6 +17,7 @@ OpenArmCameraRig::OpenArmCameraRig(const forge::RobotModel& m, int num_envs, int
         mesh_bodies_.push_back(int(it - m.body_name.begin()));
     }
     flux::BatchCameraOptions o;
+    o.cuda_share = pipeline::camera_share();  // p15y: --gpu_images
     o.num_envs = num_envs;
     o.num_cams = kCameras;
     o.width = o.height = size;

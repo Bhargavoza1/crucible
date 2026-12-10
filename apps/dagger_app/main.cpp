@@ -107,6 +107,9 @@
 // --rounds 0 --load <student> --eval_envs 1 --camera_video cams.mp4), dagger_max_steps (p15e: the student's DAgger episodes end after this many
 // steps, 0 = the task's limit: with big images a round of stuck 900-step episodes is
 // envs x 900 x 3 images in RAM; at 256 x 256, 128 envs x 900 = 68 GB).
+// --gpu_images true (p15y): the students' images (the student's, a student teacher's)
+// made on the GPU from the renderer's atlas shared with CUDA (common/rig_gpu.h: the same
+// bytes as the CPU path; no trip to the host and back). Needs flux with CUDA interop.
 // --demos FILE (p15v): BC from IK data on disk instead of the teacher driving in round 0:
 // record_app --student_images's file (only the student's cameras, already at its size,
 // with the cameras' effects: what a rollout here makes), read --demo_group (256) episodes
@@ -141,6 +144,8 @@
 #include <cuda_runtime.h>
 
 #include "common/student_sizes.h"
+#include "common/camera_share.h"
+#include "common/rig_gpu.h"
 #include "common/vision_task.h"
 #include "../vla_eval_app/vla_model.h"
 #include "forge/env/demo_file.h"
@@ -253,6 +258,7 @@ struct Ctx {
     forge::EnvBackend backend = forge::EnvBackend::kGpu;
     cudaStream_t stream = nullptr;
     std::mt19937_64 rng{1};
+    bool gpu_images = false;  // p15y: the students' images made on the GPU from the shared atlas
 };
 
 struct RolloutResult {
@@ -281,6 +287,7 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
     const int TC = c.teacher ? int(c.info.cameras.size()) : 0, SC = int(c.scams.size());
     const int C = c.chunk, E = c.teacher ? c.teacher->text_dim : 0, CA = C * task->act;
     const bool need_teacher = rec || track || !student_acts;
+    pipeline::camera_share() = c.gpu_images;  // p15y: the rigs below share their atlas with CUDA
     const std::unique_ptr<pipeline::CameraRig> rig = task->make_rig(env->model(), N, RS);
     // a student teacher (p15d): its images rendered at twice its size and halved, as it was
     // trained (a second rig when that differs from the student's render size)
@@ -290,6 +297,17 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
     std::unique_ptr<pipeline::CameraRig> trig;
     if (c.tstudent && !(c.trender == RS)) trig = task->make_rig(env->model(), N, c.trender);
     pipeline::CameraRig& tr_rig = trig ? *trig : *rig;
+    pipeline::camera_share() = false;
+    // p15y --gpu_images: the student's (and a student teacher's) images made on the GPU
+    // (the same bytes as the CPU path below); the host copy of the atlas only where it is
+    // still read (an ONNX teacher's images, the camera video)
+    std::unique_ptr<pipeline::RigGpuImages> sgpu, tgpu;
+    if (c.gpu_images) {
+        sgpu = std::make_unique<pipeline::RigGpuImages>(*rig, N, task->cameras, c.scams, RS);
+        if (c.tstudent) tgpu = std::make_unique<pipeline::RigGpuImages>(tr_rig, N, task->cameras, c.tcams, c.trender);
+        rig->camera().set_host_copy(c.teacher != nullptr || cam_video != nullptr);
+        if (trig) trig->camera().set_host_copy(false);
+    }
     std::vector<uint8_t> tsimg(size_t(N) * tframe);
     const int threads = std::max(1, std::min({int(std::thread::hardware_concurrency()), 32, N}));
     std::vector<std::vector<uint8_t>> tfull_t(size_t(threads), std::vector<uint8_t>(TSC ? c.trender.max_bytes() : 0));
@@ -343,7 +361,7 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
                 std::vector<uint8_t>& fu = full_t[size_t(part)];
                 for (int e = int(int64_t(N) * part / threads); e < int(int64_t(N) * (part + 1) / threads); ++e) {
                     size_t o = size_t(e) * tframe;  // each camera's image in turn (p15p)
-                    for (int j = 0; j < TSC; ++j) {
+                    for (int j = 0; j < (tgpu ? 0 : TSC); ++j) {
                         const int cam = c.tcams[size_t(j)];
                         tr_rig.camera().copy_rgb(e, cam, tf.data());
                         halve(tf.data(), c.trender.w[size_t(cam)], c.trender.h[size_t(cam)], tsimg.data() + o);
@@ -353,7 +371,7 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
                     for (int j = 0; j < TC; ++j)
                         rig->camera().copy_rgb(e, c.info.cameras[j], timg.data() + (size_t(e) * TC + j) * tone);
                     o = size_t(e) * sframe;
-                    for (int j = 0; j < SC; ++j) {
+                    for (int j = 0; j < (sgpu ? 0 : SC); ++j) {
                         const int cam = c.scams[size_t(j)];
                         rig->camera().copy_rgb(e, cam, fu.data());
                         halve(fu.data(), RS.w[size_t(cam)], RS.h[size_t(cam)], simg.data() + o);
@@ -362,11 +380,18 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
                     }
                 }
             };
-            {
+            if (!sgpu || TC > 0) {
                 std::vector<std::thread> pool;
                 for (int part = 1; part < threads; ++part) pool.emplace_back(images, part);
                 images(0);
                 for (auto& th : pool) th.join();
+            }
+            if (sgpu) {  // p15y: the student's images on the GPU; the host copy only for the buffer
+                sgpu->run(dimg.data(), c.stream);
+                if (rec)
+                    CUDA_CHECK(cudaMemcpyAsync(simg.data(), dimg.data(), simg.size(), cudaMemcpyDeviceToHost, c.stream));
+                if (tgpu) tgpu->run(tdimg.data(), c.stream);
+                CUDA_CHECK(cudaStreamSynchronize(c.stream));
             }
             for (int e = 0; e < N; ++e)
                 std::copy(h.obs.begin() + size_t(e) * D, h.obs.begin() + size_t(e) * D + task->state,
@@ -378,7 +403,8 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
                 for (size_t i = 0; i < st.size(); ++i)
                     tnst[i] = (st[i] - c.tmean[i % task->state]) / c.tstd[i % task->state];
                 CUDA_CHECK(cudaMemcpyAsync(tdstate.data(), tnst.data(), tnst.size() * 4, cudaMemcpyHostToDevice, c.stream));
-                CUDA_CHECK(cudaMemcpyAsync(tdimg.data(), tsimg.data(), tsimg.size(), cudaMemcpyHostToDevice, c.stream));
+                if (!tgpu)
+                    CUDA_CHECK(cudaMemcpyAsync(tdimg.data(), tsimg.data(), tsimg.size(), cudaMemcpyHostToDevice, c.stream));
                 const float* th0 = d == 0 ? nullptr : thid.data();
                 const float* ta = c.tstudent->forward(tdstate.data(), tdimg.data(), nullptr, nullptr, th0, 1, N, c.stream);
                 CUDA_CHECK(cudaMemcpyAsync(tchunk.data(), ta, tchunk.size() * 4, cudaMemcpyDeviceToHost, c.stream));
@@ -399,7 +425,8 @@ RolloutResult rollout(Ctx& c, bool student_acts, uint64_t seed, int envs, Buffer
                 for (size_t i = 0; i < st.size(); ++i) nst[i] = (st[i] - c.mean[i % task->state]) / c.stdev[i % task->state];
                 CUDA_CHECK(
                     cudaMemcpyAsync(dstate.data(), nst.data(), nst.size() * 4, cudaMemcpyHostToDevice, c.stream));
-                CUDA_CHECK(cudaMemcpyAsync(dimg.data(), simg.data(), simg.size(), cudaMemcpyHostToDevice, c.stream));
+                if (!sgpu)
+                    CUDA_CHECK(cudaMemcpyAsync(dimg.data(), simg.data(), simg.size(), cudaMemcpyHostToDevice, c.stream));
                 const bool reset = d == 0 || (c.reset_every > 0 && d % c.reset_every == 0);
                 const float* h0 = reset ? nullptr : hid.data();
                 const float* a = c.student->forward(dstate.data(), dimg.data(), nullptr, nullptr, h0, 1, N, c.stream);
@@ -851,6 +878,8 @@ int main(int argc, char** argv) {
             c.chunk = teacher.chunk;
         }
         c.backend = backend == "gpu" ? forge::EnvBackend::kGpu : forge::EnvBackend::kCpu;
+        c.gpu_images = cfg.get_bool("gpu_images", false);  // p15y
+        if (c.gpu_images) std::printf("dagger_app: the students' images made on the GPU (--gpu_images true)\n");
         c.rng.seed(uint64_t(seed));
         CUDA_CHECK(cudaStreamCreate(&c.stream));
         // buffers for what this run does (p15h): with --rounds 0 only the eval's envs

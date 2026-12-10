@@ -119,8 +119,10 @@ public:
     // render() returns; finish reading it (e.g. cudaStreamSynchronize) before the next render.
     const uint8_t* cuda_pixels() const;
     // p15y, cuda_share: whether render() still copies the atlas to the host too (default
-    // true: pixels() and copy_rgb work; false: only cuda_pixels(), no PCIe transfer)
-    void set_host_copy(bool on) { host_copy_ = on; }
+    // true: pixels() and copy_rgb work; false: only cuda_pixels(), no PCIe transfer). A
+    // render option (const: the apps reach the camera through CameraRig::camera()).
+    void set_host_copy(bool on) const { host_copy_ = on; }
+    bool host_copy() const { return host_copy_ || !shared_; }
     // p15y: image (env, cam)'s lens map (null: no lens), for the GPU path (gpu_look.h)
     const std::vector<float>* image_lens_map(int env, int cam) const {
         const size_t t = size_t(env * opt_.num_cams + cam);
@@ -184,7 +186,7 @@ private:
     std::unique_ptr<MeshDrawer> mesh_;
     HostBuffer point_buf_, quad_buf_, static_buf_, readback_;
     std::unique_ptr<SharedBuffer> shared_;  // p15y, cuda_share
-    bool host_copy_ = true;
+    mutable bool host_copy_ = true;
     uint32_t static_count_ = 0;
     std::vector<Lens> lens_;                // per image (env * num_cams + cam)
     // per image: lens_map (null: no lens); shared by images with the same lens (p15q)

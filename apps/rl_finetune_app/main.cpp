@@ -52,7 +52,10 @@
 // Options: load, out, envs, horizon, iters, epochs, minibatch_envs, lr, critic_lr,
 // gamma, lambda, clip, target_kl, max_grad, ent_coef, init_std, critic_warmup,
 // eval_every, eval_envs, eval_seed, seed, start_mix, backend (gpu | cpu env),
-// timing (true: a line per iteration with where the time went).
+// timing (true: a line per iteration with where the time went), gpu_images (p15y: true:
+// the student's images made on the GPU from the renderer's atlas shared with CUDA,
+// common/rig_gpu.h: the same bytes, no trip to the host and back; --timing's "halve" is
+// then the GPU work and the copy of the small images back for the rollout buffer).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -68,6 +71,8 @@
 #include <cuda_runtime.h>
 
 #include "common/student_sizes.h"
+#include "common/camera_share.h"
+#include "common/rig_gpu.h"
 #include "common/vision_task.h"
 #include "forge/env/env.h"
 #include "forge/solver/solver_gpu.h"
@@ -101,6 +106,7 @@ struct Ctx {
     std::vector<float> aux_mean, aux_std;  // the aux head's (kept as loaded; empty: none)
     forge::EnvBackend backend = forge::EnvBackend::kGpu;
     cudaStream_t stream = nullptr;
+    bool gpu_images = false;  // p15y: the student's images made on the GPU from the shared atlas
 };
 
 
@@ -109,25 +115,46 @@ struct Ctx {
 // own work: the same pixels as one thread, faster).
 struct Eyes {
     std::unique_ptr<pipeline::CameraRig> rig;  // null: a student without cameras
+    std::unique_ptr<pipeline::RigGpuImages> gpu;  // p15y --gpu_images: the images made on the GPU
     pipeline::ImageSizes RS, SS;  // every camera's render size; the student's images (half, its cameras)
     int SC;                       // its cameras
     size_t frame;                 // one env's images, each camera in turn (p15p)
     int threads;
     std::vector<std::vector<uint8_t>> full;  // one 2x image per thread
     Eyes(const forge::RobotModel& m, int N, const Ctx& c)
-        : rig(c.scams.empty() ? nullptr : task->make_rig(m, N, c.render)), RS(c.render),
+        : rig(make(m, N, c)), RS(c.render),
           SS(c.scams.empty() ? pipeline::ImageSizes{} : c.render.half().of(c.scams)), SC(int(c.scams.size())),
           frame(SS.total()), threads(std::max(1, std::min({int(std::thread::hardware_concurrency()), 32, N}))),
-          full(size_t(threads), std::vector<uint8_t>(RS.max_bytes())) {}
+          full(size_t(threads), std::vector<uint8_t>(RS.max_bytes())) {
+        if (rig && c.gpu_images) {
+            gpu = std::make_unique<pipeline::RigGpuImages>(*rig, N, task->cameras, c.scams, RS);
+            rig->camera().set_host_copy(false);  // nothing here reads the host atlas then
+        }
+    }
+    static std::unique_ptr<pipeline::CameraRig> make(const forge::RobotModel& m, int N, const Ctx& c) {
+        if (c.scams.empty()) return nullptr;
+        pipeline::camera_share() = c.gpu_images;  // p15y: the rig shares its atlas with CUDA
+        auto r = task->make_rig(m, N, c.render);
+        pipeline::camera_share() = false;
+        return r;
+    }
     double render_seconds = 0, halve_seconds = 0;  // for --timing
     double fk_seconds() const { return rig ? rig->fk_seconds() : 0.0; }
     double draw_seconds() const { return rig ? rig->draw_seconds() : 0.0; }
-    // images [N][frame] into img
-    void look(const Ctx& c, const forge::Env::HostCopy& h, int N, int D, uint8_t* img) {
+    // images [N][frame] into img (host) and dimg (device)
+    void look(const Ctx& c, const forge::Env::HostCopy& h, int N, int D, uint8_t* img, uint8_t* dimg) {
         if (!rig) return;
         const auto t0 = Clock::now();
         rig->render(h, D);
         const auto t1 = Clock::now();
+        if (gpu) {  // p15y: on the GPU into dimg; the host copy for the rollout's buffer
+            gpu->run(dimg, c.stream);
+            CUDA_CHECK(cudaMemcpyAsync(img, dimg, size_t(N) * frame, cudaMemcpyDeviceToHost, c.stream));
+            CUDA_CHECK(cudaStreamSynchronize(c.stream));
+            render_seconds += std::chrono::duration<double>(t1 - t0).count();
+            halve_seconds += since(t1);
+            return;
+        }
         auto work = [&](int k) {  // envs [N k / threads, N (k + 1) / threads)
             uint8_t* buf = full[size_t(k)].data();
             for (int e = int(int64_t(N) * k / threads); e < int(int64_t(N) * (k + 1) / threads); ++e) {
@@ -145,6 +172,7 @@ struct Eyes {
         for (int k = 1; k < threads; ++k) pool.emplace_back(work, k);
         work(0);
         for (auto& t : pool) t.join();
+        CUDA_CHECK(cudaMemcpyAsync(dimg, img, size_t(N) * frame, cudaMemcpyHostToDevice, c.stream));
         render_seconds += std::chrono::duration<double>(t1 - t0).count();
         halve_seconds += since(t1);
     }
@@ -180,10 +208,9 @@ EvalResult evaluate(Ctx& c, uint64_t seed, int envs) {
     for (int t = 0, d = 0; r.episodes < N && t < 2 * task->max_steps; ++t) {
         const int k = t % c.exec;
         if (k == 0) {
-            eyes.look(c, h, N, D, img.data());
+            eyes.look(c, h, N, D, img.data(), dimg.data());
             normalize_state(c, h.obs.data(), D, N, st.data());
             CUDA_CHECK(cudaMemcpyAsync(dstate.data(), st.data(), st.size() * 4, cudaMemcpyHostToDevice, c.stream));
-            CUDA_CHECK(cudaMemcpyAsync(dimg.data(), img.data(), img.size(), cudaMemcpyHostToDevice, c.stream));
             const float* a = c.student->forward(dstate.data(), dimg.data(), nullptr, nullptr, d == 0 ? nullptr : hid.data(),
                                                 1, N, c.stream);
             CUDA_CHECK(cudaMemcpyAsync(plan.data(), a, plan.size() * 4, cudaMemcpyDeviceToHost, c.stream));
@@ -321,6 +348,8 @@ int main(int argc, char** argv) {
 
         Ctx c;
         c.backend = backend == "gpu" ? forge::EnvBackend::kGpu : forge::EnvBackend::kCpu;
+        c.gpu_images = cfg.get_bool("gpu_images", false);  // p15y
+        if (c.gpu_images) std::printf("rl_finetune_app: the student's images made on the GPU (--gpu_images true)\n");
         CUDA_CHECK(cudaStreamCreate(&c.stream));
         const temper::Checkpoint ck = temper::Checkpoint::load(load);
         const temper::StudentConfig sc = temper::StudentPolicy::config_from(ck);
@@ -467,13 +496,12 @@ int main(int argc, char** argv) {
             // ---- rollout ----
             for (int t = 0; t < T; ++t) {
                 const size_t row0 = size_t(t) * N;
-                eyes.look(c, h, N, D, img.data());
+                eyes.look(c, h, N, D, img.data(), dimg.data());
                 const auto tp = Clock::now();
                 normalize_state(c, h.obs.data(), D, N, st.data());
                 for (int e = 0; e < N; ++e) rs[e] = new_ep[e] ? 1.0f : 0.0f;
                 drs.upload(rs);
                 CUDA_CHECK(cudaMemcpyAsync(dstate.data(), st.data(), st.size() * 4, cudaMemcpyHostToDevice, c.stream));
-                CUDA_CHECK(cudaMemcpyAsync(dimg.data(), img.data(), img.size(), cudaMemcpyHostToDevice, c.stream));
                 const float* mu = student.forward(dstate.data(), dimg.data(), nullptr, drs.data(), hid.data(), 1, N, c.stream);
                 CUDA_CHECK(cudaMemcpyAsync(plan.data(), mu, plan.size() * 4, cudaMemcpyDeviceToHost, c.stream));
                 CUDA_CHECK(cudaMemcpyAsync(hid.data(), student.last_hidden(), hid.size() * 4, cudaMemcpyDeviceToDevice,

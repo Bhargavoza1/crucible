@@ -8,6 +8,7 @@
 
 #include "flux/robot_mesh.h"
 #include "forge/dynamics/articulated.h"
+#include "common/camera_share.h"
 
 namespace {
 // The cameras need only the two hands (OpenArmStackTask::cameras): any OpenArm cell
@@ -43,6 +44,7 @@ StackCameraRig::StackCameraRig(const forge::RobotModel& m, int num_envs, const s
     for (size_t k = 0; k < m.boxes.size(); ++k)
         if (m.boxes[k].drawn) boxes_.push_back(int(k));
     flux::BatchCameraOptions o;
+    o.cuda_share = pipeline::camera_share();  // p15y: --gpu_images
     o.num_envs = num_envs;
     o.num_cams = kCameras;
     if (int(width.size()) != kCameras || int(height.size()) != kCameras)

@@ -5,6 +5,7 @@
 #include <string>
 
 #include "forge/dynamics/articulated.h"
+#include "common/camera_share.h"
 
 PickCameraRig::PickCameraRig(const forge::RobotModel& m, int num_envs, int size, const std::string& shader_dir)
     : m_(m), p_(forge::PandaPickTask::make_params(m)), n_(num_envs), work_(m), w_(work_.view()) {
@@ -24,6 +25,7 @@ PickCameraRig::PickCameraRig(const forge::RobotModel& m, int num_envs, int size,
     }
     npts_ = static_cast<int>(skel_.size());
     flux::BatchCameraOptions o;
+    o.cuda_share = pipeline::camera_share();  // p15y: --gpu_images
     o.num_envs = num_envs;
     o.num_cams = kCameras;
     o.width = o.height = size;
