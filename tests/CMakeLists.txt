@@ -77,8 +77,11 @@ if(CRUCIBLE_HAS_CUDA AND BUILD_FLUX AND TARGET flux)
   get_target_property(_flux_defs flux INTERFACE_COMPILE_DEFINITIONS)
   if(_flux_defs MATCHES "FLUX_HAS_INTEROP")
     file(GLOB_RECURSE TESTS_INTEROP_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gpu/flux/*_gpu.cu)
-    add_executable(tests_interop gpu/gpu_main.cpp ${TESTS_INTEROP_SOURCES})
-    target_include_directories(tests_interop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    # p15y: the shared camera atlas feeds apps/common/gpu_look.cu (checked against the CPU path)
+    add_executable(tests_interop gpu/gpu_main.cpp ${TESTS_INTEROP_SOURCES} ${PROJECT_SOURCE_DIR}/apps/common/gpu_look.cu
+                                 ${PROJECT_SOURCE_DIR}/apps/common/scene_look.cpp)
+    target_include_directories(tests_interop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/apps)
+    target_compile_definitions(tests_interop PRIVATE CRUCIBLE_NO_CAMERAS=1)
     target_link_libraries(tests_interop PRIVATE flux forge GTest::gtest)
     target_compile_options(tests_interop PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${CRUCIBLE_CUDA_FLAGS}>)
     gtest_discover_tests(tests_interop

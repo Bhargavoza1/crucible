@@ -6,6 +6,9 @@
 #include <stdexcept>
 
 #include "flux/context.h"
+#ifdef FLUX_HAS_INTEROP
+#include "flux/interop/shared_buffer.h"
+#endif
 #include "flux/lens_remap.h"
 #include "flux/lighting.h"
 #include "flux/pipeline/mesh_pipeline.h"
@@ -13,6 +16,15 @@
 #include "flux/vk_check.h"
 
 namespace flux {
+
+#ifndef FLUX_HAS_INTEROP
+// without CUDA sharing: never made (cuda_share throws), only for unique_ptr's destructor
+class SharedBuffer {
+public:
+    VkBuffer buffer() const { return VK_NULL_HANDLE; }
+    void* cuda_ptr() const { return nullptr; }
+};
+#endif
 
 BatchCamera::BatchCamera(const BatchCameraOptions& opt) : opt_(opt) {
     if (opt.num_envs <= 0 || opt.num_cams <= 0 || (opt.cam_width.empty() && (opt.width <= 0 || opt.height <= 0)))
@@ -29,6 +41,20 @@ BatchCamera::BatchCamera(const BatchCameraOptions& opt) : opt_(opt) {
     opt_.height = *std::max_element(cam_h_.begin(), cam_h_.end());
     ContextOptions co;
     co.validation = opt.validation;
+#ifdef FLUX_HAS_INTEROP
+    co.interop = opt.cuda_share;  // p15y: loads the fd export functions
+    if (opt.cuda_share) {         // and the GPU CUDA uses (its current device)
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess)
+            throw std::runtime_error("BatchCamera: cuda_share: no CUDA device");
+        DeviceUuid u;
+        std::memcpy(u.data(), prop.uuid.bytes, u.size());
+        co.required_uuid = u;
+    }
+#else
+    if (opt.cuda_share) throw std::runtime_error("BatchCamera: cuda_share needs flux built with CUDA interop");
+#endif
     ctx_ = std::make_unique<Context>(co);
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(ctx_->physical, &props);
@@ -78,6 +104,11 @@ BatchCamera::BatchCamera(const BatchCameraOptions& opt) : opt_(opt) {
     quad_buf_ = create_host_buffer(*ctx_, nq * sizeof(Quad), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
     readback_ = create_host_buffer(*ctx_, VkDeviceSize(atlas_width()) * atlas_height() * 4,
                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);  // cached: the CPU reads it
+#ifdef FLUX_HAS_INTEROP
+    if (opt.cuda_share)  // p15y: the atlas for CUDA, in device memory
+        shared_ = std::make_unique<SharedBuffer>(*ctx_, VkDeviceSize(atlas_width()) * atlas_height() * 4,
+                                                 VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+#endif
 
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -96,6 +127,7 @@ BatchCamera::~BatchCamera() {
     if (!ctx_) return;
     VkDevice d = ctx_->device;
     vkDeviceWaitIdle(d);
+    shared_.reset();  // p15y: before the Context goes
     vkDestroyFence(d, fence_, nullptr);
     vkDestroyCommandPool(d, pool_, nullptr);
     destroy(*ctx_, point_buf_);
@@ -340,7 +372,10 @@ void BatchCamera::render(const float* px, const float* py, const float* pz, cons
     VkBufferImageCopy copy{};
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     copy.imageExtent = {uint32_t(atlas_width()), uint32_t(atlas_height()), 1};
-    vkCmdCopyImageToBuffer(cmd_, color_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_.buffer, 1, &copy);
+    if (host_copy_ || !shared_)
+        vkCmdCopyImageToBuffer(cmd_, color_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_.buffer, 1, &copy);
+    if (shared_)  // p15y: the same bytes for CUDA (done when the fence below signals)
+        vkCmdCopyImageToBuffer(cmd_, color_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, shared_->buffer(), 1, &copy);
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
@@ -358,6 +393,10 @@ void BatchCamera::render(const float* px, const float* py, const float* pz, cons
 }
 
 const uint8_t* BatchCamera::pixels() const { return static_cast<const uint8_t*>(readback_.mapped); }
+
+const uint8_t* BatchCamera::cuda_pixels() const {
+    return shared_ ? static_cast<const uint8_t*>(shared_->cuda_ptr()) : nullptr;
+}
 
 void BatchCamera::set_lens(int env, int cam, const Lens& lens, float render_fovy) {
     set_lens(env, cam, lens, render_fovy,

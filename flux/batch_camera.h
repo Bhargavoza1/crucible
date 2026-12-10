@@ -32,6 +32,7 @@ namespace flux {
 class Context;
 class ParticlePipeline;
 class MeshDrawer;
+class SharedBuffer;
 
 // The 6 faces of a box (center c, unit axes ax ay az, half sizes h) as opaque quads,
 // shaded by face (top brightest; shaded = false: all the colour as given, for lit quads,
@@ -77,6 +78,10 @@ struct BatchCameraOptions {
     Vec3 shadow_center{0.0f, 0.0f, 0.0f}, shadow_half{1.0f, 1.0f, 1.0f};
     // p15q: the env's quads lit by its lighting (quad_lit.frag), not flat colours
     bool lit_quads = false;
+    // p15y: render() also copies the atlas into GPU memory CUDA reads directly
+    // (cuda_pixels(); flux/interop/shared_buffer.h). Needs flux built with
+    // FLUX_HAS_INTEROP (CUDA on Linux), CUDA and Vulkan on the same GPU.
+    bool cuda_share = false;
 };
 
 class BatchCamera {
@@ -108,7 +113,22 @@ public:
                 const CameraView* views, const float* mesh_poses = nullptr, const float* mesh_tints = nullptr);
 
     // The atlas after render(): RGBA8, atlas_width() * atlas_height() * 4 bytes, row 0 = top.
+    // (With set_host_copy(false): not updated.)
     const uint8_t* pixels() const;
+    // p15y, cuda_share: the same atlas in device memory (null without cuda_share). Done when
+    // render() returns; finish reading it (e.g. cudaStreamSynchronize) before the next render.
+    const uint8_t* cuda_pixels() const;
+    // p15y, cuda_share: whether render() still copies the atlas to the host too (default
+    // true: pixels() and copy_rgb work; false: only cuda_pixels(), no PCIe transfer)
+    void set_host_copy(bool on) { host_copy_ = on; }
+    // p15y: image (env, cam)'s lens map (null: no lens), for the GPU path (gpu_look.h)
+    const std::vector<float>* image_lens_map(int env, int cam) const {
+        const size_t t = size_t(env * opt_.num_cams + cam);
+        return lens_map_.empty() || !lens_map_[t] ? nullptr : lens_map_[t].get();
+    }
+    int tiles_per_row() const { return tiles_per_row_; }
+    int tile_width() const { return opt_.width; }
+    int tile_height() const { return opt_.height; }
     int atlas_width() const { return tiles_per_row_ * opt_.width; }
     int atlas_height() const { return tile_rows_ * opt_.height; }
     // camera cam's image size (p15p: options' cam_width / cam_height, else width x height)
@@ -163,6 +183,8 @@ private:
     void shadow_tile_uv(int env, float out[4]) const;
     std::unique_ptr<MeshDrawer> mesh_;
     HostBuffer point_buf_, quad_buf_, static_buf_, readback_;
+    std::unique_ptr<SharedBuffer> shared_;  // p15y, cuda_share
+    bool host_copy_ = true;
     uint32_t static_count_ = 0;
     std::vector<Lens> lens_;                // per image (env * num_cams + cam)
     // per image: lens_map (null: no lens); shared by images with the same lens (p15q)
