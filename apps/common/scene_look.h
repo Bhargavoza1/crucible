@@ -26,36 +26,7 @@
 // (as before p15q: no room, shadows, tints or effects).
 // CRUCIBLE_LOOK_SEED (default 1): the random looks' seed (env e's k-th episode: the same
 // look in every run with the same seed).
-#include <array>
-#include <cstdint>
-#include <string>
-#include <vector>
-
-namespace pipeline {
-
-struct ImageLook {
-    bool on = false;
-    float blur = 0.0f;                    // gaussian sigma, pixels of a 256-wide image (scaled with the width)
-    float gain[3] = {1.0f, 1.0f, 1.0f};   // white balance x exposure (linear light)
-    float vignette = 0.0f;                // corners (r = 1) times 1 - vignette
-    float noise_read = 0.0f;              // sensor noise (linear light): sigma^2 = shot * L + read^2,
-    float noise_shot = 0.0f;              //   a new pattern every frame
-    float gamma = 1.0f;                   // display values: out^gamma
-    float lift = 0.0f;                    // black level: lift + (1 - lift) * out
-    float saturation = 1.0f;
-    float flicker = 0.0f;                 // each frame's brightness times 1 +- flicker (uniform)
-    uint64_t seed = 0;                    // the noise's (with the frame number)
-    // In place on an RGB8 image (w x h, row 0 = top). frame: the render's number. Thread
-    // safe (const; its scratch is per thread).
-    void apply(uint8_t* rgb, int w, int h, uint64_t frame) const;
-};
-
-enum class LookMode { kOff, kNominal, kRandom };
-LookMode look_mode();          // CRUCIBLE_LOOK
-uint64_t look_seed();          // CRUCIBLE_LOOK_SEED
-const char* look_name(LookMode m);
-
-}  // namespace pipeline
+#include "common/image_look.h"
 
 #ifndef CRUCIBLE_NO_CAMERAS
 #include "record_app/stack_camera_rig.h"

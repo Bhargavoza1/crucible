@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "flux/context.h"
+#include "flux/lens_remap.h"
 #include "flux/lighting.h"
 #include "flux/pipeline/mesh_pipeline.h"
 #include "flux/pipeline/particle_pipeline.h"
@@ -402,25 +403,7 @@ void BatchCamera::copy_rgb(int env, int cam, uint8_t* out) const {
     const uint8_t* src = pixels();
     const size_t stride = size_t(atlas_width()) * 4;
     if (!lens_map_.empty() && lens_map_[size_t(t)]) {  // through the lens: bilinear from the render
-        const float* m = lens_map_[size_t(t)]->data();
-        const int W = width(cam), H = height(cam);
-        for (int y = 0; y < H; ++y)
-            for (int x = 0; x < W; ++x, m += 2) {
-                const float sx = std::fmin(std::fmax(m[0] - 0.5f, 0.0f), float(W - 1));
-                const float sy = std::fmin(std::fmax(m[1] - 0.5f, 0.0f), float(H - 1));
-                const int x0 = std::min(int(sx), W - 2), y0 = std::min(int(sy), H - 2);  // W, H >= 2
-                const float ax = sx - float(x0), ay = sy - float(y0);
-                const uint8_t* p00 = src + size_t(ty + y0) * stride + size_t(tx + x0) * 4;
-                const uint8_t* p10 = p00 + 4;
-                const uint8_t* p01 = p00 + stride;
-                const uint8_t* p11 = p01 + 4;
-                uint8_t* o = out + (size_t(y) * W + x) * 3;
-                for (int c = 0; c < 3; ++c) {
-                    const float top = float(p00[c]) + ax * (float(p10[c]) - float(p00[c]));
-                    const float bot = float(p01[c]) + ax * (float(p11[c]) - float(p01[c]));
-                    o[c] = uint8_t(std::lround(top + ay * (bot - top)));
-                }
-            }
+        lens_remap_rgba(src, stride, tx, ty, width(cam), height(cam), lens_map_[size_t(t)]->data(), out);
         return;
     }
     const int W = width(cam), H = height(cam);

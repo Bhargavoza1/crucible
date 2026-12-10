@@ -73,6 +73,35 @@ inline uint64_t mix64(uint64_t z) {
 
 }  // namespace
 
+LookTables look_tables() {
+    const Luts& L = luts();
+    return LookTables{L.to_lin, L.to_srgb, Luts::kN, L.normal, Luts::kNoise};
+}
+
+int ImageLook::blur_kernel(int w, float k[17]) const {
+    const float sigma = blur * float(w) / 256.0f;
+    if (!(sigma > 0.05f)) return 0;
+    const int r = std::min(8, int(std::ceil(2.5f * sigma)));
+    float ks = 0;
+    for (int i = -r; i <= r; ++i) ks += (k[i + r] = std::exp(-0.5f * float(i * i) / (sigma * sigma)));
+    for (int i = 0; i <= 2 * r; ++i) k[i] /= ks;
+    return r;
+}
+
+void ImageLook::curve(uint8_t out[kCurve + 1]) const {
+    for (int i = 0; i <= kCurve; ++i) {
+        const float v = float(i) / float(kCurve);
+        const float o = lift + (1.0f - lift) * (gamma == 1.0f ? v : std::pow(v, gamma));
+        out[i] = uint8_t(std::min(std::max(o, 0.0f), 1.0f) * 255.0f + 0.5f);
+    }
+}
+
+uint64_t ImageLook::frame_key(uint64_t frame) const { return mix64(seed ^ (frame * 0x2545f4914f6cdd1dull)); }
+
+float ImageLook::frame_flicker(uint64_t key0) const {
+    return 1.0f + flicker * (float(mix64(key0 ^ 0xf11cull) >> 40) * (2.0f / 16777216.0f) - 1.0f);
+}
+
 void ImageLook::apply(uint8_t* rgb, int w, int h, uint64_t frame) const {
     if (!on || w <= 0 || h <= 0) return;
     const Luts& L = luts();
@@ -84,13 +113,8 @@ void ImageLook::apply(uint8_t* rgb, int w, int h, uint64_t frame) const {
         const float* __restrict__ lut = L.to_lin;
         for (size_t i = 0; i < 3 * n; ++i) im[i] = lut[rgb[i]];
     }
-    const float sigma = blur * float(w) / 256.0f;
-    if (sigma > 0.05f) {  // separable gaussian, edges repeated; whole rows at a time (vectorizes)
-        const int r = std::min(8, int(std::ceil(2.5f * sigma)));
-        float k[17];
-        float ks = 0;
-        for (int i = -r; i <= r; ++i) ks += (k[i + r] = std::exp(-0.5f * float(i * i) / (sigma * sigma)));
-        for (int i = 0; i <= 2 * r; ++i) k[i] /= ks;
+    float k[17];
+    if (const int r = blur_kernel(w, k)) {  // separable gaussian, edges repeated; whole rows at a time (vectorizes)
         const size_t row = size_t(w) * 3;
         thread_local std::vector<float> pad;
         pad.resize(size_t(w + 2 * r) * 3);
@@ -120,25 +144,21 @@ void ImageLook::apply(uint8_t* rgb, int w, int h, uint64_t frame) const {
         }
     }
     // display-value curve (gamma, black level) as a table
-    constexpr int kG = 2048;  // display value -> the output byte (nearest: under 1/8 of a step off)
-    uint8_t curve[kG + 1];
-    for (int i = 0; i <= kG; ++i) {
-        const float v = float(i) / float(kG);
-        const float o = lift + (1.0f - lift) * (gamma == 1.0f ? v : std::pow(v, gamma));
-        curve[i] = uint8_t(std::min(std::max(o, 0.0f), 1.0f) * 255.0f + 0.5f);
-    }
+    constexpr int kG = kCurve;  // display value -> the output byte (nearest: under 1/8 of a step off)
+    uint8_t cv_table[kG + 1];
+    curve(cv_table);
     const bool noisy = noise_read > 0.0f || noise_shot > 0.0f;
-    const uint64_t key0 = mix64(seed ^ (frame * 0x2545f4914f6cdd1dull));
+    const uint64_t key0 = frame_key(frame);
     // flicker: this frame's brightness, 1 +- flicker (uniform; mains-powered lights and the
     // camera's auto exposure)
-    const float fl = 1.0f + flicker * (float(mix64(key0 ^ 0xf11cull) >> 40) * (2.0f / 16777216.0f) - 1.0f);
+    const float fl = frame_flicker(key0);
     // locals: rgb is uint8_t*, which may alias anything, so the compiler would reload every
     // member and pointer after each store
     const float iw = 2.0f / float(w), ih = 2.0f / float(h), vig = 0.5f * vignette, sat = saturation;
     const float g0 = gain[0] * fl, g1 = gain[1] * fl, g2 = gain[2] * fl, shot = noise_shot, read2 = noise_read * noise_read;
     const float* __restrict__ src = img.data();
     uint8_t* __restrict__ dst = rgb;
-    const uint8_t* __restrict__ cv = curve;
+    const uint8_t* __restrict__ cv = cv_table;
     for (int y = 0; y < h; ++y) {
         const float dy = (float(y) + 0.5f) * ih - 1.0f;
         for (int x = 0; x < w; ++x) {

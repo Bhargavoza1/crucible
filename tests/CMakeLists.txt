@@ -42,10 +42,14 @@ if(CRUCIBLE_HAS_CUDA)
   # flux tests need Vulkan, so they go in their own program (tests_interop below).
   file(GLOB_RECURSE TESTS_GPU_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gpu/*_gpu.cu)
   list(FILTER TESTS_GPU_SOURCES EXCLUDE REGEX "/gpu/flux/")
-  add_executable(tests_gpu gpu/gpu_main.cpp ${TESTS_GPU_SOURCES})
-  target_include_directories(tests_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  # p15y: the GPU camera images (apps/common/gpu_look.cu) against the CPU path
+  # (scene_look.cpp's camera-free part, flux/lens_remap.h)
+  add_executable(tests_gpu gpu/gpu_main.cpp ${TESTS_GPU_SOURCES} ${PROJECT_SOURCE_DIR}/apps/common/gpu_look.cu
+                           ${PROJECT_SOURCE_DIR}/apps/common/scene_look.cpp)
+  target_include_directories(tests_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/apps
+                                               ${PROJECT_SOURCE_DIR})
   target_link_libraries(tests_gpu PRIVATE forge temper CUDA::cublas GTest::gtest)
-  target_compile_definitions(tests_gpu PRIVATE CRUCIBLE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+  target_compile_definitions(tests_gpu PRIVATE CRUCIBLE_SOURCE_DIR="${PROJECT_SOURCE_DIR}" CRUCIBLE_NO_CAMERAS=1)
   target_compile_options(tests_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${CRUCIBLE_CUDA_FLAGS}>)
   # PRE_TEST: list tests when ctest runs, not at build time. --gtest_list_tests
   # works without a device because gpu_main.cpp only checks for a device when
